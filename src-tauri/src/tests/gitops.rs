@@ -1442,3 +1442,87 @@ fn prompt_submit_hooks_checkpoint_shell_panes_in_worktrees() {
     assert!(labels(&test.repo).is_empty());
     daemon.shutdown();
 }
+
+/// A forced removal that cannot succeed is refused before any pane closes.
+#[test]
+fn forced_worktree_removal_never_loses_panes_to_a_refusal() {
+    let test = TestRepo::new();
+    let daemon = TestDaemon::spawn_with_cwd(
+        Config {
+            worktree_dir: Some(test.worktrees.to_string_lossy().to_string()),
+            ..Config::default()
+        },
+        test.repo.clone(),
+    );
+    let client = daemon.client();
+    let initial: WorkspaceSnapshot = client
+        .request(DaemonRequest::BootstrapWorkspace)
+        .expect("bootstrap");
+    let created: Value = client
+        .request(DaemonRequest::WorktreeCreate {
+            repo: None,
+            name: "only".into(),
+            branch: None,
+            base: None,
+        })
+        .expect("create worktree");
+    let path = created["path"].as_str().unwrap().to_string();
+    for _ in 0..2 {
+        client
+            .request::<Pane>(DaemonRequest::CreatePane {
+                title: None,
+                profile: None,
+                cwd: Some(path.clone()),
+            })
+            .expect("pane in worktree");
+    }
+    let remove = || -> Result<Value, String> {
+        client.request(DaemonRequest::WorktreeRemove {
+            repo: None,
+            name: "only".into(),
+            force: true,
+            delete_branch: false,
+        })
+    };
+    let open = || -> usize {
+        client
+            .request::<WorkspaceSnapshot>(DaemonRequest::BootstrapWorkspace)
+            .expect("bootstrap")
+            .panes
+            .len()
+    };
+
+    test.git(&["worktree", "lock", &path]);
+    assert!(remove().unwrap_err().contains("locked"));
+    assert_eq!(open(), initial.panes.len() + 2);
+    test.git(&["worktree", "unlock", &path]);
+
+    for pane in &initial.panes {
+        client
+            .request::<Value>(DaemonRequest::ClosePane {
+                pane_id: pane.id.clone(),
+            })
+            .expect("close initial pane");
+    }
+    assert!(remove().unwrap_err().contains("every open pane"));
+    assert_eq!(open(), 2);
+    assert!(Path::new(&path).exists());
+
+    client
+        .request::<Pane>(DaemonRequest::CreatePane {
+            title: None,
+            profile: None,
+            cwd: None,
+        })
+        .expect("pane elsewhere");
+    assert_eq!(
+        remove().expect("removal")["closed_panes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(open(), 1);
+    assert!(!Path::new(&path).exists());
+    daemon.shutdown();
+}

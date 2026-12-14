@@ -3717,6 +3717,16 @@ impl DaemonServer {
                 "worktree '{name}' has uncommitted changes; commit them, or pass --force to discard them"
             ));
         }
+        if target.locked {
+            return Err(format!(
+                "worktree '{name}' is locked; run `git worktree unlock` on it first"
+            ));
+        }
+        if !panes.is_empty() && panes.len() >= self.lock_registry()?.snapshot().panes.len() {
+            return Err(format!(
+                "every open pane is in worktree '{name}', and one pane must stay open; open a pane elsewhere first"
+            ));
+        }
         // A pane left running in a deleted directory can do nothing useful,
         // and on Windows its open handle would block the removal. Each one's
         // ledger keeps why it went.

@@ -50,7 +50,9 @@ it rather than treating the worktree as a workspace.
 Removal is refused while the worktree has uncommitted work or a pane
 started in it, unless forced. A forced removal closes those panes first: a
 pane left in a deleted directory can do nothing useful, and on Windows its
-open handle would block the removal. Deleting the branch is a separate flag and
+open handle would block the removal. It is refused before any pane closes
+when the worktree is locked, or when it holds every open pane (one must stay
+open). Deleting the branch is a separate flag and
 uses `git branch -d`: a branch with unmerged commits is kept and reported,
 never force-deleted. Worktrees the daemon did not create are listed but
 never removed.
