@@ -402,10 +402,12 @@ access were already level; the gaps are below, in build order.
   automatic checkpoint at the start of each agent turn in a worktree pane
   (chat-style panes on send, shell panes through the `UserPromptSubmit`
   hook), and ledger records for every worktree and checkpoint change.
-- Open: the diff pane and worktree controls in the macOS, Windows and web
-  clients; line comments sent back to the agent; commit, push and pull
-  request creation with failing checks fed back to an agent; a hash-approved
-  per-project setup script.
+- Shipped in the web client (served page and Linux app): a review panel with
+  the diff, worktree controls and checkpoints.
+- Open: the same panel in the native macOS and Windows clients; line
+  comments sent back to the agent; commit, push and pull request creation
+  with failing checks fed back to an agent; a hash-approved per-project
+  setup script.
 
 **Phase 2: notifications and status.** Native macOS and Windows
 notifications on needs-input and done. Read the OSC 7501 program status

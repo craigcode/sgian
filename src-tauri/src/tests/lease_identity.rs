@@ -3500,6 +3500,67 @@ fn serve_maps_frontend_commands_and_guards_assets() {
         frontend_command("close_pane", &json!({}), "x").is_err(),
         "missing paneId"
     );
+
+    // Review commands: the served page names a pane or a managed worktree,
+    // never a repository path.
+    assert_eq!(
+        frontend_command(
+            "git_diff",
+            &json!({ "worktree": "fix", "scope": "branch", "path": "a.rs" }),
+            "x"
+        )
+        .expect("diff"),
+        FrontendCall::Request(DaemonRequest::GitDiff {
+            target: GitTarget {
+                worktree: Some("fix".into()),
+                ..GitTarget::default()
+            },
+            scope: gitdiff::DiffScope::Branch,
+            base: None,
+            path: Some("a.rs".into()),
+            stat_only: false,
+            from_checkpoint: None,
+            to_checkpoint: None,
+        })
+    );
+    assert!(frontend_command("git_diff", &json!({ "scope": "nope" }), "x").is_err());
+    for command in ["git_diff", "checkpoint_list", "checkpoint_create"] {
+        assert!(
+            frontend_command(command, &json!({ "repo": "/elsewhere" }), "x")
+                .unwrap_err()
+                .contains("repo is not available"),
+            "{command}"
+        );
+    }
+    // What a read-only view may and may not do.
+    for (command, args, scope) in [
+        ("worktree_list", json!({}), ClientScope::Read),
+        ("git_diff", json!({}), ClientScope::Read),
+        ("checkpoint_list", json!({}), ClientScope::Read),
+        (
+            "worktree_create",
+            json!({ "name": "a" }),
+            ClientScope::Write,
+        ),
+        (
+            "worktree_remove",
+            json!({ "name": "a" }),
+            ClientScope::Write,
+        ),
+        ("checkpoint_create", json!({}), ClientScope::Write),
+        (
+            "checkpoint_restore",
+            json!({ "id": "1" }),
+            ClientScope::Write,
+        ),
+    ] {
+        let FrontendCall::Request(request) = frontend_command(command, &args, "x").expect(command)
+        else {
+            panic!("{command} is a daemon request");
+        };
+        assert_eq!(request_scope(&request), scope, "{command}");
+        assert!(!is_view_local_write(command), "{command}");
+    }
     assert!(
         frontend_command("shutdown", &Value::Null, "x").is_err(),
         "not a frontend command"

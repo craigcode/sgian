@@ -126,9 +126,30 @@ repository's common git directory; responses carry it as `ledger`, and
 removal, the same record also goes in that pane's ledger, which is what a
 project ledger gathers. The structured daemon log events remain.
 
+## Web client (`ui/src/review.js`, `ui/src/review-panel.jsx`)
+
+Review opens from the toolbar or the command palette, on the active pane's
+worktree when it has one. It lists the worktrees, the changed files with the
+selected file's diff, and the checkpoints, and can create a worktree with a
+pane in it, remove one, and save, compare against and restore checkpoints.
+
+Removing and restoring take a second click that says what will be lost.
+`force` covers closing panes and discarding changes alike, so the panel reads
+the worktree again at that moment and stops if the cost is no longer the one
+that was confirmed.
+
+The combined patch is fetched once and split by file. When it was cut at its
+size limit, the files missing from it are fetched one at a time.
+
+The served page names a pane or a managed worktree, never a repository path:
+`git_diff` is a read, and a read-only view could otherwise diff any
+repository on the desk machine. A read-only view can see uncommitted and
+untracked (not ignored) files in the workspace's repository; every change
+needs `--allow-write`.
+
 ## Not built yet
 
-1. A diff pane and worktree controls in the macOS, Windows and web clients.
+1. A diff pane and worktree controls in the native macOS and Windows clients.
 2. Line comments on a diff, sent back to the pane's agent through the
    existing lease and send path and recorded in the ledger.
 3. Commit, push and pull request creation, and feeding failing checks back
