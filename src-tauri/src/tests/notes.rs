@@ -725,12 +725,14 @@ fn project_note_prompt_line_is_opt_in_skips_origin_and_leased_and_ledgers() {
     let pane_author = initial.panes[0].id.clone();
     let pane_peer: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: Some("peer".into()),
             profile: None,
         })
         .expect("peer pane");
     let pane_leased: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: Some("leased".into()),
             profile: None,
         })
@@ -981,6 +983,7 @@ fn own_note_writes_never_notify_author_under_rapid_watcher_burst() {
     let pane_author = initial.panes[0].id.clone();
     let pane_peer: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: Some("peer".into()),
             profile: None,
         })
