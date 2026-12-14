@@ -6264,7 +6264,8 @@ Commands (PANE is a pane id or title; defaults to the active pane):
                                   clean/dirty, the panes started in each, path
   worktree remove <NAME> [--force] [--delete-branch] [--repo PATH]
                                 Remove a managed worktree. Refused while it has
-                                  uncommitted work or a pane in it unless --force.
+                                  uncommitted work or a pane in it; --force
+                                  discards the work and closes those panes.
                                   --delete-branch deletes the branch only if merged.
   diff [--pane PANE | --worktree NAME | --repo PATH]
        [--staged | --unstaged | --branch [--base REF]] [--stat] [-- PATH]

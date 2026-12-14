@@ -280,6 +280,13 @@ pub(crate) fn control_worktree(
                 removed["name"].as_str().unwrap_or(""),
                 removed["path"].as_str().unwrap_or("")
             ))?;
+            for pane in removed["closed_panes"].as_array().into_iter().flatten() {
+                wrote(writeln!(
+                    stdout,
+                    "pane closed\t{}",
+                    pane.as_str().unwrap_or("")
+                ))?;
+            }
             if removed["branch_deleted"].as_bool() == Some(true) {
                 wrote(writeln!(
                     stdout,

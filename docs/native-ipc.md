@@ -258,12 +258,18 @@ is persisted with the workspace, and the pane's environment gains
 | --- | --- | --- | --- |
 | `worktree_create` | write | `name`, optional `repo`, `branch`, `base` | The worktree (`name`, `path`, `branch`, `head`, `base`, `dirty`, ...), `branch_created`, and the `.worktreeinclude` paths `copied` and `skipped` (`path`, `reason`) |
 | `worktree_list` | read | optional `repo` | `worktrees`: every worktree of the repository, main checkout first, each with `managed`, `main`, `dirty` and the `panes` started in it |
-| `worktree_remove` | write | `name`, optional `repo`, `force`, `delete_branch` | `path`, `branch`, `forced`, `branch_deleted`, and `branch_kept` with the reason when the branch was not deleted |
+| `worktree_remove` | write | `name`, optional `repo`, `force`, `delete_branch` | `path`, `branch`, `forced`, `branch_deleted`, `branch_kept` with the reason when the branch was not deleted, and `closed_panes`: with `force`, panes started in the worktree are closed first (each gets a `pane_closed` event) |
 | `git_diff` | read | optional `target`, `scope`, `base`, `path`, `stat_only`, `from_checkpoint`, `to_checkpoint` | `root`, `scope`, `branch`, `base`, `from`, `to`, `files`, `additions`, `deletions`, `patch`, `truncated` |
 | `checkpoint_create` | write | optional `target`, `label` | `id`, `commit`, `label`, `created_at_ms`, `unchanged`, `root` |
 | `checkpoint_list` | read | optional `target` | `root` and `checkpoints`, oldest first |
 | `checkpoint_restore` | write | `id` (a number, or `latest`), optional `target` | `restored`, `undo` (the checkpoint taken just before), and the `removed` paths |
 | `checkpoint_clear` | write | optional `target` | `cleared`: how many were deleted |
+
+The write requests also return `ledger`, the key of the repository's ledger
+(`git-<12 hex>`), where each change is recorded as `worktree.created`,
+`worktree.removed`, `checkpoint.created`, `checkpoint.restored` or
+`checkpoint.cleared`; read it with `pane_ledger`. `worktree_list` returns
+the key too. A change made through a pane is also in that pane's ledger.
 
 `repo` is a directory relative to the workspace (or absolute); the workspace
 itself when absent. `target` is an object naming the working tree to act on:

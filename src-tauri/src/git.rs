@@ -10,8 +10,10 @@
 //! leaked `GIT_INDEX_FILE` would make a checkpoint write to the wrong index.
 
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Inherited variables that point git somewhere other than `-C <dir>`.
 const REDIRECTING_ENV: &[&str] = &[
@@ -38,6 +40,7 @@ pub(crate) struct GitOutput {
 pub(crate) struct Git<'a> {
     dir: &'a Path,
     envs: Vec<(&'a str, std::ffi::OsString)>,
+    deadline: Option<Instant>,
 }
 
 impl<'a> Git<'a> {
@@ -45,7 +48,16 @@ impl<'a> Git<'a> {
         Self {
             dir,
             envs: Vec::new(),
+            deadline: None,
         }
+    }
+
+    /// Kill git and fail the call if it is still running at `deadline`.
+    /// Used where a caller is waiting on the result (a message about to be
+    /// sent, a hook the agent is blocked on); `None` leaves the call unbounded.
+    pub(crate) fn deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.deadline = deadline;
+        self
     }
 
     /// Set a variable for this call (a scratch `GIT_INDEX_FILE`, an author).
@@ -81,9 +93,12 @@ impl<'a> Git<'a> {
             command.env(key, value);
         }
         hide_console_window(&mut command);
-        let output = command
-            .output()
-            .map_err(|error| format!("could not run git: {error}"))?;
+        let output = match self.deadline {
+            None => command
+                .output()
+                .map_err(|error| format!("could not run git: {error}"))?,
+            Some(deadline) => output_before(&mut command, deadline)?,
+        };
         Ok(GitOutput {
             ok: output.status.success(),
             code: output.status.code(),
@@ -113,6 +128,52 @@ impl<'a> Git<'a> {
     {
         self.output(args).map(|output| output.ok).unwrap_or(false)
     }
+}
+
+/// The error a call that ran out of time fails with.
+pub(crate) const GIT_TIMED_OUT: &str = "git did not finish in time";
+
+/// `Command::output` with a deadline: both streams are drained on their own
+/// threads (a full pipe would otherwise stall git and look like a timeout),
+/// and the child is killed if it outlives the deadline.
+fn output_before(command: &mut Command, deadline: Instant) -> Result<std::process::Output, String> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("could not run git: {error}"))?;
+    fn drain(stream: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut stream) = stream {
+                let _ = stream.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    }
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(GIT_TIMED_OUT.to_string());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not wait for git: {error}"));
+            }
+        }
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
 }
 
 fn git_failure(output: &GitOutput) -> String {

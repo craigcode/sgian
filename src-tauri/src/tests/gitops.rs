@@ -1114,18 +1114,52 @@ fn daemon_runs_a_pane_in_a_worktree_and_reviews_its_changes() {
         in_use.contains(&format!("in use by {}", pane.id)),
         "{in_use}"
     );
-    client
-        .request::<Value>(DaemonRequest::ClosePane {
-            pane_id: pane.id.clone(),
-        })
-        .expect("close pane");
-    assert!(remove(false).unwrap_err().contains("uncommitted changes"));
+    // Forcing it closes the pane rather than leaving it in a deleted
+    // directory.
     let removed = remove(true).expect("forced removal");
     assert_eq!(removed["forced"], json!(true));
     assert_eq!(removed["branch_deleted"], json!(true));
+    assert_eq!(removed["closed_panes"], json!([pane.id]));
     assert!(!path.exists());
+    let after: WorkspaceSnapshot = client
+        .request(DaemonRequest::BootstrapWorkspace)
+        .expect("bootstrap after removal");
+    assert!(after.panes.iter().all(|open| open.id != pane.id));
+    assert!(after.panes.iter().any(|open| open.id == plain.id));
     // Its checkpoints went with it.
     assert_eq!(test.git(&["for-each-ref", "refs/sgian"]), "");
+
+    // Every change is in the repository's ledger, in order, and the chain
+    // verifies; the closed pane's own ledger says why it went.
+    let ledger_kinds = |key: &str| -> Vec<String> {
+        let ledger: Value = client
+            .request(DaemonRequest::PaneLedger {
+                pane_id: key.to_string(),
+                limit: 0,
+                verify: true,
+            })
+            .expect("ledger verifies");
+        assert_eq!(ledger["ok"], json!(true));
+        ledger["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| record["type"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let key = removed["ledger"].as_str().expect("ledger key");
+    assert_eq!(created["ledger"], json!(key));
+    assert!(key.starts_with("git-"), "{key}");
+    assert_eq!(
+        ledger_kinds(key),
+        [
+            "worktree.created",
+            "checkpoint.created",
+            "checkpoint.restored",
+            "worktree.removed",
+        ]
+    );
+    assert!(ledger_kinds(&pane.id).contains(&"worktree.removed".to_string()));
 
     let _ = plain;
     daemon.shutdown();
@@ -1243,5 +1277,168 @@ fn agent_messages_checkpoint_worktree_panes_automatically() {
     read_agent_event(&mut reader, &in_worktree.id, "turn_complete");
     assert_eq!(checkpoints(&client, &in_worktree).len(), 2);
     drop(reader);
+    daemon.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn git_calls_with_a_deadline_are_killed_when_they_overrun() {
+    let test = TestRepo::new();
+    let started = Instant::now();
+    let slow = Git::at(&test.repo)
+        .deadline(Some(Instant::now() + Duration::from_millis(150)))
+        .output(["-c", "alias.wait=!sleep 3", "wait"]);
+    assert_eq!(slow.unwrap_err(), crate::git::GIT_TIMED_OUT);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // Inside its deadline a call behaves as it does without one.
+    let quick = Git::at(&test.repo)
+        .deadline(Some(Instant::now() + Duration::from_secs(30)))
+        .run(["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert_eq!(quick.as_deref(), Ok("main"));
+    // A capture that cannot read the tree in time records nothing.
+    fs::write(test.repo.join("new.txt"), "x\n").unwrap();
+    let late = checkpoint::create_within(&test.repo, "late", Some(Duration::ZERO));
+    assert!(late.unwrap_err().ends_with(crate::git::GIT_TIMED_OUT));
+    assert!(checkpoint::list(&test.repo).unwrap().is_empty());
+    assert_eq!(test.git(&["status", "--porcelain"]), "?? new.txt");
+}
+
+/// An agent running in an ordinary shell pane reports `UserPromptSubmit`
+/// through its hook; a pane in a worktree is checkpointed at that moment, a
+/// pane in the workspace is not.
+#[cfg(unix)]
+#[test]
+fn prompt_submit_hooks_checkpoint_shell_panes_in_worktrees() {
+    let test = TestRepo::new();
+    let daemon = TestDaemon::spawn_with_cwd(
+        Config {
+            shell: Some("/bin/sh".to_string()),
+            agent_probe_interval_ms: Some(0),
+            worktree_dir: Some(test.worktrees.to_string_lossy().to_string()),
+            ..Config::default()
+        },
+        test.repo.clone(),
+    );
+    let client = daemon.client();
+    let created: Value = client
+        .request(DaemonRequest::WorktreeCreate {
+            repo: None,
+            name: "tui".into(),
+            branch: None,
+            base: None,
+        })
+        .expect("create worktree");
+    let path = PathBuf::from(created["path"].as_str().unwrap());
+    let in_worktree: Pane = client
+        .request(DaemonRequest::CreatePane {
+            title: None,
+            profile: None,
+            cwd: Some(path.to_string_lossy().to_string()),
+        })
+        .expect("pane in worktree");
+    let in_workspace: Pane = client
+        .request(DaemonRequest::CreatePane {
+            title: None,
+            profile: None,
+            cwd: None,
+        })
+        .expect("pane in workspace");
+
+    let shell_pid = |pane_id: &str| -> u32 {
+        client
+            .request::<CommandOk>(DaemonRequest::EnsurePaneTerminal {
+                pane_id: pane_id.to_string(),
+            })
+            .expect("ensure terminal");
+        client
+            .request::<CommandOk>(DaemonRequest::SendInput {
+                pane_id: pane_id.to_string(),
+                input: "echo SHELLPID=$$\n".to_string(),
+            })
+            .expect("print pid");
+        for _ in 0..200 {
+            let found: Value = client
+                .request(DaemonRequest::SearchScrollback {
+                    pane_id: pane_id.to_string(),
+                    needle: "SHELLPID=".to_string(),
+                    ignore_case: false,
+                    limit: 0,
+                })
+                .expect("search");
+            let pid = found["matches"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|hit| hit["text"].as_str())
+                .filter_map(|text| text.strip_prefix("SHELLPID="))
+                .filter_map(|rest| rest.trim().parse::<u32>().ok())
+                .next();
+            if let Some(pid) = pid {
+                return pid;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        panic!("pane {pane_id} never printed its shell pid");
+    };
+    let signal = |pid: u32, event: &str| -> Value {
+        client
+            .request(DaemonRequest::AgentSignal {
+                pid,
+                event: event.to_string(),
+                notification_type: None,
+                message: None,
+                session_id: Some("s1".to_string()),
+            })
+            .expect("signal")
+    };
+    let labels = |dir: &Path| -> Vec<String> {
+        checkpoint::list(dir)
+            .unwrap()
+            .into_iter()
+            .map(|checkpoint| checkpoint.label)
+            .collect()
+    };
+
+    let worktree_pid = shell_pid(&in_worktree.id);
+    fs::write(path.join("notes.txt"), "one\n").unwrap();
+    // Only the start of a turn captures.
+    assert_eq!(signal(worktree_pid, "PreToolUse")["mapped"], json!(true));
+    assert!(labels(&path).is_empty());
+    let mapped = signal(worktree_pid, "UserPromptSubmit");
+    assert_eq!(mapped["pane_id"], json!(in_worktree.id));
+    assert_eq!(labels(&path), [format!("{} before prompt", in_worktree.id)]);
+    // Nothing changed since: no second checkpoint.
+    signal(worktree_pid, "UserPromptSubmit");
+    assert_eq!(labels(&path).len(), 1);
+    fs::write(path.join("notes.txt"), "two\n").unwrap();
+    signal(worktree_pid, "UserPromptSubmit");
+    assert_eq!(labels(&path).len(), 2);
+
+    // The pane's ledger carries each capture and what triggered it.
+    let ledger: Value = client
+        .request(DaemonRequest::PaneLedger {
+            pane_id: in_worktree.id.clone(),
+            limit: 0,
+            verify: false,
+        })
+        .expect("pane ledger");
+    let captures: Vec<&Value> = ledger["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|record| record["type"] == json!("checkpoint.created"))
+        .collect();
+    assert_eq!(captures.len(), 2);
+    assert_eq!(captures[0]["payload"]["trigger"], json!("hook"));
+    assert_eq!(captures[0]["payload"]["id"], json!(1));
+
+    // A pane in the workspace itself is left alone under the default mode.
+    let workspace_pid = shell_pid(&in_workspace.id);
+    fs::write(test.repo.join("scratch.txt"), "x\n").unwrap();
+    assert_eq!(
+        signal(workspace_pid, "UserPromptSubmit")["pane_id"],
+        json!(in_workspace.id)
+    );
+    assert!(labels(&test.repo).is_empty());
     daemon.shutdown();
 }

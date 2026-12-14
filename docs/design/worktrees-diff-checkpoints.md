@@ -48,7 +48,9 @@ A pane is started in a worktree with a `cwd` on `create_pane` or
 it rather than treating the worktree as a workspace.
 
 Removal is refused while the worktree has uncommitted work or a pane
-started in it, unless forced. Deleting the branch is a separate flag and
+started in it, unless forced. A forced removal closes those panes first: a
+pane left in a deleted directory can do nothing useful, and on Windows its
+open handle would block the removal. Deleting the branch is a separate flag and
 uses `git branch -d`: a branch with unmerged commits is kept and reported,
 never force-deleted. Worktrees the daemon did not create are listed but
 never removed.
@@ -90,22 +92,37 @@ restoring that checkpoint. It then deletes files created since the target
 and restores the rest. The index is left alone and ignored files are never
 touched.
 
-Agent panes are checkpointed automatically before each message sent to
-them. `auto_checkpoint` controls which: `worktrees` (default; panes started
-in their own directory), `all`, or `off`. The capture is synchronous and
-best effort: outside a git repository, or on failure, the message is still
-sent. There is deliberately no timeout that skips the capture; a skipped
-checkpoint is a turn that cannot be undone.
+Panes are checkpointed automatically at the start of each agent turn. For a
+chat-style agent pane that is just before a message is sent to it. For an
+agent running in an ordinary shell pane it is the `UserPromptSubmit` report
+from the agent's hook (`sgian ctl hook`), so it needs the hook installed.
+`auto_checkpoint` controls which panes: `worktrees` (default; panes started
+in their own directory), `all`, or `off`. A shell that has changed directory
+is followed, but never out of the worktree its pane was given.
+
+The capture is synchronous and best effort: outside a git repository, or on
+failure, the turn still goes ahead. Reading the working tree is limited to
+10 seconds, because a message or a hook is waiting on it. A capture that
+runs out of time is abandoned, the pane's ledger gets a `checkpoint.skipped`
+record with the reason, and the turn proceeds without a snapshot to return
+to. A checkpoint asked for explicitly has no limit.
 
 Removing a managed worktree deletes its checkpoints.
 
 ## Permissions
 
 `worktree_list`, `git_diff` and `checkpoint_list` need the read scope; the
-rest need write. These requests are not ledgered yet: the ledger is keyed by
-pane or project, and a worktree is neither. They are logged as structured
-daemon events (`worktree_create`, `worktree_remove`, `checkpoint_create`,
-`checkpoint_restore`).
+rest need write. A hook report from a credential needs write already, so a
+read-only credential cannot cause a checkpoint.
+
+Every change is recorded in a ledger kept per repository, shared by all its
+worktrees. Its key is `git-` and 12 hex digits of the SHA-256 of the
+repository's common git directory; responses carry it as `ledger`, and
+`sgian ctl ledger <key>` reads it. The record types are `worktree.created`,
+`worktree.removed`, `checkpoint.created`, `checkpoint.restored` and
+`checkpoint.cleared`. When a pane was the target, or was closed by a forced
+removal, the same record also goes in that pane's ledger, which is what a
+project ledger gathers. The structured daemon log events remain.
 
 ## Not built yet
 
@@ -114,8 +131,5 @@ daemon events (`worktree_create`, `worktree_remove`, `checkpoint_create`,
    existing lease and send path and recorded in the ledger.
 3. Commit, push and pull request creation, and feeding failing checks back
    to an agent as quoted, untrusted text the user sees before it is sent.
-4. Checkpoints for agents running in shell panes, driven by the
-   `UserPromptSubmit` hook the daemon already receives.
-5. A per-project setup script after worktree creation, approved once by
+4. A per-project setup script after worktree creation, approved once by
    content hash.
-6. Ledger records for worktree and checkpoint changes.

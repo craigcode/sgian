@@ -12,7 +12,8 @@ follow SemVer once the first public tag exists.
   `sgian ctl new --worktree NAME` starts a shell or agent pane in one
   (creating it if needed). Ignored files listed in `.worktreeinclude` are
   copied into a new worktree. Removal is refused while a worktree has
-  uncommitted work or a pane in it, and a branch is deleted only when merged.
+  uncommitted work or a pane in it; `--force` closes those panes and
+  discards the work. A branch is deleted only when merged.
   `create_pane` and `create_agent_pane` accept an optional `cwd`.
 - `sgian ctl diff` shows what changed in a pane, worktree or repository,
   untracked files included: everything uncommitted by default, or `--staged`,
@@ -21,8 +22,15 @@ follow SemVer once the first public tag exists.
   working tree to a hidden git ref without touching the branch, index or
   files, and restores it; the state before a restore is saved first, so a
   restore can be undone. `sgian ctl diff --from N [--to N]` compares
-  checkpoints. Agent panes started in a worktree are checkpointed before
-  each message sent to them (`auto_checkpoint`: `worktrees`, `all` or `off`).
+  checkpoints. Panes started in a worktree are checkpointed at the start of
+  each agent turn: chat-style agent panes before each message, and agents in
+  shell panes when their hook reports `UserPromptSubmit`
+  (`auto_checkpoint`: `worktrees`, `all` or `off`). An automatic capture
+  that takes longer than 10 seconds is skipped and noted in the pane's
+  ledger.
+- Worktree and checkpoint changes are recorded in a per-repository ledger
+  (`git-<hash>`, named in each response) and in the ledger of the pane they
+  were made through.
 - Config keys `worktree_dir` and `auto_checkpoint`.
 
 See [the design note](docs/design/worktrees-diff-checkpoints.md). The native

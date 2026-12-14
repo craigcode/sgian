@@ -398,13 +398,14 @@ access were already level; the gaps are below, in build order.
 
 - Shipped in the daemon and `sgian ctl`: managed worktrees with
   `.worktreeinclude`, panes started in a worktree (`cwd`), review diffs with
-  untracked files, checkpoints on hidden refs with restore and undo, and an
-  automatic checkpoint before each message to a worktree agent pane.
+  untracked files, checkpoints on hidden refs with restore and undo, an
+  automatic checkpoint at the start of each agent turn in a worktree pane
+  (chat-style panes on send, shell panes through the `UserPromptSubmit`
+  hook), and ledger records for every worktree and checkpoint change.
 - Open: the diff pane and worktree controls in the macOS, Windows and web
   clients; line comments sent back to the agent; commit, push and pull
-  request creation with failing checks fed back to an agent; checkpoints for
-  agents in shell panes via the `UserPromptSubmit` hook; a hash-approved
-  per-project setup script; ledger records for these changes.
+  request creation with failing checks fed back to an agent; a hash-approved
+  per-project setup script.
 
 **Phase 2: notifications and status.** Native macOS and Windows
 notifications on needs-input and done. Read the OSC 7501 program status

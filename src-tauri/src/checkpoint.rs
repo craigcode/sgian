@@ -19,6 +19,7 @@
 
 use std::fs;
 use std::path::{Component, Path};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -139,9 +140,13 @@ pub(crate) fn resolve(dir: &Path, id: &str) -> Result<Checkpoint, String> {
 
 /// Write the working tree (tracked changes and untracked files; nothing
 /// ignored) as a tree object, without touching the user's index.
-fn snapshot_tree(root: &Path) -> Result<String, String> {
+fn snapshot_tree(root: &Path, deadline: Option<Instant>) -> Result<String, String> {
     let scratch = ScratchIndex::copy_of(root, "checkpoint")?;
-    let git = || Git::at(root).env("GIT_INDEX_FILE", scratch.path());
+    let git = || {
+        Git::at(root)
+            .env("GIT_INDEX_FILE", scratch.path())
+            .deadline(deadline)
+    };
     git()
         .run(["add", "--all", "--", "."])
         .map_err(|error| format!("could not snapshot the working tree: {error}"))?;
@@ -161,9 +166,21 @@ fn tree_of(root: &Path, commit: &str) -> Option<String> {
 
 /// Capture the working tree `dir` is in as a new checkpoint.
 pub(crate) fn create(dir: &Path, label: &str) -> Result<CheckpointCreated, String> {
+    create_within(dir, label, None)
+}
+
+/// [`create`], giving up if reading the working tree takes longer than
+/// `limit`. Reading the tree is the only step whose cost grows with the
+/// repository; a capture abandoned there has written nothing but unreferenced
+/// objects, which git collects on its own.
+pub(crate) fn create_within(
+    dir: &Path,
+    label: &str,
+    limit: Option<Duration>,
+) -> Result<CheckpointCreated, String> {
     let root = toplevel(dir)?;
     let label = clean_label(label);
-    let tree = snapshot_tree(&root)?;
+    let tree = snapshot_tree(&root, limit.map(|limit| Instant::now() + limit))?;
     let existing = list_in(&root)?;
     if let Some(latest) = existing.last() {
         if tree_of(&root, &latest.commit).as_deref() == Some(tree.as_str()) {
