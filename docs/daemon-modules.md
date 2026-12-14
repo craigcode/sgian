@@ -22,14 +22,19 @@ API: the wire contract is the JSON in `docs/native-ipc.md`.
 | `output_guard.rs` | 597 | `OutputTricks` and the scanner for output that hides something from a person. |
 | `ledger.rs` | 469 | Keyboard leases (`LeasePolicy`, `HeldLease`, predicates), the hash-chained ledger writer and verifier, `AgentUsage` from the status line. |
 | `notes.rs` | 538 | Per-project shared context notes under `<repo>/.sgian/projects/<name>/notes/`: ledgered writes, scrub on read, the `project_notes_changed` watch. |
+| `git.rs` | 220 | The one place the daemon runs `git`: environment scrubbing, output capture, repository and commit helpers. |
+| `worktree.rs` | 590 | Managed git worktrees: naming and layout, create with a `--no-track` branch and recorded base, `.worktreeinclude` copying, list, guarded remove. |
+| `gitdiff.rs` | 430 | Review diffs: scopes, the scratch index that makes untracked files visible, `--name-status`/`--numstat` parsing, size limits. |
+| `checkpoint.rs` | 310 | Working-tree checkpoints on hidden refs: capture, list, restore with an undo point, clear. |
 | `probe.rs` | 450 | `claude agents --json` mapping, process-table and Kranz-worker parsing, projects and roll-ups, hook-to-attention, pid placement. |
 | `serve.rs` | 1,560 | `run_daemon`, dual local + opt-in `127.0.0.1` loopback TCP accept loop (peer-uid check on Unix sockets, mandatory `client_token` on loopback TCP), the hello gate, subscriptions, the framed request loop. |
 | `daemon_client.rs` | 1,540 | `DaemonConnection` and the ctl-side `DaemonClient` (local socket/pipe + loopback TCP), token and data-dir helpers. |
 | `machines.rs` | 1,600 | Saved remote workspaces (`machines`, #114): `MachineEntry` validation, global `config.json` + `0600` token storage, SSH/SSM endpoint discovery, client-owned `ssh -N -L` and `--ssm-tunnel` lifecycle, `MachineReconnectSpec`, and `<machine>/<pane>` resolution. |
 | `ssm.rs` | 3,450 | AWS SSM Session Manager M5 transport (#115): `AgentMessage` binary codec, `SsmStreamState` (deferred-ACK backpressure, out-of-order reassembly, EWMA retransmit, `ResumeSession` replay), AWS KMS AES-256-GCM session encryption (`KMSEncryption` / `EncChallenge`), `xtaci/smux` v1 port-forwarding multiplexer, `ws://`/`wss://` (`rustls`) MGS client, `ClientLeaseTracker`, and `session-manager-plugin` capture shim. |
 | `ctl.rs` | 6,350 | `sgian ctl`: option parsing (`--workspace`, `--machine`), every command (`ctl machine`, steering verbs, grants, projects, leases), its argument parser and printer, the help text. |
+| `ctl_git.rs` | 620 | `sgian ctl worktree`, `diff` and `checkpoint`: parsers and printers. |
 | `serve_http.rs` | 889 | `sgian ctl serve`: the loopback HTTP host for the web client (embedded assets, `/api/invoke`, `/api/events` as SSE, read-only gate, Host check). |
-| `tests/` | ~21,000 | The unit and in-process integration suite: `mod.rs` (shared transport helpers), `harness.rs` (`TestDaemon`), and one file per area (terminal, env_scrub, ctl_parsers, ctl_run, observability, lifecycle, config, agents, lease_identity, notes, grants). |
+| `tests/` | ~21,000 | The unit and in-process integration suite: `mod.rs` (shared transport helpers), `harness.rs` (`TestDaemon`), and one file per area (terminal, env_scrub, ctl_parsers, ctl_run, observability, lifecycle, config, agents, lease_identity, notes, grants, gitops). |
 
 Where to start for a change: a new request is a variant in `lib.rs`, a
 scope in `identity.rs::request_scope`, a handler on `DaemonServer`, a ctl
