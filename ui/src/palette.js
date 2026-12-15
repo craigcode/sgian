@@ -103,6 +103,12 @@ export function buildPaletteCommands(controller) {
       run: () => controller.openOverview(),
     },
     {
+      id: "review",
+      label: "Review changes",
+      keywords: ["diff", "git", "worktree", "checkpoint", "restore", "undo"],
+      run: () => void controller.review?.open(),
+    },
+    {
       id: "lease-take",
       label: "Take keyboard for active pane",
       keywords: ["lease", "keyboard", "take", "hold", "takeover"],

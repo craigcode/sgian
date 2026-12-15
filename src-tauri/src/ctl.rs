@@ -790,7 +790,36 @@ pub(crate) fn run_control_cli_from_args(args: &[String]) -> Result<(), String> {
         }
         "new" => {
             let client = connect_or_spawn()?;
-            control_new_pane(&client, &sub_args, options.json)
+            control_new_pane(
+                &client,
+                &sub_args,
+                effective_machine.is_none(),
+                options.json,
+            )
+        }
+        "worktree" => {
+            if has_help_flag(&sub_args) {
+                return print_control_help();
+            }
+            let parsed = parse_worktree_args(&sub_args)?;
+            let client = connect_or_spawn()?;
+            control_worktree(&client, parsed, effective_machine.is_none(), options.json)
+        }
+        "diff" => {
+            if has_help_flag(&sub_args) {
+                return print_control_help();
+            }
+            let parsed = parse_diff_args(&sub_args)?;
+            let client = connect_or_spawn()?;
+            control_diff(&client, parsed, effective_machine.is_none(), options.json)
+        }
+        "checkpoint" => {
+            if has_help_flag(&sub_args) {
+                return print_control_help();
+            }
+            let parsed = parse_checkpoint_args(&sub_args)?;
+            let client = connect_or_spawn()?;
+            control_checkpoint(&client, parsed, effective_machine.is_none(), options.json)
         }
         "status" => {
             let client = connect_existing()?;
@@ -1419,6 +1448,13 @@ pub(crate) struct ParsedNewPaneArgs {
     pub(crate) profile: Option<String>,
     /// `--project NAME`: put the new pane in a project right away.
     pub(crate) project: Option<String>,
+    /// `--cwd PATH`: start the pane in this directory.
+    pub(crate) cwd: Option<String>,
+    /// `--worktree NAME`: start the pane in a managed worktree, creating it
+    /// (on `--branch`, from `--base`) when it does not exist.
+    pub(crate) worktree: Option<String>,
+    pub(crate) branch: Option<String>,
+    pub(crate) base: Option<String>,
 }
 
 pub(crate) fn parse_new_pane_args_with_spec(args: &[String]) -> Result<ParsedNewPaneArgs, String> {
@@ -1427,6 +1463,10 @@ pub(crate) fn parse_new_pane_args_with_spec(args: &[String]) -> Result<ParsedNew
     let mut model = None;
     let mut profile = None;
     let mut project = None;
+    let mut cwd = None;
+    let mut worktree = None;
+    let mut branch = None;
+    let mut base = None;
     let mut title_args = Vec::with_capacity(args.len());
     let mut index = 0;
     while index < args.len() {
@@ -1442,6 +1482,23 @@ pub(crate) fn parse_new_pane_args_with_spec(args: &[String]) -> Result<ParsedNew
                 project = Some(
                     args.get(index + 1)
                         .ok_or_else(|| "--project requires a name".to_string())?
+                        .clone(),
+                );
+                index += 2;
+            }
+            flag @ ("--cwd" | "--worktree" | "--branch" | "--base") => {
+                let (slot, what) = match flag {
+                    "--cwd" => (&mut cwd, "a directory"),
+                    "--worktree" => (&mut worktree, "a worktree name"),
+                    "--branch" => (&mut branch, "a branch name"),
+                    _ => (&mut base, "a branch or commit"),
+                };
+                if slot.is_some() {
+                    return Err(format!("{flag} given more than once"));
+                }
+                *slot = Some(
+                    args.get(index + 1)
+                        .ok_or_else(|| format!("{flag} requires {what}"))?
                         .clone(),
                 );
                 index += 2;
@@ -1503,6 +1560,12 @@ pub(crate) fn parse_new_pane_args_with_spec(args: &[String]) -> Result<ParsedNew
         }
     }
     let title = parse_name_option(&title_args)?;
+    if cwd.is_some() && worktree.is_some() {
+        return Err("--cwd and --worktree cannot be combined".to_string());
+    }
+    if worktree.is_none() && (branch.is_some() || base.is_some()) {
+        return Err("--branch and --base apply only with --worktree".to_string());
+    }
     Ok(ParsedNewPaneArgs {
         agent,
         title,
@@ -1510,15 +1573,36 @@ pub(crate) fn parse_new_pane_args_with_spec(args: &[String]) -> Result<ParsedNew
         model,
         profile,
         project,
+        cwd,
+        worktree,
+        branch,
+        base,
     })
 }
 
 pub(crate) fn control_new_pane(
     client: &DaemonClient,
     args: &[String],
+    default_to_cwd: bool,
     json_output: bool,
 ) -> Result<(), String> {
     let mut parsed = parse_new_pane_args_with_spec(args)?;
+    let pane_cwd = match parsed.worktree.take() {
+        Some(name) => {
+            // A worktree pane is named after its worktree unless told otherwise.
+            if parsed.title.is_none() && parsed.profile.is_none() {
+                parsed.title = Some(name.clone());
+            }
+            Some(ensure_worktree_for_pane(
+                client,
+                &name,
+                parsed.branch.take(),
+                parsed.base.take(),
+                default_to_cwd,
+            )?)
+        }
+        None => parsed.cwd.take(),
+    };
     if let Some(profile_name) = parsed.profile.clone() {
         let config_value: Value = client.request(DaemonRequest::GetConfig)?;
         let config: Config = serde_json::from_value(config_value)
@@ -1544,12 +1628,14 @@ pub(crate) fn control_new_pane(
     }
     let pane: Pane = if parsed.agent {
         client.request(DaemonRequest::CreateAgentPaneWithSpec {
+            cwd: pane_cwd,
             title: parsed.title,
             backend: parsed.backend,
             model: parsed.model,
         })?
     } else {
         client.request(DaemonRequest::CreatePane {
+            cwd: pane_cwd,
             title: parsed.title,
             profile: parsed.profile,
         })?
@@ -3893,6 +3979,7 @@ pub(crate) fn control_exec(
             .title
             .or_else(|| command.split_whitespace().next().map(String::from));
         Some(client.request::<Pane>(DaemonRequest::CreatePane {
+            cwd: None,
             title: inferred_title,
             profile: None,
         })?)
@@ -6158,12 +6245,43 @@ Commands (PANE is a pane id or title; defaults to the active pane):
                                 IPC discovery metadata (never prints the token)
   panes | list                  List panes in the workspace
   new [--agent] [--backend claude|droid|codex|gemini] [--model ID] [--profile NAME] [--project NAME] [--name NAME]
+      [--worktree NAME [--branch B] [--base REF] | --cwd PATH]
                                 Create a pane (alias: pane new).
                                   --agent defaults to Claude
                                   --backend selects the agent CLI
                                   --model selects that CLI's model id
                                   --profile applies a named config profile
                                   Provider/model are immutable for the pane.
+                                  --worktree starts it in a managed git worktree,
+                                  creating the worktree if it does not exist
+                                  --cwd starts it in any existing directory
+  worktree create <NAME> [--branch B] [--base REF] [--repo PATH]
+                                Create an isolated checkout outside the repository
+                                  on a new branch (default: NAME) cut from REF
+                                  (default: the remote's default branch, else HEAD).
+                                  Ignored paths listed in .worktreeinclude are copied in.
+  worktree [list] [--repo PATH] List the repository's worktrees: name, branch,
+                                  clean/dirty, the panes started in each, path
+  worktree remove <NAME> [--force] [--delete-branch] [--repo PATH]
+                                Remove a managed worktree. Refused while it has
+                                  uncommitted work or a pane in it; --force
+                                  discards the work and closes those panes.
+                                  --delete-branch deletes the branch only if merged.
+  diff [--pane PANE | --worktree NAME | --repo PATH]
+       [--staged | --unstaged | --branch [--base REF]] [--stat] [-- PATH]
+                                Show what changed, untracked files included.
+                                  Default: everything uncommitted. --branch: all the
+                                  branch's work since it left its base. With no
+                                  target, the checkout the command is run from.
+  diff --from N [--to N]        Compare two checkpoints, or one with the working tree
+  checkpoint create [--label TEXT] [--pane PANE | --worktree NAME | --repo PATH]
+                                Snapshot the working tree to a hidden git ref;
+                                  the branch, index and files are left untouched
+  checkpoint [list]             List the working tree's checkpoints
+  checkpoint restore <N|latest> Put the files back to a checkpoint. The state
+                                  before the restore is saved first, so it can
+                                  be undone; ignored files are never touched.
+  checkpoint clear              Delete the working tree's checkpoints
   status [PANE]                 Show a pane's status   (alias: pane status)
   status --verbose              Show daemon-level runtime detail (subscribers,
                                 pane states, uptime, effective config summary)
