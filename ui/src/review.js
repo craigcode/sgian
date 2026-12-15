@@ -38,9 +38,106 @@ export function createReviewState() {
     error: "",
     notice: "",
     // A destructive action waiting for its second click:
-    // { kind: "remove" | "restore", id }.
+    // { kind: "remove" | "restore" | "clear-comments", id }.
     confirm: null,
+    // Line comments not yet sent: { id, target, path, side, line, code, body }.
+    // They outlive the dialog, so closing it to look at something loses
+    // nothing; `target` is the worktree they were written in (null for the
+    // workspace's own checkout).
+    comments: [],
   };
+}
+
+// A quoted line of code is cut here: the agent has the file, the quote only
+// has to say which line.
+const QUOTE_LIMIT = 200;
+
+/**
+ * Where a diff line sits for a comment: a removed line by its old number,
+ * anything else by its new one. Null for hunk headers and notes.
+ */
+export function commentAnchor(line) {
+  if (line?.type === "del") return { side: "old", line: line.oldLine };
+  if (line?.type === "add" || line?.type === "context") return { side: "new", line: line.newLine };
+  return null;
+}
+
+/** Whether `comment` belongs on `path` at `anchor`. */
+export function commentAt(comment, path, anchor) {
+  return (
+    Boolean(anchor) &&
+    comment.path === path &&
+    comment.side === anchor.side &&
+    comment.line === anchor.line
+  );
+}
+
+/** Comments in reading order: by file, then by line. */
+export function sortComments(comments) {
+  return [...comments].sort(
+    (a, b) => a.path.localeCompare(b.path) || a.line - b.line || (a.side === "old" ? -1 : 1),
+  );
+}
+
+/** The comments written in `target`, in reading order. */
+export function commentsFor(review, target) {
+  return sortComments(review.comments.filter((comment) => comment.target === target));
+}
+
+function indent(text, prefix) {
+  return text
+    .split("\n")
+    .map((line) => `${prefix}${line}`.trimEnd())
+    .join("\n");
+}
+
+/** The message an agent gets for `comments`, written in `target`. */
+export function formatComments(comments, target) {
+  const where = target ? `worktree ${target}` : "this workspace";
+  const count = comments.length === 1 ? "a comment" : `${comments.length} comments`;
+  const items = sortComments(comments).map((comment, index) => {
+    const place =
+      comment.side === "old"
+        ? `${comment.path}, removed line ${comment.line}`
+        : `${comment.path}:${comment.line}`;
+    const code =
+      comment.code.length > QUOTE_LIMIT ? `${comment.code.slice(0, QUOTE_LIMIT)}…` : comment.code;
+    return `${index + 1}. ${place}\n${indent(code, "   > ")}\n${indent(comment.body.trim(), "   ")}`;
+  });
+  return (
+    `I reviewed the changes in ${where} and left ${count}. ` +
+    "Please address each one, then tell me what you changed.\n\n" +
+    items.join("\n\n")
+  );
+}
+
+/**
+ * The open panes to offer for sending comments: those started in `target`
+ * first, then the rest. The default is the first agent pane in `target`,
+ * else its first pane, else the active one.
+ *
+ * @param {Array} worktrees `worktree_list` entries
+ * @param {string|null} target
+ * @param {Map<string, {kind?: string}>} panes the app's open panes
+ * @param {string|null} activePaneId
+ */
+export function sendTargets(worktrees, target, panes, activePaneId) {
+  const entry = (worktrees ?? []).find((item) =>
+    target === null ? !item.managed : item.managed && item.name === target,
+  );
+  const inManaged = new Set(
+    (worktrees ?? []).filter((item) => item.managed).flatMap((item) => item.panes ?? []),
+  );
+  // The checkout's own entry lists every pane under it, managed worktrees
+  // included when they live inside it.
+  const here = (entry?.panes ?? []).filter(
+    (id) => panes.has(id) && (target !== null || !inManaged.has(id)),
+  );
+  const others = Array.from(panes.keys()).filter((id) => !here.includes(id));
+  const fallback = panes.has(activePaneId) ? activePaneId : (others[0] ?? null);
+  const preferred =
+    here.find((id) => panes.get(id)?.kind === "agent") ?? here[0] ?? fallback;
+  return { here, others, preferred };
 }
 
 /**
@@ -142,8 +239,19 @@ function messageOf(error) {
  * @param {() => void} deps.notify
  * @param {(cwd: string, kind: "shell"|"agent", title: string) => Promise<void>} deps.startPaneIn
  * @param {() => void} deps.focusActiveSurface
+ * @param {(paneId: string, text: string) => "sent"|"drafted"|"pasted"} deps.deliver
+ *   Puts text in front of a pane's agent; throws when it cannot.
+ * @param {(paneId: string) => void} deps.focusPane
  */
-export function createReviewController({ state, invoke, notify, startPaneIn, focusActiveSurface }) {
+export function createReviewController({
+  state,
+  invoke,
+  notify,
+  startPaneIn,
+  focusActiveSurface,
+  deliver,
+  focusPane,
+}) {
   const review = state.review;
   // Bumped whenever what is being looked at changes, so an answer for the
   // previous worktree or scope cannot land on the current one.
@@ -161,6 +269,9 @@ export function createReviewController({ state, invoke, notify, startPaneIn, foc
   async function loadWorktrees() {
     const listed = await call("worktree_list");
     review.worktrees = Array.isArray(listed?.worktrees) ? listed.worktrees : [];
+    // Comments in a worktree that is gone have nowhere to go.
+    const live = new Set(review.worktrees.filter((entry) => entry.managed).map((entry) => entry.name));
+    review.comments = review.comments.filter((comment) => comment.target === null || live.has(comment.target));
     if (review.target && !review.worktrees.some((entry) => entry.managed && entry.name === review.target)) {
       review.target = null;
       review.scope = "uncommitted";
@@ -394,6 +505,70 @@ export function createReviewController({ state, invoke, notify, startPaneIn, foc
     });
   }
 
+  /**
+   * Add a comment on `path` at `anchor` (from commentAnchor), or replace the
+   * one already there. An empty body removes it.
+   */
+  function saveComment(path, anchor, code, body) {
+    if (!path || !anchor) return;
+    const text = String(body ?? "");
+    const at = review.comments.findIndex(
+      (comment) => comment.target === review.target && commentAt(comment, path, anchor),
+    );
+    if (!text.trim()) {
+      if (at >= 0) review.comments.splice(at, 1);
+    } else if (at >= 0) {
+      review.comments[at] = { ...review.comments[at], body: text };
+    } else {
+      review.comments.push({
+        id: crypto.randomUUID(),
+        target: review.target,
+        path,
+        side: anchor.side,
+        line: anchor.line,
+        code: String(code ?? ""),
+        body: text,
+      });
+    }
+    notify();
+  }
+
+  function deleteComment(id) {
+    review.comments = review.comments.filter((comment) => comment.id !== id);
+    notify();
+  }
+
+  function clearComments() {
+    review.confirm = null;
+    review.comments = review.comments.filter((comment) => comment.target !== review.target);
+    notify();
+  }
+
+  /**
+   * Send this worktree's comments to `paneId`, then close the panel on that
+   * pane. The comments are kept if delivery fails.
+   */
+  function sendComments(paneId) {
+    const comments = commentsFor(review, review.target);
+    if (comments.length === 0 || !paneId) return false;
+    review.error = "";
+    review.notice = "";
+    try {
+      deliver(paneId, formatComments(comments, review.target));
+    } catch (error) {
+      review.error = messageOf(error);
+      notify();
+      return false;
+    }
+    const sent = new Set(comments.map((comment) => comment.id));
+    review.comments = review.comments.filter((comment) => !sent.has(comment.id));
+    focusPane(paneId);
+    // Land on the pane the comments went to, not where the dialog was opened.
+    review.focusRestore = null;
+    close();
+    return true;
+  }
+
   return {
     open,
     close,
@@ -408,5 +583,9 @@ export function createReviewController({ state, invoke, notify, startPaneIn, foc
     removeWorktree,
     createCheckpoint,
     restoreCheckpoint,
+    saveComment,
+    deleteComment,
+    clearComments,
+    sendComments,
   };
 }

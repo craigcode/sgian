@@ -141,6 +141,26 @@ that was confirmed.
 The combined patch is fetched once and split by file. When it was cut at its
 size limit, the files missing from it are fetched one at a time.
 
+Line comments: `+` beside a diff line opens a comment on it. A removed line
+is anchored by its old number, anything else by its new one, and each line
+holds one comment. Comments belong to the worktree they were written in and
+stay in the page's memory while the panel is closed; they are dropped when
+that worktree is removed, and are not saved anywhere else. Send puts them in
+one message, by file and line, each quoting its line (cut at 200
+characters), and goes to the pane picked: the panes started in that worktree
+come first, an agent among them by default. Delivery uses the paths a person
+typing would use, so the pane's lease applies:
+
+- a chat agent gets `send_agent_message`, or the text in its draft while a
+  turn is running;
+- a terminal gets the text pasted at its prompt, without Enter, for the
+  person to read and submit. A terminal that has not turned bracketed paste
+  on is refused, because each line would arrive as its own Enter and a shell
+  would run them.
+
+Sent comments are cleared and the panel closes on that pane; if delivery
+fails they are kept. Sends are not written to a ledger.
+
 The served page names a pane or a managed worktree, never a repository path:
 `git_diff` is a read, and a read-only view could otherwise diff any
 repository on the desk machine. A read-only view can see uncommitted and
@@ -150,8 +170,7 @@ needs `--allow-write`.
 ## Not built yet
 
 1. A diff pane and worktree controls in the native macOS and Windows clients.
-2. Line comments on a diff, sent back to the pane's agent through the
-   existing lease and send path and recorded in the ledger.
+2. Comments on a range of lines, and a record of sent comments in the ledger.
 3. Commit, push and pull request creation, and feeding failing checks back
    to an agent as quoted, untrusted text the user sees before it is sent.
 4. A per-project setup script after worktree creation, approved once by

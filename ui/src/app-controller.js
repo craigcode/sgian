@@ -1900,16 +1900,51 @@ export function createAppController({
     if (failure) throw failure;
   }
 
+  /**
+   * Put review comments in front of a pane's agent. A chat agent gets them
+   * as a message, or in its draft while a turn is running; a terminal gets
+   * them pasted at its prompt, unsent, for the person to read and submit.
+   */
+  function deliverToPane(paneId, text) {
+    if (!state.panes.has(paneId)) throw new Error("That pane has closed.");
+    if (paneIsAgent(paneId)) {
+      if (getOrCreateChat(paneId).busy) {
+        const draft = state.chatDrafts.get(paneId) || "";
+        setChatDraft(paneId, draft ? `${draft}\n\n${text}` : text);
+        return "drafted";
+      }
+      sendAgentMessage(paneId, text);
+      return "sent";
+    }
+    const terminal = state.terminalViews.get(paneId)?.terminal;
+    if (!terminal) throw new Error("That pane's terminal is not open here.");
+    // Without bracketed paste, every line would reach the program as its
+    // own Enter: a shell would run each one.
+    if (!terminal.modes?.bracketedPasteMode) {
+      throw new Error(
+        "That pane is not at a prompt that takes a multi-line paste. Send to an agent pane instead.",
+      );
+    }
+    terminal.paste(text);
+    return "pasted";
+  }
+
   const review = createReviewController({
     state,
     invoke: invokeWithTimeout,
     notify,
     startPaneIn,
     focusActiveSurface,
+    deliver: deliverToPane,
+    focusPane,
   });
 
   function handleGlobalKey(event) {
     if (state.paletteOpen || state.overviewOpen || state.review.open || state.leaseDialog) {
+      // A review comment being written takes Escape to cancel itself.
+      if (event.key === "Escape" && state.review.open && event.target?.closest?.(".review-comment-editor")) {
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();

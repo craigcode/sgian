@@ -2314,6 +2314,136 @@ h3.md-heading {
   margin: 10px 14px;
 }
 
+.review-button.primary {
+  border-color: var(--green);
+}
+
+.review-modal textarea:focus-visible {
+  border-color: var(--green);
+  outline: none;
+}
+
+.review-diff .review-comment-cell {
+  min-width: 0;
+  width: 22px;
+  padding: 0 2px;
+}
+
+/* Shown on the line under the pointer or keyboard; always on touch screens,
+   which have no hover. */
+.review-comment-add {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-soft);
+  color: var(--text);
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.review-diff tr:hover .review-comment-add,
+.review-comment-add:focus-visible {
+  opacity: 1;
+}
+
+.review-comment-add:focus-visible,
+.review-comment-add:hover {
+  border-color: var(--green);
+  outline: none;
+}
+
+@media (hover: none) {
+  .review-comment-add {
+    opacity: 0.6;
+  }
+}
+
+.review-diff tr[data-commented] .review-comment-cell {
+  box-shadow: inset 3px 0 var(--amber);
+}
+
+/* Kept at the left of a diff scrolled sideways by a long line. */
+.review-comment,
+.review-comment-editor {
+  position: sticky;
+  left: 0;
+  width: min(640px, 90vw);
+  margin: 4px 8px 8px 30px;
+  padding: 8px;
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--amber);
+  border-radius: 6px;
+  background: var(--panel);
+  font: 13px/1.45 system-ui, sans-serif;
+}
+
+.review-comment {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.review-comment p {
+  flex: 1 1 200px;
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.review-comment-editor textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 64px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-soft);
+  color: var(--text);
+  font: inherit;
+  resize: vertical;
+}
+
+.review-comment-editor .review-row {
+  margin-top: 6px;
+}
+
+.review-item.review-comment-item {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+}
+
+.review-comment-item .review-item-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-send {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.review-send select {
+  flex: 1 0 100%;
+  min-width: 0;
+}
+
+.review-hint {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
 @media (max-width: 760px) {
   .review-modal {
     position: relative;
