@@ -20,6 +20,10 @@ pub(crate) fn consult_permission_mode(backend: AgentBackendKind) -> &'static str
 }
 /// The only built-in tools a Claude Code reviewer is offered.
 pub(crate) const CONSULT_CLAUDE_TOOLS: &str = "Read,Glob,Grep";
+/// Antigravity's per-run settings for a reviewer. `request-review` (not
+/// `strict`, which also refuses reads) with every action that writes, runs
+/// a command, calls an MCP tool or reaches the network denied.
+pub(crate) const CONSULT_ANTIGRAVITY_SETTINGS: &str = r#"{"toolPermission":"request-review","enableTerminalSandbox":true,"permissions":{"deny":["write_file(*)","command(*)","mcp(*)","execute_url(*)","download_url(*)","read_url(*)"]}}"#;
 /// What a reviewer is told when it asks to do something that needs approval.
 const CONSULT_DENY_MESSAGE: &str = "This is a read-only consultation: nothing that needs \
      approval is allowed. Answer from what you can read.";
@@ -155,13 +159,15 @@ impl ConsultStore {
 
 /// How read-only is enforced for a backend used as a reviewer, or why it
 /// cannot be one yet. `sandboxed` is an operating-system boundary;
-/// `tool-restricted` (later steps) is the CLI declining to offer write tools.
+/// `tool-restricted` is the CLI declining to offer write tools; `deny-rules`
+/// is the CLI offering them and refusing every use by permission rule.
 pub(crate) fn consult_reviewer_enforcement(
     backend: AgentBackendKind,
 ) -> Result<&'static str, &'static str> {
     match backend {
         AgentBackendKind::Codex => Ok("sandboxed"),
         AgentBackendKind::Claude => Ok("tool-restricted"),
+        AgentBackendKind::Antigravity => Ok("deny-rules"),
         AgentBackendKind::Gemini => {
             Err("no reviewer: Gemini CLI has no enforced read-only mode Sgian relies on")
         }
@@ -172,6 +178,17 @@ pub(crate) fn consult_reviewer_enforcement(
 /// Flags that keep a reviewer from loading the user's own configuration, and
 /// with it the user's MCP servers (`sgian mcp` among them).
 pub(crate) fn apply_consult_isolation(backend: AgentBackendKind, args: &mut Vec<String>) {
+    if backend == AgentBackendKind::Antigravity {
+        // Settings for this run only, never saved. Deny rules win over the
+        // person's saved allow grants and over every mode, and apply to
+        // subagents; reads inside the workspace stay allowed. Checked on
+        // agy 1.6.1 against a "turbo" profile with saved command grants.
+        args.extend([
+            "--sandbox".to_string(),
+            "--settings".to_string(),
+            CONSULT_ANTIGRAVITY_SETTINGS.to_string(),
+        ]);
+    }
     if backend == AgentBackendKind::Codex {
         // `codex exec [resume] --json …`: global flags follow the subcommand
         // words. Auth still comes from CODEX_HOME.
@@ -369,6 +386,7 @@ impl DaemonServer {
         let reviewers: Vec<Value> = [
             AgentBackendKind::Codex,
             AgentBackendKind::Claude,
+            AgentBackendKind::Antigravity,
             AgentBackendKind::Gemini,
             AgentBackendKind::Droid,
         ]

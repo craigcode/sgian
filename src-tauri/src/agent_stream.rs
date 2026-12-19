@@ -82,6 +82,8 @@ pub(crate) const SGIAN_DROID_BIN_ENV: &str = "SGIAN_DROID_BIN";
 pub(crate) const SGIAN_CODEX_BIN_ENV: &str = "SGIAN_CODEX_BIN";
 #[cfg(any(unix, windows))]
 pub(crate) const SGIAN_GEMINI_BIN_ENV: &str = "SGIAN_GEMINI_BIN";
+#[cfg(any(unix, windows))]
+pub(crate) const SGIAN_ANTIGRAVITY_BIN_ENV: &str = "SGIAN_ANTIGRAVITY_BIN";
 /// Per-pane conversation log lives at `<data_dir>/agents/<pane-id>.jsonl`.
 pub(crate) const AGENT_LOG_DIR: &str = "agents";
 /// Conversation log cap, trimmed to HALF on overflow (hysteresis, like
@@ -137,6 +139,7 @@ pub(crate) struct AgentSpawnConfig {
     pub(crate) droid_bin: Option<String>,
     pub(crate) codex_bin: Option<String>,
     pub(crate) gemini_bin: Option<String>,
+    pub(crate) antigravity_bin: Option<String>,
     pub(crate) permission_mode: String,
 }
 
@@ -291,6 +294,10 @@ pub(crate) struct AgentBackendAdapter {
     /// Optional cwd-aware argv builder for per-turn providers (Codex pins
     /// `sandbox_workspace_write.writable_roots=[cwd]` when writable).
     pub(crate) per_turn_spawn_args: Option<PerTurnSpawnArgsFn>,
+    /// For a per-turn CLI that does not read its prompt from stdin: builds
+    /// the one argument that carries it. Such a CLI is never run through
+    /// `cmd.exe`, whose quoting a prompt could break out of.
+    pub(crate) prompt_arg: Option<fn(prompt: &str) -> String>,
     pub(crate) initial_stdin: fn(
         pane_id: &str,
         cwd: &Path,
@@ -742,6 +749,7 @@ pub(crate) static CLAUDE_BACKEND_ADAPTER: AgentBackendAdapter = AgentBackendAdap
     effective_permission_mode: claude_effective_permission_mode,
     spawn_args: claude_spawn_args,
     per_turn_spawn_args: None,
+    prompt_arg: None,
     initial_stdin: claude_initial_stdin,
     encode_user_message: claude_encode_user_message,
     encode_approval_response: claude_encode_approval_response,
@@ -761,6 +769,7 @@ pub(crate) static DROID_BACKEND_ADAPTER: AgentBackendAdapter = AgentBackendAdapt
     effective_permission_mode: droid_effective_permission_mode,
     spawn_args: droid_spawn_args,
     per_turn_spawn_args: None,
+    prompt_arg: None,
     initial_stdin: droid_initial_stdin,
     encode_user_message: droid_encode_user_message,
     encode_approval_response: droid_encode_approval_response,
@@ -780,6 +789,7 @@ pub(crate) static CODEX_BACKEND_ADAPTER: AgentBackendAdapter = AgentBackendAdapt
     effective_permission_mode: codex_effective_permission_mode,
     spawn_args: codex_spawn_args,
     per_turn_spawn_args: Some(codex_per_turn_spawn_args),
+    prompt_arg: None,
     initial_stdin: claude_initial_stdin,
     encode_user_message: noop_encode_user_message,
     encode_approval_response: noop_encode_approval_response,
@@ -799,6 +809,7 @@ pub(crate) static GEMINI_BACKEND_ADAPTER: AgentBackendAdapter = AgentBackendAdap
     effective_permission_mode: gemini_effective_permission_mode,
     spawn_args: gemini_spawn_args,
     per_turn_spawn_args: Some(gemini_per_turn_spawn_args),
+    prompt_arg: None,
     initial_stdin: claude_initial_stdin,
     encode_user_message: noop_encode_user_message,
     encode_approval_response: noop_encode_approval_response,
@@ -808,12 +819,94 @@ pub(crate) static GEMINI_BACKEND_ADAPTER: AgentBackendAdapter = AgentBackendAdap
 };
 
 #[cfg(any(unix, windows))]
+fn antigravity_configured_bin(config: &AgentSpawnConfig) -> Option<&str> {
+    config.antigravity_bin.as_deref()
+}
+
+#[cfg(any(unix, windows))]
+fn antigravity_effective_permission_mode(permission_mode: &str) -> &'static str {
+    match permission_mode {
+        "dontAsk" | "bypassPermissions" | "bypass" | "yolo" => "yolo",
+        "auto" => "auto",
+        "acceptEdits" | "auto_edit" => "acceptEdits",
+        "plan" => "plan",
+        _ => "manual",
+    }
+}
+
+/// `agy --output-format stream-json [--mode …] -p=<prompt>`: one process per
+/// turn, resumed with `--conversation`. `manual` passes no mode, so the
+/// person's own Antigravity permission settings apply.
+#[cfg(any(unix, windows))]
+fn antigravity_spawn_args(
+    permission_mode: &str,
+    model: Option<&str>,
+    resume_session_id: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec!["--output-format".to_string(), "stream-json".to_string()];
+    match antigravity_effective_permission_mode(permission_mode) {
+        "yolo" => args.push("--dangerously-skip-permissions".to_string()),
+        "auto" => args.extend(["--mode".to_string(), "auto".to_string()]),
+        "acceptEdits" => args.extend(["--mode".to_string(), "accept-edits".to_string()]),
+        "plan" => args.extend(["--mode".to_string(), "plan".to_string()]),
+        _ => {}
+    }
+    if let Some(model) = model.filter(|m| is_safe_cli_token(m)) {
+        args.push("--model".to_string());
+        args.push(model.to_string());
+    }
+    if let Some(session_id) = resume_session_id.filter(|id| is_safe_cli_token(id)) {
+        args.push("--conversation".to_string());
+        args.push(session_id.to_string());
+    }
+    args
+}
+
+#[cfg(any(unix, windows))]
+fn antigravity_per_turn_spawn_args(
+    _cwd: &Path,
+    permission_mode: &str,
+    model: Option<&str>,
+    resume_session_id: Option<&str>,
+) -> Vec<String> {
+    antigravity_spawn_args(permission_mode, model, resume_session_id)
+}
+
+/// `agy` takes its prompt only as the value of `-p`; attached with `=` so a
+/// prompt that starts with `-` is not read as a flag.
+#[cfg(any(unix, windows))]
+fn antigravity_prompt_arg(prompt: &str) -> String {
+    format!("-p={prompt}")
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) static ANTIGRAVITY_BACKEND_ADAPTER: AgentBackendAdapter = AgentBackendAdapter {
+    kind: AgentBackendKind::Antigravity,
+    default_bin: "agy",
+    env_override: SGIAN_ANTIGRAVITY_BIN_ENV,
+    per_turn_process: true,
+    suppress_idle_turn_complete: false,
+    configured_bin: antigravity_configured_bin,
+    effective_permission_mode: antigravity_effective_permission_mode,
+    spawn_args: antigravity_spawn_args,
+    per_turn_spawn_args: Some(antigravity_per_turn_spawn_args),
+    prompt_arg: Some(antigravity_prompt_arg),
+    initial_stdin: claude_initial_stdin,
+    encode_user_message: noop_encode_user_message,
+    encode_approval_response: noop_encode_approval_response,
+    encode_interrupt_request: noop_encode_interrupt_request,
+    immediate_reply: claude_immediate_reply,
+    normalize_event: normalize_antigravity_agent_event,
+};
+
+#[cfg(any(unix, windows))]
 pub(crate) fn agent_backend_adapter(backend: AgentBackendKind) -> &'static AgentBackendAdapter {
     match backend {
         AgentBackendKind::Claude => &CLAUDE_BACKEND_ADAPTER,
         AgentBackendKind::Droid => &DROID_BACKEND_ADAPTER,
         AgentBackendKind::Codex => &CODEX_BACKEND_ADAPTER,
         AgentBackendKind::Gemini => &GEMINI_BACKEND_ADAPTER,
+        AgentBackendKind::Antigravity => &ANTIGRAVITY_BACKEND_ADAPTER,
     }
 }
 
@@ -1547,6 +1640,115 @@ pub(crate) fn normalize_gemini_agent_event(raw: &Value) -> Vec<Value> {
                     complete["duration_ms"] = json!(duration_ms);
                 }
                 complete["usage"] = stats.clone();
+            }
+            out.push(complete);
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `agy --output-format stream-json` (observed on 1.6.1): an `init` event,
+/// `step_update` events per step, and one `result`. An `agent_response` step
+/// streams `text_delta`s while `ACTIVE` and ends `DONE`; a `tool` step is
+/// `ACTIVE` with its parameters, then `DONE` with an output or `ERROR` with a
+/// message. Steps carry no id, so a tool call is keyed by its step index.
+#[cfg(any(unix, windows))]
+pub(crate) fn normalize_antigravity_agent_event(raw: &Value) -> Vec<Value> {
+    match raw.get("event").and_then(Value::as_str) {
+        Some("init") => {
+            let mut event = json!({"kind": "session"});
+            if let Some(id) = raw.get("conversation_id").and_then(Value::as_str) {
+                event["session_id"] = json!(id);
+            }
+            vec![event]
+        }
+        Some("step_update") => {
+            let Some(step) = raw.get("step_update") else {
+                return Vec::new();
+            };
+            let state = step.get("state").and_then(Value::as_str).unwrap_or("");
+            let tool_id = || {
+                json!(format!(
+                    "step-{}",
+                    step.get("step_index").and_then(Value::as_u64).unwrap_or(0)
+                ))
+            };
+            match step.get("step_type").and_then(Value::as_str) {
+                Some("agent_response") => {
+                    let mut out = Vec::new();
+                    if let Some(text) = step
+                        .get("text_delta")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                    {
+                        out.push(json!({"kind": "text_delta", "text": text}));
+                    }
+                    if state != "ACTIVE" {
+                        out.push(json!({"kind": "message_complete"}));
+                    }
+                    out
+                }
+                Some("tool") => {
+                    let name = step
+                        .get("tool_name")
+                        .cloned()
+                        .unwrap_or_else(|| json!("tool"));
+                    if state == "ACTIVE" {
+                        return vec![json!({
+                            "kind": "tool_use",
+                            "id": tool_id(),
+                            "name": name,
+                            "input": step
+                                .pointer("/tool_info/parameters")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        })];
+                    }
+                    let error = step.pointer("/tool_info/error/message");
+                    vec![json!({
+                        "kind": "tool_result",
+                        "tool_use_id": tool_id(),
+                        "content": error
+                            .or_else(|| step.pointer("/tool_info/output"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        "is_error": state == "ERROR" || error.is_some(),
+                    })]
+                }
+                _ => Vec::new(),
+            }
+        }
+        Some("result") => {
+            let Some(result) = raw.get("result") else {
+                return Vec::new();
+            };
+            let error = result
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|message| !message.is_empty());
+            let is_error =
+                error.is_some() || result.get("status").and_then(Value::as_str) != Some("SUCCESS");
+            let mut out = Vec::new();
+            if let Some(message) = error {
+                out.push(json!({"kind": "error", "message": message}));
+            }
+            let mut complete = json!({
+                "kind": "turn_complete",
+                "subtype": if is_error { "error_during_execution" } else { "success" },
+                "is_error": is_error,
+            });
+            if let Some(message) = error {
+                complete["result"] = json!(message);
+            }
+            if let Some(seconds) = result.get("duration_seconds").and_then(Value::as_f64) {
+                complete["duration_ms"] = json!((seconds * 1000.0).round() as u64);
+            }
+            if let Some(usage) = result.get("usage") {
+                complete["usage"] = usage.clone();
+            }
+            if let Some(denied) = result.get("denied_actions").filter(|d| !d.is_null()) {
+                complete["denied_actions"] = denied.clone();
             }
             out.push(complete);
             out
@@ -2496,7 +2698,21 @@ pub(crate) fn execute_per_turn_agent_spawn(
     prompt: &str,
 ) -> Result<PreparedPerTurnSpawn, String> {
     let provider = plan.backend.as_str();
-    let Some((program, argv)) = agent_command_argv(&plan.bin, &plan.args) else {
+    let prompt_arg = plan.backend.adapter().prompt_arg;
+    let mut plan_args = plan.args.clone();
+    if let Some(prompt_arg) = prompt_arg {
+        if matches!(plan.bin, AgentBinPlan::ViaCmd(_)) {
+            return Err(format!(
+                "{provider} CLI must be a native executable, not a script run through cmd.exe: \
+                 its prompt is passed as an argument"
+            ));
+        }
+        if prompt.contains('\0') {
+            return Err("the prompt contains a NUL byte".to_string());
+        }
+        plan_args.push(prompt_arg(prompt.trim_end_matches('\n')));
+    }
+    let Some((program, argv)) = agent_command_argv(&plan.bin, &plan_args) else {
         return Err(format!(
             "{provider} CLI not found on PATH (configure its agent binary override)"
         ));
@@ -2546,8 +2762,13 @@ pub(crate) fn execute_per_turn_agent_spawn(
                 return Err("failed to open agent CLI pipes".to_string());
             }
         };
-    let mut payload = prompt.as_bytes().to_vec();
-    if !payload.ends_with(b"\n") {
+    // A CLI that took the prompt as an argument gets an empty stdin and EOF.
+    let mut payload = if prompt_arg.is_some() {
+        Vec::new()
+    } else {
+        prompt.as_bytes().to_vec()
+    };
+    if prompt_arg.is_none() && !payload.ends_with(b"\n") {
         payload.push(b'\n');
     }
     thread::spawn(move || {

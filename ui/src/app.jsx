@@ -356,6 +356,7 @@ function Toolbar({ state, controller }) {
         <option value="droid">Droid</option>
         <option value="codex">Codex</option>
         <option value="gemini">Gemini</option>
+        <option value="antigravity">Antigravity</option>
       </select>
       <input
         id="new-agent-model"

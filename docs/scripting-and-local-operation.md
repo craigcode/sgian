@@ -252,8 +252,9 @@ Chat-native agent panes isolate provider wire differences inside
 
 - `CLAUDE_BACKEND_ADAPTER` (Claude Code `stream-json`, persistent stdio),
 - `DROID_BACKEND_ADAPTER` (Factory Droid `stream-jsonrpc`, persistent stdio),
-- `CODEX_BACKEND_ADAPTER` (OpenAI Codex `codex exec --json` / `codex exec resume --json`, per-turn stdin), and
-- `GEMINI_BACKEND_ADAPTER` (Google Gemini CLI `gemini --output-format stream-json` / `--resume`, per-turn stdin).
+- `CODEX_BACKEND_ADAPTER` (OpenAI Codex `codex exec --json` / `codex exec resume --json`, per-turn stdin),
+- `GEMINI_BACKEND_ADAPTER` (Google Gemini CLI `gemini --output-format stream-json` / `--resume`, per-turn stdin), and
+- `ANTIGRAVITY_BACKEND_ADAPTER` (Google Antigravity `agy --output-format stream-json -p=<prompt>` / `--conversation`, per-turn, prompt as an argument).
 
 Every adapter defines:
 
