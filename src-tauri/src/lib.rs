@@ -1609,7 +1609,12 @@ enum DaemonRequest {
     /// only to file the reviewer pane under the asker's project.
     ConsultStart {
         holder: String,
+        /// One reviewer; empty when `reviewers` is used.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         reviewer: String,
+        /// Two or more reviewers asked the same question as one group.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reviewers: Vec<String>,
         question: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         paths: Vec<String>,
@@ -4565,11 +4570,14 @@ impl DaemonServer {
             DaemonRequest::ConsultStart {
                 holder,
                 reviewer,
+                reviewers,
                 question,
                 paths,
                 model,
                 pid,
-            } => self.handle_consult_start(&holder, &reviewer, &question, &paths, model, pid),
+            } => self.handle_consult_start(
+                &holder, &reviewer, &reviewers, &question, &paths, model, pid,
+            ),
             DaemonRequest::ConsultResult {
                 consult_id,
                 wait_ms,

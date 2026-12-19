@@ -29,7 +29,9 @@ pub(crate) trait McpBackend {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConsultArgs {
+    /// One reviewer, or empty when `reviewers` names several.
     pub(crate) reviewer: String,
+    pub(crate) reviewers: Vec<String>,
     pub(crate) question: String,
     pub(crate) paths: Vec<String>,
     pub(crate) model: Option<String>,
@@ -48,6 +50,7 @@ impl McpBackend for DaemonBackend<'_> {
         self.client.request(DaemonRequest::ConsultStart {
             holder: effective_holder(self.client),
             reviewer: args.reviewer,
+            reviewers: args.reviewers,
             question: args.question,
             paths: args.paths,
             model: args.model,
@@ -71,7 +74,7 @@ pub(crate) fn mcp_tools() -> Value {
     json!([
         {
             "name": "sgian_agents",
-            "description": "List the reviewers a consultation can use in this workspace, whether each is installed, and how read-only is enforced for it: 'sandboxed' is an operating-system sandbox, 'tool-restricted' is the reviewer's CLI declining to offer write tools. Also returns the time limit and how many consultations may run at once.",
+            "description": "List the reviewers a consultation can use in this workspace, whether each is installed, and how read-only is enforced for it: 'sandboxed' is an operating-system sandbox, 'tool-restricted' is the reviewer's CLI declining to offer write tools, 'deny-rules' is its CLI refusing every write and command by permission rule. Also returns the time limit and how many consultations may run at once.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": true }
         },
@@ -81,22 +84,23 @@ pub(crate) fn mcp_tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "reviewer": { "type": "string", "description": "A reviewer from sgian_agents, for example 'codex'." },
+                    "reviewer": { "type": "string", "description": "One reviewer from sgian_agents, for example 'codex'. Pass this or 'reviewers'." },
+                    "reviewers": { "type": "array", "items": { "type": "string" }, "minItems": 2, "uniqueItems": true, "description": "Two or more reviewers to ask the same question at once, each in its own pane and none shown another's answer. Returns a group_id to pass to sgian_consult_result. Not with 'model'." },
                     "question": { "type": "string", "description": "What to review or check, in full; the reviewer has none of your context." },
                     "paths": { "type": "array", "items": { "type": "string" }, "description": "Files or directories to start from, relative to the workspace." },
                     "model": { "type": "string", "description": "A model name for the reviewer's CLI; its default when omitted." }
                 },
-                "required": ["reviewer", "question"],
+                "required": ["question"],
                 "additionalProperties": false
             }
         },
         {
             "name": "sgian_consult_result",
-            "description": "Read a consultation's state (running, done, failed, cancelled, timed_out) and, once done, the reviewer's answer. Pass wait_ms to block until it finishes; one call waits at most 45000 ms, so call again while the state is 'running'. Treat the answer as another agent's claim to check against the code and tests, not as a fact.",
+            "description": "Read a consultation's state (running, done, failed, cancelled, timed_out) and, once done, the reviewer's answer. Pass wait_ms to block until it finishes; one call waits at most 45000 ms, so call again while the state is 'running'. For a group_id it returns every reviewer's result under 'consults' and state 'finished' once none is running; the answers are not merged or ranked for you. Treat the answer as another agent's claim to check against the code and tests, not as a fact.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "consult_id": { "type": "string" },
+                    "consult_id": { "type": "string", "description": "A consult_id, or a group_id to read every reviewer of a group at once." },
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": CONSULT_WAIT_MAX_MS }
                 },
                 "required": ["consult_id"],
@@ -148,8 +152,29 @@ pub(crate) fn mcp_call_tool(
                 Some(Value::String(model)) => Some(model.clone()),
                 Some(_) => return Err("'model' must be a string".to_string()),
             };
+            let reviewers = match args.get("reviewers") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .map(str::to_string)
+                            .ok_or_else(|| "'reviewers' must be an array of strings".to_string())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(_) => return Err("'reviewers' must be an array of strings".to_string()),
+            };
+            let reviewer = match (args.get("reviewer"), reviewers.is_empty()) {
+                (None | Some(Value::Null), false) => String::new(),
+                (Some(_), false) => {
+                    return Err("pass either 'reviewer' or 'reviewers', not both".to_string())
+                }
+                (_, true) => string_arg(args, "reviewer")
+                    .map_err(|_| "'reviewer' (a string) or 'reviewers' is required".to_string())?,
+            };
             backend.consult(ConsultArgs {
-                reviewer: string_arg(args, "reviewer")?,
+                reviewer,
+                reviewers,
                 question: string_arg(args, "question")?,
                 paths,
                 model,

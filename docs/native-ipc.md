@@ -180,6 +180,15 @@ enforcement, timeout_ms}` at once. A consult pane is spawned read-only
 whatever `agent_permission_mode` says, without the user's own CLI
 configuration, and with `SGIAN_CONSULT_DEPTH=1` in its environment; its
 `mode` in `agent_states` says so and it is never `unattended`.
+`consult_start` also takes `reviewers` (two or more distinct names) in
+place of `reviewer`, without `model`: every reviewer is asked the same
+question, and it returns `{group_id, consults: [{consult_id, pane_id,
+reviewer, enforcement} | {reviewer, state: "failed", error}], timeout_ms}`.
+Nothing is started unless every reviewer can review, is installed, and all
+fit under `consult_max_running`. `consult_result` given a `group_id` as
+`consult_id` returns `{group_id, state: "running" | "finished", running,
+consults: [...]}` with one result per reviewer, each carrying `group_id`;
+`consult.started` gains `group`.
 `consult_result {consult_id, wait_ms?}` (`read`) returns `{consult_id,
 pane_id, reviewer, enforcement, state, elapsed_ms, answer?, truncated?,
 error?}` with `state` one of `running`, `done`, `failed`, `cancelled`,

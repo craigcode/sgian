@@ -1,8 +1,9 @@
 # `sgian mcp` and cross-provider consultation
 
-Status: steps 1 to 4 of the build order are built (2026-12-19): `sgian mcp`
-with the three tools, Codex, Claude Code and Antigravity reviewers, and
-`sgian mcp install` with the consult skill. This note widens
+Status: all five steps of the build order are built (2026-12-19): `sgian
+mcp` with the three tools, Codex, Claude Code and Antigravity reviewers,
+`sgian mcp install` with the consult skill, and several reviewers from one
+call. This note widens
 Phase 4 of `ENHANCEMENTS.md` §7 (`sgian mcp`, pane control over MCP) with one
 more capability: an agent in one provider's interface asks an agent from
 another provider for an independent, read-only assessment, and the
@@ -45,7 +46,10 @@ under the caller's credential and scope (`identity.rs::request_scope`).
 
 Three, not twelve. Council, cross-check, debate and red team are prompts
 and fan-out over the same primitive, and belong in a skill or plugin per
-agent, not in the daemon.
+agent, not in the daemon. Step 5 moved one piece of that into the daemon:
+starting several reviewers at once, because only the daemon can check them
+all and the running limit before any starts. Everything done with the
+answers is still the asker's.
 
 | Tool | Scope | Effect |
 |---|---|---|
@@ -267,7 +271,32 @@ every reviewer.
    the official page; the disagreement is recorded here because the
    stated consequence is suspension of Antigravity access.
 5. Parallel consultations from one call, if steps 1 to 3 show people asking
-   two reviewers by hand.
+   two reviewers by hand. **Built** on request, without that evidence:
+   nobody has used steps 1 to 3 yet, so whether people ask two reviewers
+   is still unknown.
+
+   `sgian_consult` takes `reviewers` (two or more, each once) in place of
+   `reviewer` and returns a `group_id` with one consultation per reviewer;
+   `sgian_consult_result` takes the `group_id` and returns every
+   reviewer's result, with `state` `finished` once none is running. There
+   is still no fourth tool. What a group does and does not do:
+   - Every reviewer is checked (known, able to review, installed) and room
+     for all of them under `consult_max_running` is needed before any pane
+     is created, so a group is not left half-started by a foreseeable
+     failure. A reviewer that fails as it starts is reported as failed and
+     the others carry on.
+   - Each reviewer gets the same prompt, built once, and none is shown
+     another's answer. There is no second round.
+   - The answers come back side by side. The daemon does not merge, rank
+     or vote; reconciling them stays with the asker, as "Not in scope"
+     says.
+   - `model` is refused with `reviewers`, since a model name belongs to one
+     provider.
+   - Each pane's `consult.started` record carries the `group`. A group is
+     as durable as its consultations: in memory, gone after a restart.
+
+   A live group of Codex and Antigravity answered the same question in 14
+   seconds, the slower reviewer's time, not the sum.
 
 Each step ends with something usable; step 1 alone gives Claude Code a
 sandboxed Codex reviewer with a receipt.
