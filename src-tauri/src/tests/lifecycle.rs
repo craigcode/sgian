@@ -19,6 +19,7 @@ fn late_subscriber_sees_ended() {
     // PaneEnded while no subscriber is attached.
     let pane: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -100,6 +101,7 @@ fn ended_state_survives_restart() {
     // Create pane-2; its shell exits right away.
     let pane: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -186,12 +188,14 @@ fn mixed_live_ended_catchup() {
     // a fresh workspace). Let's create two more panes.
     let pane_a: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: Some("a".to_string()),
             profile: None,
         })
         .expect("create a should succeed");
     let pane_b: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: Some("b".to_string()),
             profile: None,
         })
@@ -321,6 +325,7 @@ fn catchup_delivers_every_ended_pane_above_queue_limit() {
         pane_states.insert(pane.id.clone(), PaneRuntimeState::Ended);
     }
     let persisted = PersistedWorkspace {
+        pane_cwds: HashMap::new(),
         panes,
         active_pane_id: Some("pane-1".to_string()),
         cwd: cwd.display().to_string(),
@@ -523,12 +528,14 @@ fn daemon_survives_client_disconnect_reattach() {
         let client = daemon.client();
         let pane_a: Pane = client
             .request(DaemonRequest::CreatePane {
+                cwd: None,
                 title: Some("a".to_string()),
                 profile: None,
             })
             .expect("create a should succeed");
         let pane_b: Pane = client
             .request(DaemonRequest::CreatePane {
+                cwd: None,
                 title: Some("b".to_string()),
                 profile: None,
             })
@@ -1275,6 +1282,7 @@ fn bootstrap_and_reattach_stay_within_perf_baseline() {
     for _ in 0..15 {
         let _: Pane = client
             .request(DaemonRequest::CreatePane {
+                cwd: None,
                 title: None,
                 profile: None,
             })
@@ -1322,6 +1330,7 @@ fn bootstrap_with_grown_scrollback_stays_under_frame_cap() {
     for _ in 0..4 {
         let pane: Pane = client
             .request(DaemonRequest::CreatePane {
+                cwd: None,
                 title: None,
                 profile: None,
             })
@@ -1389,6 +1398,7 @@ fn bootstrap_with_grown_scrollback_stays_under_frame_cap() {
 pub(crate) fn create_and_end_pane(client: &DaemonClient) -> String {
     let pane: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -1639,6 +1649,7 @@ fn corrupt_workspace_json_handled_gracefully() {
     };
     let _: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -1854,6 +1865,7 @@ fn cwd_mismatch_refused_on_connect_or_spawn() {
     let data_dir = tempfile::tempdir().expect("temp data dir");
     let original_cwd = "/tmp/sgian-collision-cos-original";
     let persisted = PersistedWorkspace {
+        pane_cwds: HashMap::new(),
         panes: vec![Pane {
             id: "pane-1".to_string(),
             title: "term-1".to_string(),
@@ -1910,6 +1922,7 @@ fn cwd_mismatch_refused_on_connect_or_spawn() {
 fn cwd_mismatch_refused_on_connect_existing() {
     let data_dir = tempfile::tempdir().expect("temp data dir");
     let persisted = PersistedWorkspace {
+        pane_cwds: HashMap::new(),
         panes: vec![],
         active_pane_id: None,
         cwd: "/tmp/sgian-collision-ce-original".to_string(),
@@ -1949,6 +1962,7 @@ fn daemon_side_refuses_cwd_mismatch() {
     // the connecting cwd. The daemon should refuse to start.
     let data_dir = tempfile::tempdir().expect("temp data dir");
     let persisted = PersistedWorkspace {
+        pane_cwds: HashMap::new(),
         panes: vec![Pane {
             id: "pane-1".to_string(),
             title: "term-1".to_string(),
@@ -2005,6 +2019,7 @@ fn daemon_side_accepts_equivalent_cwd_spellings() {
     let canonical = fs::canonicalize(&workspace).expect("canonical workspace");
     let data_dir = tempfile::tempdir().expect("temp data dir");
     let persisted = PersistedWorkspace {
+        pane_cwds: HashMap::new(),
         panes: vec![Pane {
             id: "pane-1".to_string(),
             title: "term-1".to_string(),
@@ -2178,6 +2193,7 @@ fn matching_cwd_connects_normally_no_false_positive() {
     let client = daemon.client();
     let pane: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -2248,6 +2264,7 @@ fn workspace_artifacts_are_owner_only() {
     let client = daemon.client();
     let _: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -2318,6 +2335,7 @@ fn two_workspaces_are_independent() {
     // Create a pane in workspace A.
     let pane_a: Pane = client_a
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -2387,6 +2405,7 @@ fn check_persisted_cwd_matching_cwd_ok() {
     let dir = tempfile::tempdir().expect("temp dir");
     let cwd = "/tmp/match-cwd-test";
     let persisted = PersistedWorkspace {
+        pane_cwds: HashMap::new(),
         panes: vec![],
         active_pane_id: None,
         cwd: cwd.to_string(),
@@ -2418,6 +2437,7 @@ fn check_persisted_cwd_matching_cwd_ok() {
 fn check_persisted_cwd_mismatch_refused() {
     let dir = tempfile::tempdir().expect("temp dir");
     let persisted = PersistedWorkspace {
+        pane_cwds: HashMap::new(),
         panes: vec![],
         active_pane_id: None,
         cwd: "/tmp/original-cwd".to_string(),
@@ -2459,6 +2479,7 @@ fn check_persisted_cwd_accepts_equivalent_spellings() {
     // /var -> /private/var symlink, so `ws` itself exercises canonicalization).
     let canonical = fs::canonicalize(&ws).expect("canonical ws");
     let persisted = PersistedWorkspace {
+        pane_cwds: HashMap::new(),
         panes: vec![],
         active_pane_id: None,
         cwd: canonical.display().to_string(),
