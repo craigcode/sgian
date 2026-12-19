@@ -121,6 +121,36 @@ sgian ctl --json grant output "$tid"
 sgian ctl --json grant release "$tid"
 ```
 
+### Parallel agents in worktrees, with review and undo
+
+Each agent gets its own checkout and branch, so two of them never edit the
+same files (`docs/design/worktrees-diff-checkpoints.md`):
+
+```bash
+# One worktree and one agent pane per task; the worktree is created on demand.
+sgian ctl new --worktree fix-login --agent --backend claude
+sgian ctl new --worktree api-tests --agent --backend codex
+
+sgian ctl send fix-login "Fix the redirect loop in the login handler."
+sgian ctl wait fix-login --attention
+
+# Review: what the branch changed since it left its base, new files included.
+sgian ctl diff --pane fix-login --branch --stat
+sgian ctl diff --pane fix-login --branch -- src/login.rs
+
+# Each message to an agent pane in a worktree is preceded by a checkpoint.
+sgian ctl checkpoint --pane fix-login            # list
+sgian ctl diff --pane fix-login --from latest    # what the last turn changed
+sgian ctl checkpoint restore latest --pane fix-login   # take the turn back
+
+# Done: remove the checkout; the branch goes too if it has been merged.
+sgian ctl worktree remove api-tests --delete-branch
+```
+
+Inside a worktree pane, `sgian ctl diff` and `sgian ctl checkpoint` with no
+target act on that worktree. `--json` returns the file list, counts and
+patch as one object.
+
 ## 2. Local operation, provider traffic, and remote access
 
 Sgian separates four distinct planes so operators know what stays on disk and

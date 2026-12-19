@@ -170,6 +170,8 @@ fn config_rejects_unknown_keys_but_accepts_full_round_trip() {
         theme: Some(json!({ "name": "dark" })),
         idle_shutdown_secs: Some(30),
         restore_policy: Some("restore_on_demand".to_string()),
+        worktree_dir: None,
+        auto_checkpoint: None,
         lease_policy: None,
         agent_probe_interval_ms: None,
         consult_timeout_ms: None,
@@ -590,6 +592,7 @@ fn create_pane_with_shell_profile_uses_override() {
     let pane: Pane = serde_json::from_value(
         server
             .handle(DaemonRequest::CreatePane {
+                cwd: None,
                 title: Some("profiled".to_string()),
                 profile: Some("catshell".to_string()),
             })
@@ -647,6 +650,7 @@ fn pane_shell_profile_survives_daemon_restart() {
         let pane: Pane = serde_json::from_value(
             server
                 .handle(DaemonRequest::CreatePane {
+                    cwd: None,
                     title: Some("profiled".to_string()),
                     profile: Some("catshell".to_string()),
                 })
@@ -724,6 +728,7 @@ fn restart_pane_preserves_shell_profile_override() {
     let pane: Pane = serde_json::from_value(
         server
             .handle(DaemonRequest::CreatePane {
+                cwd: None,
                 title: None,
                 profile: Some("catshell".to_string()),
             })
@@ -776,6 +781,7 @@ fn close_pane_drops_shell_profile_from_persist() {
     let pane: Pane = serde_json::from_value(
         server
             .handle(DaemonRequest::CreatePane {
+                cwd: None,
                 title: None,
                 profile: Some("catshell".to_string()),
             })
@@ -998,6 +1004,7 @@ fn set_active_pane_updates_registry() {
     let pane: Pane = serde_json::from_value(
         server
             .handle(DaemonRequest::CreatePane {
+                cwd: None,
                 title: None,
                 profile: None,
             })
@@ -1088,6 +1095,7 @@ fn registry_changes_broadcast_events_to_subscribers() {
     let pane: Pane = serde_json::from_value(
         server
             .handle(DaemonRequest::CreatePane {
+                cwd: None,
                 title: Some("events".to_string()),
                 profile: None,
             })

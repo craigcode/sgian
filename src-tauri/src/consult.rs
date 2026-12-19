@@ -492,8 +492,12 @@ impl DaemonServer {
         }
 
         let id = new_consult_id()?;
-        let pane =
-            self.handle_create_agent_pane(Some(format!("consult: {reviewer}")), spec.clone())?;
+        let pane = self.handle_create_agent_pane(
+            Some(format!("consult: {reviewer}")),
+            spec.clone(),
+            // A reviewer reads the workspace itself, not a worktree.
+            None,
+        )?;
         let pane_id = pane
             .get("id")
             .and_then(Value::as_str)
