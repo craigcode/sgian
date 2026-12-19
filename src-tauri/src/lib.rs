@@ -5648,7 +5648,7 @@ impl DaemonServer {
             let spec = snapshot.agent_specs.get(&pane.id);
             let backend_kind = spec.map(|spec| spec.backend).unwrap_or_default();
             let configured_mode = if spec.is_some_and(|spec| spec.consult) {
-                CONSULT_PERMISSION_MODE.to_string()
+                consult_permission_mode(backend_kind).to_string()
             } else {
                 configured_mode.clone()
             };

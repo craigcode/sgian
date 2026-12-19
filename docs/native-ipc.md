@@ -169,7 +169,8 @@ Consultations (`docs/design/mcp-consult.md`) add three additive requests.
 `consult_agents` (`read`) returns `{reviewers: [{reviewer, available,
 enforcement?, reason?}], timeout_ms, max_running, answer_max_bytes}`;
 `enforcement` is `sandboxed` when an operating-system sandbox keeps the
-reviewer read-only. `consult_start {holder, reviewer, question, paths?,
+reviewer read-only (Codex) and `tool-restricted` when its CLI is started
+without tools that write or run commands (Claude Code). `consult_start {holder, reviewer, question, paths?,
 model?, pid?}` (`write`; `holder` is bound to the credential like a lease
 holder) creates an agent pane whose `agent_specs` entry carries `consult:
 true`, sends it one turn, and returns `{consult_id, pane_id, reviewer,
@@ -180,7 +181,10 @@ configuration, and with `SGIAN_CONSULT_DEPTH=1` in its environment; its
 `consult_result {consult_id, wait_ms?}` (`read`) returns `{consult_id,
 pane_id, reviewer, enforcement, state, elapsed_ms, answer?, truncated?,
 error?}` with `state` one of `running`, `done`, `failed`, `cancelled`,
-`timed_out`; `wait_ms` blocks until it finishes, capped at 45000. The pane's
+`timed_out`; `wait_ms` blocks until it finishes, capped at 45000. A
+permission request from a consult pane is denied by the daemon, and a
+Claude Code reviewer's process is stopped when its turn ends, so the pane
+shows as ended while its conversation stays. The pane's
 ledger gets `consult.started {consult, asker, reviewer, enforcement, model?,
 question_hash, paths}` and `consult.finished {consult, state, elapsed_ms,
 answer_hash?, truncated?, error?}`. Consultation records are held in memory:

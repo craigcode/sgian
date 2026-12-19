@@ -2841,12 +2841,8 @@ impl TerminalStore {
     /// reviewer never takes the configured one: the daemon picks the
     /// read-only mode and nothing a caller sends widens it.
     pub(crate) fn configured_mode_for(&self, pane_id: &str) -> &str {
-        if self
-            .agent_specs
-            .get(pane_id)
-            .is_some_and(|spec| spec.consult)
-        {
-            CONSULT_PERMISSION_MODE
+        if let Some(spec) = self.agent_specs.get(pane_id).filter(|spec| spec.consult) {
+            consult_permission_mode(spec.backend)
         } else {
             self.agent_config.permission_mode.as_str()
         }
