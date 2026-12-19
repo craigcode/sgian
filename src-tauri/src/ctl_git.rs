@@ -587,6 +587,296 @@ pub(crate) fn control_checkpoint(
     }
 }
 
+/// `ctl commit`, `ctl push` and `ctl pr`: the command-line face of `ship.rs`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ShipVerb {
+    Commit {
+        message: MessageSource,
+        staged_only: bool,
+    },
+    Push,
+    PrStatus,
+    PrCreate {
+        title: String,
+        body: MessageSource,
+        base: Option<String>,
+        draft: bool,
+    },
+    PrLog {
+        job_id: u64,
+    },
+}
+
+/// Text given inline, or read from a file (`-` for stdin).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MessageSource {
+    None,
+    Text(String),
+    File(String),
+}
+
+impl MessageSource {
+    fn read(self) -> Result<String, String> {
+        match self {
+            MessageSource::None => Ok(String::new()),
+            MessageSource::Text(text) => Ok(text),
+            MessageSource::File(path) if path == "-" => {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                    .map_err(|error| format!("could not read stdin: {error}"))?;
+                Ok(text)
+            }
+            MessageSource::File(path) => {
+                fs::read_to_string(&path).map_err(|error| format!("{path}: {error}"))
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ShipArgs {
+    pub(crate) verb: ShipVerb,
+    pub(crate) target: TargetArgs,
+}
+
+/// Parse `commit ...`, `push ...` or `pr ...`; `command` is which.
+pub(crate) fn parse_ship_args(command: &str, args: &[String]) -> Result<ShipArgs, String> {
+    let (name, rest) = match command {
+        "pr" => match args.first().map(String::as_str) {
+            Some(verb) if !verb.starts_with('-') => (format!("pr {verb}"), &args[1..]),
+            _ => ("pr status".to_string(), args),
+        },
+        other => (other.to_string(), args),
+    };
+    let mut target = TargetArgs::default();
+    let mut text = MessageSource::None;
+    let mut title = None;
+    let mut base = None;
+    let mut staged_only = false;
+    let mut draft = false;
+    let mut positional: Option<String> = None;
+    let mut index = 0;
+    let set = |slot: &mut MessageSource, value: MessageSource, flags: &str| {
+        if *slot != MessageSource::None {
+            return Err(format!("{flags} given more than once"));
+        }
+        *slot = value;
+        Ok(())
+    };
+    while index < rest.len() {
+        if target.take(rest, &mut index)? {
+            continue;
+        }
+        let flag = rest[index].as_str();
+        match (name.as_str(), flag) {
+            ("commit", "-m" | "--message") => {
+                let value = flag_value(rest, index, "message")?.clone();
+                set(&mut text, MessageSource::Text(value), "-m/--file")?;
+                index += 2;
+            }
+            ("commit", "-F" | "--file") | ("pr create", "--body-file") => {
+                // `-` (stdin) is a value here, not a flag.
+                let value = rest
+                    .get(index + 1)
+                    .filter(|value| *value == "-" || !value.starts_with('-'))
+                    .ok_or_else(|| format!("{flag} requires a PATH (or - for stdin)"))?
+                    .clone();
+                set(&mut text, MessageSource::File(value), "--body/--body-file")?;
+                index += 2;
+            }
+            ("commit", "--staged") => {
+                staged_only = true;
+                index += 1;
+            }
+            ("pr create", "--title" | "-t") => {
+                title = Some(flag_value(rest, index, "title")?.clone());
+                index += 2;
+            }
+            ("pr create", "--body" | "-b") => {
+                let value = flag_value(rest, index, "text")?.clone();
+                set(&mut text, MessageSource::Text(value), "--body/--body-file")?;
+                index += 2;
+            }
+            ("pr create", "--base") => {
+                base = Some(flag_value(rest, index, "branch")?.clone());
+                index += 2;
+            }
+            ("pr create", "--draft") => {
+                draft = true;
+                index += 1;
+            }
+            (_, other) if other.starts_with('-') => {
+                return Err(format!("unexpected {name} option: {other}"));
+            }
+            (_, other) => {
+                if positional.replace(other.to_string()).is_some() {
+                    return Err(format!("{name} takes at most one argument"));
+                }
+                index += 1;
+            }
+        }
+    }
+    let no_positional = |verb: ShipVerb| match &positional {
+        Some(extra) => Err(format!("unexpected {name} argument: {extra}")),
+        None => Ok(verb),
+    };
+    let verb = match name.as_str() {
+        "commit" => {
+            if text == MessageSource::None {
+                return Err("commit needs -m MESSAGE or --file PATH".to_string());
+            }
+            no_positional(ShipVerb::Commit {
+                message: text,
+                staged_only,
+            })?
+        }
+        "push" => no_positional(ShipVerb::Push)?,
+        "pr status" => no_positional(ShipVerb::PrStatus)?,
+        "pr create" => no_positional(ShipVerb::PrCreate {
+            title: title.ok_or("pr create needs --title TEXT")?,
+            body: text,
+            base,
+            draft,
+        })?,
+        "pr log" => ShipVerb::PrLog {
+            job_id: positional
+                .as_deref()
+                .ok_or("pr log needs a job number (from pr status)")?
+                .parse()
+                .map_err(|_| "the job is a number, as pr status shows it".to_string())?,
+        },
+        other => {
+            return Err(format!(
+                "unknown command '{other}': expected pr status, pr create or pr log"
+            ))
+        }
+    };
+    Ok(ShipArgs { verb, target })
+}
+
+pub(crate) fn control_ship(
+    client: &DaemonClient,
+    parsed: ShipArgs,
+    default_to_cwd: bool,
+    json_output: bool,
+) -> Result<(), String> {
+    let target = parsed.target.resolve(client, default_to_cwd)?;
+    let request = match parsed.verb {
+        ShipVerb::Commit {
+            message,
+            staged_only,
+        } => DaemonRequest::GitCommit {
+            target,
+            message: message.read()?,
+            staged_only,
+        },
+        ShipVerb::Push => DaemonRequest::GitPush { target },
+        ShipVerb::PrStatus => DaemonRequest::PrStatus { target },
+        ShipVerb::PrCreate {
+            title,
+            body,
+            base,
+            draft,
+        } => DaemonRequest::PrCreate {
+            target,
+            title,
+            body: body.read()?,
+            base,
+            draft,
+        },
+        ShipVerb::PrLog { job_id } => DaemonRequest::PrCheckLog { target, job_id },
+    };
+    let timeout = crate::client_timeout(&request);
+    let answer: Value = client.request_with_timeout(request.clone(), Some(timeout))?;
+    if json_output {
+        return write_json_stdout(&answer);
+    }
+    let mut stdout = std::io::stdout();
+    let text = |value: &Value| value.as_str().unwrap_or("").to_string();
+    let out = match request {
+        DaemonRequest::GitCommit { .. } => format!(
+            "committed\t{}\t{} file(s)\t{}\n",
+            &text(&answer["commit"]).chars().take(12).collect::<String>(),
+            answer["files"].as_u64().unwrap_or(0),
+            text(&answer["subject"])
+        ),
+        DaemonRequest::GitPush { .. } => format!(
+            "pushed\t{}\t{}{}\n",
+            text(&answer["branch"]),
+            text(&answer["remote"]),
+            if answer["set_upstream"].as_bool() == Some(true) {
+                "\tupstream set"
+            } else {
+                ""
+            }
+        ),
+        DaemonRequest::PrCreate { .. } => format!("{}\n", text(&answer["url"])),
+        DaemonRequest::PrCheckLog { .. } => {
+            let mut out = text(&answer["text"]);
+            out.push('\n');
+            if answer["truncated"].as_bool() == Some(true) {
+                eprintln!("sgian: showing the end of the log only");
+            }
+            out
+        }
+        _ => format_pr_status(&answer),
+    };
+    stdout
+        .write_all(out.as_bytes())
+        .map_err(|error| format!("failed to write stdout: {error}"))
+}
+
+/// `pr status` as text: the branch, then the pull request and its checks.
+pub(crate) fn format_pr_status(answer: &Value) -> String {
+    let branch = &answer["branch"];
+    let text = |value: &Value| value.as_str().unwrap_or("").to_string();
+    let mut out = format!(
+        "branch\t{}\t{}\n",
+        branch["branch"].as_str().unwrap_or("(detached)"),
+        match (
+            branch["upstream"].as_str(),
+            branch["ahead"].as_u64(),
+            branch["behind"].as_u64()
+        ) {
+            (Some(upstream), Some(ahead), Some(behind)) =>
+                format!("{upstream}, {ahead} ahead, {behind} behind"),
+            _ => "not pushed".to_string(),
+        }
+    );
+    if let Some(reason) = branch["push_blocked"].as_str() {
+        out.push_str(&format!("push\trefused: {reason}\n"));
+    }
+    let pr = &answer["pull_request"];
+    if pr.is_null() {
+        out.push_str("pr\tnone\n");
+        return out;
+    }
+    out.push_str(&format!(
+        "pr\t#{}\t{}{}\t{}\n",
+        pr["number"].as_u64().unwrap_or(0),
+        text(&pr["state"]),
+        if pr["draft"].as_bool() == Some(true) {
+            " (draft)"
+        } else {
+            ""
+        },
+        text(&pr["url"])
+    ));
+    for check in pr["checks"].as_array().into_iter().flatten() {
+        out.push_str(&format!(
+            "check\t{}\t{}{}\n",
+            text(&check["state"]),
+            text(&check["name"]),
+            check["job_id"]
+                .as_u64()
+                .filter(|_| check["state"] == "failed")
+                .map(|job| format!("\tlog: sgian ctl pr log {job}"))
+                .unwrap_or_default()
+        ));
+    }
+    out
+}
+
 /// `ctl new --worktree NAME`: the worktree's path, creating it when the
 /// repository has none by that name.
 pub(crate) fn ensure_worktree_for_pane(

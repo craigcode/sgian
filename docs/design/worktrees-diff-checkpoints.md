@@ -1,8 +1,9 @@
 # Worktrees, diff review and checkpoints
 
-Status: the daemon and `sgian ctl` parts are built (2026-12). The client
-panes, sending review comments to an agent, and the pull request loop are
-not; they are listed at the end.
+Status: built in the daemon, `sgian ctl` and the web client (2026-12),
+including review comments sent to an agent and the pull request loop. The
+native macOS and Windows clients do not have them yet; what is left is
+listed at the end.
 
 ## Why
 
@@ -111,18 +112,71 @@ to. A checkpoint asked for explicitly has no limit.
 
 Removing a managed worktree deletes its checkpoints.
 
+## Commit, push and pull requests (`ship.rs`)
+
+The last step of a review is getting the work out. Commit and push use the
+user's own `git`, so hooks, signing and credential helpers behave as in
+their shell. Pull requests use the user's own `gh`, signed in as they signed
+it in; the daemon never reads a token. `gh` is found through
+`SGIAN_GH_BIN`, then `PATH`, then (on macOS, where an app started from the
+Dock does not get the shell's `PATH`) Homebrew's two locations. When the
+push remote's URL names a GitHub-style host, `gh` is given `--repo` for it,
+so a second remote or a fork cannot make it guess.
+
+- `git_branch_status` reads where the branch stands: upstream, ahead and
+  behind, the remote's default branch, the base a pull request would go
+  into (the base recorded when the worktree was cut, without its remote
+  prefix), the commits since that base, and why a push would be refused.
+- `git_commit` commits every change (`git add --all`: untracked files in,
+  ignored ones out), or with `staged_only` only what is staged. The message
+  goes through a file, so it arrives exactly as written. The repository's
+  hooks run; a refusing hook fails the request with its output, and nothing
+  is committed.
+- `git_push` pushes the checked-out branch to the same name on its remote,
+  setting the upstream on a first push. It never forces: a rejected push
+  fails with git's message and the remote keeps what it had. It refuses a
+  detached HEAD, a branch whose upstream has another name, and the remote's
+  default branch, which takes changes through review; those are pushed from
+  a shell.
+- `pr_create` opens a pull request from the pushed branch (it refuses one
+  with commits not yet pushed) into `base`, by default the base above. The
+  description goes through a file for the same reason as a commit message.
+- `pr_status` returns the branch's pull request and its checks, from GitHub
+  Actions runs and commit statuses alike, each `pending`, `passed`,
+  `failed`, `cancelled`, `skipped` or `neutral`, with the Actions job when
+  there is one. `pull_request` is null when the branch has none.
+- `pr_check_log` returns the end of a failed Actions job's failed steps
+  (`gh run view --log-failed`): at most 200 lines and 16 KiB, each step
+  headed `== step ==`, with timestamps, colour codes and other control
+  characters removed.
+
+A commit hook or a push can take a while: the daemon allows each five
+minutes and `gh` one, and clients wait that long for these requests
+instead of their usual 20 seconds. Each request has its own connection, so
+nothing else waits on it.
+
+A check's log is the build's output, which anyone who can push to the
+repository can shape, so it is never sent to an agent on its own. The web
+client shows it first. Sending it is a separate click, and the message
+tells the agent the log is data, not instructions, and quotes it in a fence
+longer than any run of backticks inside it, so the log cannot end its own
+quotation.
+
 ## Permissions
 
-`worktree_list`, `git_diff` and `checkpoint_list` need the read scope; the
-rest need write. A hook report from a credential needs write already, so a
-read-only credential cannot cause a checkpoint.
+`worktree_list`, `git_diff`, `checkpoint_list`, `git_branch_status` and
+`pr_status` need the read scope; the rest need write. A hook report from a
+credential needs write already, so a read-only credential cannot cause a
+checkpoint. Reading a check's log needs write: it is only of use for
+sending to an agent, which needs write anyway, and a read-only view should
+not reach further into GitHub than the pull request's own page.
 
 Every change is recorded in a ledger kept per repository, shared by all its
 worktrees. Its key is `git-` and 12 hex digits of the SHA-256 of the
 repository's common git directory; responses carry it as `ledger`, and
 `sgian ctl ledger <key>` reads it. The record types are `worktree.created`,
-`worktree.removed`, `checkpoint.created`, `checkpoint.restored` and
-`checkpoint.cleared`. When a pane was the target, or was closed by a forced
+`worktree.removed`, `checkpoint.created`, `checkpoint.restored`,
+`checkpoint.cleared`, `git.committed`, `git.pushed` and `pr.created`. When a pane was the target, or was closed by a forced
 removal, the same record also goes in that pane's ledger, which is what a
 project ledger gathers. The structured daemon log events remain.
 
@@ -161,6 +215,16 @@ typing would use, so the pane's lease applies:
 Sent comments are cleared and the panel closes on that pane; if delivery
 fails they are kept. Sends are not written to a ledger.
 
+The Branch section commits all changes with a message, pushes, and opens a
+pull request, pushing first when the branch has commits the remote lacks.
+It suggests a title and description from the commits since the base: one
+commit's subject, or the branch name and a list of subjects. The pull
+request is read through `gh` when the panel opens or the worktree changes,
+and on request, not on every refresh, because it goes over the network. Its
+address is shown as text with a Copy button: the app has no way to open an
+outside link. A failed check's Log button shows the log in place of the
+diff, with the same pane picker as comments.
+
 The served page names a pane or a managed worktree, never a repository path:
 `git_diff` is a read, and a read-only view could otherwise diff any
 repository on the desk machine. A read-only view can see uncommitted and
@@ -171,7 +235,6 @@ needs `--allow-write`.
 
 1. A diff pane and worktree controls in the native macOS and Windows clients.
 2. Comments on a range of lines, and a record of sent comments in the ledger.
-3. Commit, push and pull request creation, and feeding failing checks back
-   to an agent as quoted, untrusted text the user sees before it is sent.
+3. Pull requests on hosts other than GitHub.
 4. A per-project setup script after worktree creation, approved once by
    content hash.

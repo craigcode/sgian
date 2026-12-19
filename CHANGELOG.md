@@ -41,6 +41,13 @@ follow SemVer once the first public tag exists.
   agent gets one message (or a draft while its turn runs), and a terminal
   gets them pasted at its prompt without Enter. A terminal that does not
   take bracketed paste is refused, so a shell never runs the lines.
+- Commit, push and pull requests for a working tree: `sgian ctl commit`,
+  `push` and `pr status|create|log`, the `git_commit`, `git_push`,
+  `git_branch_status`, `pr_create`, `pr_status` and `pr_check_log`
+  requests, and a Branch section in the Review panel. They run your own
+  `git` and `gh`. A push never forces and leaves the remote's default
+  branch to you. A failed check's log is shown before it can be sent to an
+  agent, quoted as the build's output.
 
 See [the design note](docs/design/worktrees-diff-checkpoints.md). The native
 macOS and Windows clients do not show worktrees, diffs or checkpoints yet.

@@ -3524,7 +3524,14 @@ fn serve_maps_frontend_commands_and_guards_assets() {
         })
     );
     assert!(frontend_command("git_diff", &json!({ "scope": "nope" }), "x").is_err());
-    for command in ["git_diff", "checkpoint_list", "checkpoint_create"] {
+    for command in [
+        "git_diff",
+        "checkpoint_list",
+        "checkpoint_create",
+        "git_branch_status",
+        "git_push",
+        "pr_status",
+    ] {
         assert!(
             frontend_command(command, &json!({ "repo": "/elsewhere" }), "x")
                 .unwrap_err()
@@ -3548,6 +3555,20 @@ fn serve_maps_frontend_commands_and_guards_assets() {
             ClientScope::Write,
         ),
         ("checkpoint_create", json!({}), ClientScope::Write),
+        ("git_branch_status", json!({}), ClientScope::Read),
+        ("pr_status", json!({}), ClientScope::Read),
+        (
+            "git_commit",
+            json!({ "message": "m", "stagedOnly": true }),
+            ClientScope::Write,
+        ),
+        ("git_push", json!({}), ClientScope::Write),
+        (
+            "pr_create",
+            json!({ "title": "t", "body": "b", "draft": true }),
+            ClientScope::Write,
+        ),
+        ("pr_check_log", json!({ "jobId": 5 }), ClientScope::Write),
         (
             "checkpoint_restore",
             json!({ "id": "1" }),

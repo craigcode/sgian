@@ -813,6 +813,14 @@ pub(crate) fn run_control_cli_from_args(args: &[String]) -> Result<(), String> {
             let client = connect_or_spawn()?;
             control_diff(&client, parsed, effective_machine.is_none(), options.json)
         }
+        "commit" | "push" | "pr" => {
+            if has_help_flag(&sub_args) {
+                return print_control_help();
+            }
+            let parsed = parse_ship_args(command, &sub_args)?;
+            let client = connect_or_spawn()?;
+            control_ship(&client, parsed, effective_machine.is_none(), options.json)
+        }
         "checkpoint" => {
             if has_help_flag(&sub_args) {
                 return print_control_help();
@@ -6282,6 +6290,17 @@ Commands (PANE is a pane id or title; defaults to the active pane):
                                   before the restore is saved first, so it can
                                   be undone; ignored files are never touched.
   checkpoint clear              Delete the working tree's checkpoints
+  commit (-m MESSAGE | --file PATH|-) [--staged] [--pane PANE | --worktree NAME | --repo PATH]
+                                Commit every change (untracked in, ignored out),
+                                  or only what is staged; the repository's hooks run
+  push [TARGET]                 Push the branch to the same name on its remote,
+                                  setting the upstream the first time. Never forced;
+                                  the remote's default branch is refused.
+  pr [status] [TARGET]          The branch's pull request and its checks (needs gh)
+  pr create --title TEXT [--body TEXT | --body-file PATH|-] [--base B] [--draft] [TARGET]
+                                Open a pull request from the pushed branch; the
+                                  base defaults to the one the worktree was cut from
+  pr log <JOB> [TARGET]         The end of a failed check's log (job from pr status)
   status [PANE]                 Show a pane's status   (alias: pane status)
   status --verbose              Show daemon-level runtime detail (subscribers,
                                 pane states, uptime, effective config summary)

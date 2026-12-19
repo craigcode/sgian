@@ -2438,6 +2438,140 @@ h3.md-heading {
   min-width: 0;
 }
 
+.review-ship-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.review-ship-form textarea,
+.review-ship-form input[type="text"] {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-soft);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+
+.review-ship-form textarea {
+  resize: vertical;
+}
+
+.review-ship-form .review-row {
+  margin-top: 0;
+}
+
+.review-ship-form > .review-button {
+  align-self: flex-start;
+}
+
+.review-inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.review-inline input[type="text"] {
+  width: 10em;
+}
+
+.review-modal :is(textarea, input[type="text"]):focus-visible {
+  border-color: var(--green);
+  outline: none;
+}
+
+.review-pr {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.review-pr-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.review-url {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.review-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.review-check-mark {
+  flex: none;
+  width: 12px;
+  color: var(--muted);
+  font-weight: 700;
+}
+
+.review-check[data-state="passed"] .review-check-mark {
+  color: var(--green);
+}
+
+.review-check[data-state="failed"] .review-check-mark {
+  color: var(--red);
+}
+
+.review-check[data-state="pending"] .review-check-mark {
+  color: var(--amber);
+}
+
+.review-modal h3.review-log-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.review-log-title .review-button {
+  margin-left: auto;
+}
+
+.review-log-note {
+  padding: 0 14px;
+}
+
+.review-log {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 8px 0 0;
+  padding: 8px 14px;
+  overflow: auto;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-strong);
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre;
+  user-select: text;
+}
+
+.review-log:focus-visible {
+  outline: 1px solid var(--green);
+}
+
+.review-log-send {
+  padding: 4px 14px 12px;
+}
+
 .review-hint {
   margin: 6px 0 0;
   color: var(--muted);

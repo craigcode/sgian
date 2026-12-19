@@ -245,6 +245,33 @@ pub(crate) fn frontend_command(
             target: git_target(args)?,
             id: text(args, "id")?,
         },
+        "git_branch_status" => DaemonRequest::GitBranchStatus {
+            target: git_target(args)?,
+        },
+        "git_commit" => DaemonRequest::GitCommit {
+            target: git_target(args)?,
+            message: text(args, "message")?,
+            staged_only: args["stagedOnly"].as_bool().unwrap_or(false),
+        },
+        "git_push" => DaemonRequest::GitPush {
+            target: git_target(args)?,
+        },
+        "pr_status" => DaemonRequest::PrStatus {
+            target: git_target(args)?,
+        },
+        "pr_create" => DaemonRequest::PrCreate {
+            target: git_target(args)?,
+            title: text(args, "title")?,
+            body: opt_text(args, "body").unwrap_or_default(),
+            base: opt_text(args, "base"),
+            draft: args["draft"].as_bool().unwrap_or(false),
+        },
+        "pr_check_log" => DaemonRequest::PrCheckLog {
+            target: git_target(args)?,
+            job_id: args["jobId"]
+                .as_u64()
+                .ok_or_else(|| "jobId must be a job number".to_string())?,
+        },
         "client_holder" => return Ok(FrontendCall::Holder),
         "ui_smoke_enabled" => return Ok(FrontendCall::SmokeDisabled),
         "list_saved_machines" => return Ok(FrontendCall::SavedMachinesEmpty),
@@ -841,12 +868,15 @@ fn handle_connection(mut stream: std::net::TcpStream, session: &ServeSession) {
                                 return;
                             }
                         }
-                        client.request::<Value>(daemon_request).map(|mut value| {
-                            if command == "get_config" {
-                                redact_served_config(&mut value);
-                            }
-                            value
-                        })
+                        let timeout = crate::client_timeout(&daemon_request);
+                        client
+                            .request_with_timeout::<Value>(daemon_request, Some(timeout))
+                            .map(|mut value| {
+                                if command == "get_config" {
+                                    redact_served_config(&mut value);
+                                }
+                                value
+                            })
                     }
                 }
             };
