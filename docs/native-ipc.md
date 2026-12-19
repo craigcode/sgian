@@ -184,7 +184,8 @@ error?}` with `state` one of `running`, `done`, `failed`, `cancelled`,
 `timed_out`; `wait_ms` blocks until it finishes, capped at 45000. A
 permission request from a consult pane is denied by the daemon, and a
 Claude Code reviewer's process is stopped when its turn ends, so the pane
-shows as ended while its conversation stays. The pane's
+shows as ended while its conversation stays; `bootstrap_workspace` does not
+start a consult pane's session again, and a message to it does. The pane's
 ledger gets `consult.started {consult, asker, reviewer, enforcement, model?,
 question_hash, paths}` and `consult.finished {consult, state, elapsed_ms,
 answer_hash?, truncated?, error?}`. Consultation records are held in memory:
