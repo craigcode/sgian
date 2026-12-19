@@ -464,6 +464,7 @@ fn lease_round_trip_over_ipc_gates_input_and_writes_ledger() {
         .expect("retake");
     let created: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -2175,6 +2176,7 @@ fn closing_a_pane_terminates_its_grandchildren() {
 
     let _: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -2238,6 +2240,7 @@ fn output_flood_keeps_the_daemon_responsive_bounded_and_killable() {
         .expect("ensure terminal");
     let _: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -2847,6 +2850,7 @@ fn projects_changed_is_broadcast_on_every_mutation() {
         .expect("assign");
     let extra: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -2917,6 +2921,7 @@ fn projects_round_trip_over_ipc_and_persist() {
     let first = initial.panes[0].id.clone();
     let second: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: Some("worker".to_string()),
             profile: None,
         })
@@ -3473,6 +3478,7 @@ fn serve_maps_frontend_commands_and_guards_assets() {
     assert!(matches!(
         frontend_command("create_agent_pane", &json!({ "backend": "droid" }), "x").expect("agent"),
         FrontendCall::Request(DaemonRequest::CreateAgentPaneWithSpec {
+            cwd: None,
             backend: Some(AgentBackendKind::Droid),
             ..
         })
@@ -3494,6 +3500,88 @@ fn serve_maps_frontend_commands_and_guards_assets() {
         frontend_command("close_pane", &json!({}), "x").is_err(),
         "missing paneId"
     );
+
+    // Review commands: the served page names a pane or a managed worktree,
+    // never a repository path.
+    assert_eq!(
+        frontend_command(
+            "git_diff",
+            &json!({ "worktree": "fix", "scope": "branch", "path": "a.rs" }),
+            "x"
+        )
+        .expect("diff"),
+        FrontendCall::Request(DaemonRequest::GitDiff {
+            target: GitTarget {
+                worktree: Some("fix".into()),
+                ..GitTarget::default()
+            },
+            scope: gitdiff::DiffScope::Branch,
+            base: None,
+            path: Some("a.rs".into()),
+            stat_only: false,
+            from_checkpoint: None,
+            to_checkpoint: None,
+        })
+    );
+    assert!(frontend_command("git_diff", &json!({ "scope": "nope" }), "x").is_err());
+    for command in [
+        "git_diff",
+        "checkpoint_list",
+        "checkpoint_create",
+        "git_branch_status",
+        "git_push",
+        "pr_status",
+    ] {
+        assert!(
+            frontend_command(command, &json!({ "repo": "/elsewhere" }), "x")
+                .unwrap_err()
+                .contains("repo is not available"),
+            "{command}"
+        );
+    }
+    // What a read-only view may and may not do.
+    for (command, args, scope) in [
+        ("worktree_list", json!({}), ClientScope::Read),
+        ("git_diff", json!({}), ClientScope::Read),
+        ("checkpoint_list", json!({}), ClientScope::Read),
+        (
+            "worktree_create",
+            json!({ "name": "a" }),
+            ClientScope::Write,
+        ),
+        (
+            "worktree_remove",
+            json!({ "name": "a" }),
+            ClientScope::Write,
+        ),
+        ("checkpoint_create", json!({}), ClientScope::Write),
+        ("git_branch_status", json!({}), ClientScope::Read),
+        ("pr_status", json!({}), ClientScope::Read),
+        (
+            "git_commit",
+            json!({ "message": "m", "stagedOnly": true }),
+            ClientScope::Write,
+        ),
+        ("git_push", json!({}), ClientScope::Write),
+        (
+            "pr_create",
+            json!({ "title": "t", "body": "b", "draft": true }),
+            ClientScope::Write,
+        ),
+        ("pr_check_log", json!({ "jobId": 5 }), ClientScope::Write),
+        (
+            "checkpoint_restore",
+            json!({ "id": "1" }),
+            ClientScope::Write,
+        ),
+    ] {
+        let FrontendCall::Request(request) = frontend_command(command, &args, "x").expect(command)
+        else {
+            panic!("{command} is a daemon request");
+        };
+        assert_eq!(request_scope(&request), scope, "{command}");
+        assert!(!is_view_local_write(command), "{command}");
+    }
     assert!(
         frontend_command("shutdown", &Value::Null, "x").is_err(),
         "not a frontend command"
@@ -3844,6 +3932,7 @@ fn review_p2_pure_guards() {
     let refused = check_persisted_cwd(Path::new("/tmp/b"), dir.path()).expect_err("collision");
     assert!(refused.contains("collision"), "{refused}");
     let loaded = LoadedWorkspace {
+        pane_cwds: HashMap::new(),
         registry: PaneRegistry::new("/tmp/b".into()),
         sizes: HashMap::new(),
         layout: None,

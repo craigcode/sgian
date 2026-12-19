@@ -5,6 +5,53 @@ follow SemVer once the first public tag exists.
 
 ## Unreleased
 
+### Added
+
+- Git worktrees for panes. `sgian ctl worktree create|list|remove` manages
+  isolated checkouts outside the repository, each on its own branch, and
+  `sgian ctl new --worktree NAME` starts a shell or agent pane in one
+  (creating it if needed). Ignored files listed in `.worktreeinclude` are
+  copied into a new worktree. Removal is refused while a worktree has
+  uncommitted work or a pane in it; `--force` closes those panes and
+  discards the work. A branch is deleted only when merged.
+  `create_pane` and `create_agent_pane` accept an optional `cwd`.
+- `sgian ctl diff` shows what changed in a pane, worktree or repository,
+  untracked files included: everything uncommitted by default, or `--staged`,
+  `--unstaged`, or `--branch` for all the branch's work since its base.
+- Checkpoints. `sgian ctl checkpoint create|list|restore|clear` snapshots a
+  working tree to a hidden git ref without touching the branch, index or
+  files, and restores it; the state before a restore is saved first, so a
+  restore can be undone. `sgian ctl diff --from N [--to N]` compares
+  checkpoints. Panes started in a worktree are checkpointed at the start of
+  each agent turn: chat-style agent panes before each message, and agents in
+  shell panes when their hook reports `UserPromptSubmit`
+  (`auto_checkpoint`: `worktrees`, `all` or `off`). An automatic capture
+  that takes longer than 10 seconds is skipped and noted in the pane's
+  ledger.
+- Worktree and checkpoint changes are recorded in a per-repository ledger
+  (`git-<hash>`, named in each response) and in the ledger of the pane they
+  were made through.
+- Config keys `worktree_dir` and `auto_checkpoint`.
+- A Review panel in the web client (the served page and the Linux app) for
+  worktrees, diffs and checkpoints. A read-only served page can view them,
+  including untracked files that are not ignored; changing anything needs
+  `--allow-write`.
+- Line comments in the Review panel's diff. They are sent together to a
+  pane you pick, by default the first agent started in that worktree: a chat
+  agent gets one message (or a draft while its turn runs), and a terminal
+  gets them pasted at its prompt without Enter. A terminal that does not
+  take bracketed paste is refused, so a shell never runs the lines.
+- Commit, push and pull requests for a working tree: `sgian ctl commit`,
+  `push` and `pr status|create|log`, the `git_commit`, `git_push`,
+  `git_branch_status`, `pr_create`, `pr_status` and `pr_check_log`
+  requests, and a Branch section in the Review panel. They run your own
+  `git` and `gh`. A push never forces and leaves the remote's default
+  branch to you. A failed check's log is shown before it can be sent to an
+  agent, quoted as the build's output.
+
+See [the design note](docs/design/worktrees-diff-checkpoints.md). The native
+macOS and Windows clients do not show worktrees, diffs or checkpoints yet.
+
 ## 0.2.0 - Unreleased
 
 Prepared on 2026-11-23; not tagged or published. Publication remains subject

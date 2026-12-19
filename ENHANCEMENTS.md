@@ -387,6 +387,61 @@ above and the current acceptance work determine what remains to build.
   process-group/Job-Object containment, effective sandbox/approval `unattended`
   badges, and TUI screen classification.
 
+## 7. Parity with other agent workbenches (2026-12)
+
+From a review of T3 Code, Orca, Herdr and Rex against Sgian. Persistent
+sessions, agent status, chat-native panes, the scripting CLI and remote
+access were already level; the gaps are below, in build order.
+
+**Phase 1: worktrees, diff review, checkpoints.** Design:
+`docs/design/worktrees-diff-checkpoints.md`.
+
+- Shipped in the daemon and `sgian ctl`: managed worktrees with
+  `.worktreeinclude`, panes started in a worktree (`cwd`), review diffs with
+  untracked files, checkpoints on hidden refs with restore and undo, an
+  automatic checkpoint at the start of each agent turn in a worktree pane
+  (chat-style panes on send, shell panes through the `UserPromptSubmit`
+  hook), and ledger records for every worktree and checkpoint change.
+- Shipped in the web client (served page and Linux app): a review panel with
+  the diff, worktree controls, checkpoints, line comments sent to an agent
+  pane, and commit, push and pull requests with a failed check's log sent
+  to an agent after you have read it.
+- Open: the same panel in the native macOS and Windows clients; pull
+  requests on hosts other than GitHub; a hash-approved per-project setup
+  script.
+
+**Phase 2: notifications and status.** Native macOS and Windows
+notifications on needs-input and done. Read the OSC 7501 program status
+sequence that Rex, Herdr's newer runtime and Orca all use, as a status
+source beside hooks and screen classification; check the format against
+Rex's published docs first.
+
+**Phase 3: structured backends.** Codex app-server in place of one
+`codex exec` per turn (steering, approvals, resume), with schemas pinned to
+the installed Codex version. An ACP client, which adds Antigravity
+(`agy acp`) and the registry agents; Antigravity reports protocol version 2
+with a version 1 response shape, so judge by shape. A visible prompt queue:
+steer when the provider supports it mid-turn, queue otherwise.
+
+**Phase 4: `sgian mcp`.** An MCP server exposing pane control under the
+existing identity scopes and ledger, with an installer per agent and app.
+This is what lets an agent inside the Claude, Codex or Antigravity desktop
+app drive Sgian panes, and so each other.
+
+**Phase 5: desktop app bridge.** App sessions shown in the sidebar through
+hooks, hand-off by deep link (`claude://code/new`, `codex://threads/<id>`;
+both prefill and never send), and tiling app windows beside Sgian through
+the Accessibility API. Not planned: embedding another app's window (no
+public macOS API) or driving app interfaces by Accessibility (breaks with
+each vendor update).
+
+**Later.** A mobile client or relay, a browser pane, usage tracking beyond
+Claude, plugins.
+
+**Not copying.** Reading a provider's OAuth token file to fetch usage,
+launching agents with permission-bypass flags by default, pre-approving our
+own hooks in an agent's config, telemetry.
+
 ## Prioritization note
 
 Use §1 and the current release checklist for platform acceptance status.
