@@ -41,6 +41,11 @@ follow SemVer once the first public tag exists.
   agent gets one message (or a draft while its turn runs), and a terminal
   gets them pasted at its prompt without Enter. A terminal that does not
   take bracketed paste is refused, so a shell never runs the lines.
+- A Review window in the macOS app (⌥⌘R): worktrees, the diff of each,
+  checkpoints, and comments on diff lines sent together to a pane you pick.
+  A chat agent gets them as a message, or in its draft while a turn runs; a
+  terminal gets them pasted at its prompt without Enter, and one that does
+  not take bracketed paste is refused.
 
 See [the design note](docs/design/worktrees-diff-checkpoints.md). The native
 macOS and Windows clients do not show worktrees, diffs or checkpoints yet.
