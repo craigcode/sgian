@@ -1,0 +1,1528 @@
+//! Worktrees, diffs and checkpoints (`git.rs`, `worktree.rs`, `gitdiff.rs`,
+//! `checkpoint.rs`): the pure parsers, then each operation against a real
+//! repository in a temp directory.
+
+use super::*;
+use crate::checkpoint;
+use crate::git::{commit_id, Git};
+use crate::gitdiff::{self, DiffEnd, DiffOptions, DiffPlan, DiffScope};
+use crate::worktree::{self, parse_include_line, parse_worktree_list, validate_worktree_name};
+
+/// A repository with one commit on `main`, an ignored `.env`, and a private
+/// worktree root beside it.
+pub(crate) struct TestRepo {
+    _dir: tempfile::TempDir,
+    pub(crate) repo: PathBuf,
+    pub(crate) worktrees: PathBuf,
+}
+
+impl TestRepo {
+    pub(crate) fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let base = crate::git::plain_canonical(dir.path()).expect("canonical temp dir");
+        let repo = base.join("app");
+        let worktrees = base.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&worktrees).unwrap();
+        let test = Self {
+            _dir: dir,
+            repo,
+            worktrees,
+        };
+        test.git(&["init", "--quiet", "--initial-branch=main"]);
+        test.git(&["config", "user.name", "Test"]);
+        test.git(&["config", "user.email", "test@example.invalid"]);
+        test.git(&["config", "commit.gpgsign", "false"]);
+        test.write(".gitignore", ".env\nbuild/\n");
+        test.write("README.md", "hello\n");
+        test.write("src/lib.txt", "one\ntwo\nthree\n");
+        test.git(&["add", "--all"]);
+        test.git(&["commit", "--quiet", "-m", "initial"]);
+        test.write(".env", "SECRET=1\n");
+        test
+    }
+
+    pub(crate) fn git(&self, args: &[&str]) -> String {
+        Git::at(&self.repo)
+            .run(args)
+            .unwrap_or_else(|error| panic!("git {args:?}: {error}"))
+    }
+
+    pub(crate) fn write(&self, relative: &str, content: &str) {
+        let path = self.repo.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn read(&self, relative: &str) -> String {
+        fs::read_to_string(self.repo.join(relative)).unwrap()
+    }
+}
+
+#[test]
+fn worktree_names_reject_anything_unsafe_in_a_path_or_branch() {
+    for good in ["fix-login", "feature_2", "v1.2", "A"] {
+        assert_eq!(validate_worktree_name(good), Ok(good));
+    }
+    assert_eq!(validate_worktree_name("  padded  "), Ok("padded"));
+    for bad in [
+        "",
+        " ",
+        ".hidden",
+        "-flag",
+        "a/b",
+        "a\\b",
+        "a b",
+        "a..b",
+        "x.lock",
+        "dot.",
+        "é",
+        &"n".repeat(65),
+    ] {
+        assert!(validate_worktree_name(bad).is_err(), "accepted {bad:?}");
+    }
+}
+
+#[test]
+fn worktree_list_porcelain_parses_every_record_shape() {
+    let text = "worktree /repo\nHEAD abc\nbranch refs/heads/main\n\n\
+                worktree /wt/one\nHEAD def\nbranch refs/heads/feat/x\nlocked reason\n\n\
+                worktree /wt/two\nHEAD 123\ndetached\nprunable gitdir file points to non-existent location\n";
+    let entries = parse_worktree_list(text);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].path, "/repo");
+    assert_eq!(entries[0].branch.as_deref(), Some("main"));
+    assert_eq!(entries[1].branch.as_deref(), Some("feat/x"));
+    assert!(entries[1].locked && !entries[1].prunable);
+    assert_eq!(entries[2].branch, None);
+    assert!(entries[2].prunable);
+    assert!(parse_worktree_list("worktree /bare\nbare\n")[0].bare);
+    assert!(parse_worktree_list("").is_empty());
+}
+
+#[test]
+fn worktreeinclude_lines_accept_only_literal_paths_inside_the_repo() {
+    assert_eq!(parse_include_line(""), None);
+    assert_eq!(parse_include_line("  # comment"), None);
+    assert_eq!(parse_include_line(".env"), Some(Ok(PathBuf::from(".env"))));
+    assert_eq!(
+        parse_include_line("config/local/"),
+        Some(Ok(PathBuf::from("config/local")))
+    );
+    for bad in [
+        "../outside",
+        "/etc/passwd",
+        "*.env",
+        "!keep",
+        ".git/config",
+        "a/../b",
+        "a/.git",
+    ] {
+        assert!(
+            matches!(parse_include_line(bad), Some(Err(_))),
+            "accepted {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn worktree_create_cuts_a_branch_outside_the_repo_and_copies_ignored_files() {
+    let test = TestRepo::new();
+    test.write("build/out.bin", "artifact");
+    test.write(
+        ".worktreeinclude",
+        "# local config\n.env\nbuild\nREADME.md\nmissing.txt\n../escape\n*.pem\n",
+    );
+    test.git(&["add", ".worktreeinclude"]);
+    test.git(&["commit", "--quiet", "-m", "include list"]);
+
+    let created = worktree::create(&test.worktrees, &test.repo, "fix-login", None, None)
+        .expect("create worktree");
+    let path = PathBuf::from(&created.worktree.path);
+    assert!(path.starts_with(&test.worktrees), "{}", path.display());
+    assert!(!path.starts_with(&test.repo));
+    assert_eq!(path.file_name().unwrap(), "fix-login");
+    assert!(path
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("app-"));
+    assert_eq!(created.worktree.branch.as_deref(), Some("fix-login"));
+    assert_eq!(created.worktree.base.as_deref(), Some("main"));
+    assert!(created.branch_created);
+    assert!(created.worktree.managed && !created.worktree.main);
+    assert_eq!(
+        created.worktree.head,
+        commit_id(&test.repo, "HEAD").unwrap()
+    );
+
+    // Tracked content is checked out; ignored paths listed are copied.
+    assert_eq!(
+        fs::read_to_string(path.join("README.md")).unwrap(),
+        "hello\n"
+    );
+    assert_eq!(fs::read_to_string(path.join(".env")).unwrap(), "SECRET=1\n");
+    assert_eq!(
+        fs::read_to_string(path.join("build/out.bin")).unwrap(),
+        "artifact"
+    );
+    assert_eq!(created.copied, vec![".env", "build"]);
+    let skipped: HashMap<_, _> = created
+        .skipped
+        .iter()
+        .map(|skip| (skip.path.as_str(), skip.reason.as_str()))
+        .collect();
+    assert_eq!(skipped["README.md"], "is not ignored by git");
+    assert_eq!(skipped["missing.txt"], "does not exist in the repository");
+    assert!(skipped["../escape"].contains("relative path inside the repository"));
+    assert!(skipped["*.pem"].contains("patterns are not supported"));
+    // The copies are ignored there too, so the new worktree starts clean.
+    assert!(!created.worktree.dirty);
+
+    // The new branch does not track the base: a bare `git push` cannot land on it.
+    assert!(Git::at(&path)
+        .run(["rev-parse", "--abbrev-ref", "fix-login@{upstream}"])
+        .is_err());
+    assert_eq!(
+        test.git(&["config", "--get", "branch.fix-login.sgian-base"]),
+        "main"
+    );
+
+    let again = worktree::create(&test.worktrees, &test.repo, "fix-login", None, None);
+    assert!(again.unwrap_err().contains("already exists"));
+    let bad_base = worktree::create(&test.worktrees, &test.repo, "other", None, Some("nope"));
+    assert!(bad_base.unwrap_err().contains("does not name a commit"));
+    assert!(!test.git(&["branch", "--list", "other"]).contains("other"));
+}
+
+#[test]
+fn worktree_create_checks_out_an_existing_branch_and_honours_base() {
+    let test = TestRepo::new();
+    test.git(&["branch", "release"]);
+    test.write("README.md", "second\n");
+    test.git(&["commit", "--quiet", "-am", "second"]);
+    let first = commit_id(&test.repo, "release").unwrap();
+
+    let existing = worktree::create(&test.worktrees, &test.repo, "rel", Some("release"), None)
+        .expect("existing branch");
+    assert!(!existing.branch_created);
+    assert_eq!(existing.worktree.head, first);
+    assert_eq!(existing.worktree.base, None);
+    let refused = worktree::create(
+        &test.worktrees,
+        &test.repo,
+        "rel2",
+        Some("release"),
+        Some("main"),
+    );
+    assert!(refused
+        .unwrap_err()
+        .contains("--base only applies to a new branch"));
+
+    let based = worktree::create(
+        &test.worktrees,
+        &test.repo,
+        "hotfix",
+        Some("fix/hot"),
+        Some("release"),
+    )
+    .expect("new branch from base");
+    assert_eq!(based.worktree.branch.as_deref(), Some("fix/hot"));
+    assert_eq!(based.worktree.base.as_deref(), Some("release"));
+    assert_eq!(based.worktree.head, first);
+
+    let invalid = worktree::create(&test.worktrees, &test.repo, "bad", Some("a..b"), None);
+    assert!(invalid.unwrap_err().contains("not a valid branch name"));
+}
+
+#[test]
+fn worktree_list_and_remove_protect_uncommitted_work_and_unmerged_branches() {
+    let test = TestRepo::new();
+    let merged = worktree::create(&test.worktrees, &test.repo, "merged", None, None).unwrap();
+    let busy = worktree::create(&test.worktrees, &test.repo, "busy", None, None).unwrap();
+    let busy_path = PathBuf::from(&busy.worktree.path);
+    fs::write(busy_path.join("new.txt"), "work in progress").unwrap();
+    // A worktree made by hand, outside the managed root.
+    let manual = test.worktrees.join("manual");
+    test.git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "-b",
+        "manual",
+        manual.to_str().unwrap(),
+    ]);
+
+    // Listing works from inside a worktree as well as from the main checkout.
+    let listed = worktree::list(&test.worktrees, &busy_path).unwrap();
+    assert_eq!(listed.len(), 4);
+    assert!(listed[0].main && !listed[0].managed && listed[0].name.is_none());
+    assert_eq!(listed[0].path, test.repo.to_string_lossy());
+    let by_name = |name: &str| {
+        listed
+            .iter()
+            .find(|w| w.name.as_deref() == Some(name))
+            .unwrap()
+    };
+    assert!(by_name("busy").dirty && by_name("busy").managed);
+    assert!(!by_name("merged").dirty);
+    let manual_entry = listed
+        .iter()
+        .find(|w| w.branch.as_deref() == Some("manual"))
+        .unwrap();
+    assert!(!manual_entry.managed && manual_entry.name.is_none());
+
+    // A hand-made worktree is not ours to remove.
+    assert!(
+        worktree::remove(&test.worktrees, &test.repo, "manual", true, false)
+            .unwrap_err()
+            .contains("no worktree named 'manual'")
+    );
+
+    let refused = worktree::remove(&test.worktrees, &test.repo, "busy", false, true);
+    assert!(refused
+        .unwrap_err()
+        .contains("uncommitted changes or untracked files"));
+    assert!(busy_path.join("new.txt").exists());
+
+    // Commit on the branch: it is now unmerged, so removal keeps the branch.
+    Git::at(&busy_path).run(["add", "--all"]).unwrap();
+    Git::at(&busy_path)
+        .run([
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "wip",
+        ])
+        .unwrap();
+    let removed = worktree::remove(&test.worktrees, &busy_path, "busy", false, true).unwrap();
+    assert!(!busy_path.exists());
+    assert!(!removed.branch_deleted);
+    assert!(removed.branch_kept.unwrap().contains("not fully merged"));
+    assert!(test.git(&["branch", "--list", "busy"]).contains("busy"));
+
+    // A branch with nothing of its own is deleted, with its recorded base.
+    let removed = worktree::remove(&test.worktrees, &test.repo, "merged", false, true).unwrap();
+    assert!(removed.branch_deleted && removed.branch_kept.is_none());
+    assert_eq!(removed.path, merged.worktree.path);
+    assert!(test.git(&["branch", "--list", "merged"]).is_empty());
+    assert!(Git::at(&test.repo)
+        .run(["config", "--get", "branch.merged.sgian-base"])
+        .is_err());
+
+    // --force discards uncommitted work.
+    let scrap = worktree::create(&test.worktrees, &test.repo, "scrap", None, None).unwrap();
+    fs::write(Path::new(&scrap.worktree.path).join("junk"), "x").unwrap();
+    let removed = worktree::remove(&test.worktrees, &test.repo, "scrap", true, false).unwrap();
+    assert!(removed.forced && !Path::new(&scrap.worktree.path).exists());
+    assert!(test.git(&["branch", "--list", "scrap"]).contains("scrap"));
+}
+
+#[test]
+fn diff_parsers_handle_renames_binaries_and_odd_names() {
+    let files = gitdiff::parse_name_status(
+        "M\0a.txt\0R087\0old name.txt\0new name.txt\0A\0dir/b\0D\0gone\0",
+    );
+    assert_eq!(files.len(), 4);
+    assert_eq!(
+        (files[0].status, files[0].path.as_str()),
+        ("modified", "a.txt")
+    );
+    assert_eq!(files[1].status, "renamed");
+    assert_eq!(files[1].old_path.as_deref(), Some("old name.txt"));
+    assert_eq!(files[1].path, "new name.txt");
+    assert_eq!(files[2].status, "added");
+    assert_eq!(files[3].status, "deleted");
+    assert!(gitdiff::parse_name_status("").is_empty());
+
+    let rows = gitdiff::parse_numstat(
+        "3\t1\ta.txt\0-\t-\timage.png\x002\t0\t\0old name.txt\0new name.txt\0",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            ("a.txt".to_string(), Some(3), Some(1)),
+            ("image.png".to_string(), None, None),
+            ("new name.txt".to_string(), Some(2), Some(0)),
+        ]
+    );
+
+    let mut text = "aé".repeat(10);
+    assert!(gitdiff::truncate_at_char(&mut text, 4));
+    assert_eq!(text, "aéa");
+    assert!(!gitdiff::truncate_at_char(&mut text, 100));
+    assert_eq!(DiffScope::parse("branch"), Some(DiffScope::Branch));
+    assert_eq!(DiffScope::parse("everything"), None);
+}
+
+fn diff(test: &TestRepo, dir: &Path, scope: DiffScope) -> gitdiff::DiffResult {
+    let _ = test;
+    let plan = gitdiff::plan_scope(dir, scope, None).expect("plan");
+    gitdiff::run(dir, &plan, &DiffOptions::default()).expect("diff")
+}
+
+#[test]
+fn diff_scopes_include_untracked_files_without_touching_the_index() {
+    let test = TestRepo::new();
+    test.write("README.md", "hello\nworld\n");
+    test.write("src/lib.txt", "one\nthree\n");
+    test.git(&["add", "src/lib.txt"]);
+    test.write("notes/new file.txt", "fresh\nlines\n");
+    fs::write(test.repo.join("blob.bin"), [0u8, 159, 146, 150, 0, 1]).unwrap();
+    let status_before = test.git(&["status", "--porcelain"]);
+
+    let all = diff(&test, &test.repo, DiffScope::Uncommitted);
+    assert_eq!(all.scope, "uncommitted");
+    assert_eq!(all.branch.as_deref(), Some("main"));
+    assert_eq!(all.root, test.repo.to_string_lossy());
+    assert_eq!(all.from, Some(commit_id(&test.repo, "HEAD").unwrap()));
+    let by_path: HashMap<_, _> = all.files.iter().map(|f| (f.path.as_str(), f)).collect();
+    assert_eq!(by_path.len(), 4, "{:?}", all.files);
+    assert_eq!(by_path["README.md"].status, "modified");
+    assert_eq!(
+        (
+            by_path["README.md"].additions,
+            by_path["README.md"].deletions
+        ),
+        (Some(1), Some(0))
+    );
+    assert_eq!(by_path["src/lib.txt"].deletions, Some(1));
+    assert_eq!(by_path["notes/new file.txt"].status, "added");
+    assert_eq!(by_path["notes/new file.txt"].additions, Some(2));
+    assert!(by_path["blob.bin"].binary && by_path["blob.bin"].additions.is_none());
+    assert_eq!((all.additions, all.deletions), (3, 1));
+    assert!(all.patch.contains("+world"));
+    assert!(all.patch.contains("+fresh"));
+    assert!(all.patch.contains("-two"));
+    assert!(!all.truncated);
+    // The ignored `.env` never appears.
+    assert!(!by_path.contains_key(".env") && !all.patch.contains("SECRET"));
+
+    let staged = diff(&test, &test.repo, DiffScope::Staged);
+    assert_eq!(staged.files.len(), 1);
+    assert_eq!(staged.files[0].path, "src/lib.txt");
+
+    let unstaged = diff(&test, &test.repo, DiffScope::Unstaged);
+    let mut paths: Vec<_> = unstaged.files.iter().map(|f| f.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(paths, vec!["README.md", "blob.bin", "notes/new file.txt"]);
+    assert_eq!(unstaged.from, None);
+
+    // The user's index and working tree are exactly as they were, and no
+    // scratch index is left behind.
+    assert_eq!(test.git(&["status", "--porcelain"]), status_before);
+    let leftovers: Vec<_> = fs::read_dir(test.repo.join(".git"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with("sgian-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    // One path, and the summary alone.
+    let plan = gitdiff::plan_scope(&test.repo, DiffScope::Uncommitted, None).unwrap();
+    let one = gitdiff::run(
+        &test.repo,
+        &plan,
+        &DiffOptions {
+            path: Some("README.md"),
+            stat_only: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(one.files.len(), 1);
+    assert!(one.patch.is_empty());
+    for bad in ["../x", "/abs", "-flag", ":(top)x", ""] {
+        let options = DiffOptions {
+            path: Some(bad),
+            stat_only: true,
+        };
+        assert!(
+            gitdiff::run(&test.repo, &plan, &options).is_err(),
+            "accepted {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn branch_diff_measures_a_worktree_against_its_recorded_base() {
+    let test = TestRepo::new();
+    let created = worktree::create(&test.worktrees, &test.repo, "feature", None, None).unwrap();
+    let path = PathBuf::from(&created.worktree.path);
+    // The base moves on after the branch was cut: not part of the branch diff.
+    test.write("README.md", "hello\nfrom main\n");
+    test.git(&["commit", "--quiet", "-am", "main moves"]);
+
+    fs::write(path.join("src/lib.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+    Git::at(&path)
+        .run([
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "--quiet",
+            "-am",
+            "add four",
+        ])
+        .unwrap();
+    fs::rename(path.join("README.md"), path.join("GUIDE.md")).unwrap();
+    fs::write(path.join("draft.txt"), "untracked\n").unwrap();
+
+    let branch = diff(&test, &path, DiffScope::Branch);
+    assert_eq!(branch.scope, "branch");
+    assert_eq!(branch.base.as_deref(), Some("main"));
+    assert_eq!(branch.branch.as_deref(), Some("feature"));
+    assert_eq!(branch.from.as_deref(), Some(created.worktree.head.as_str()));
+    let by_path: HashMap<_, _> = branch.files.iter().map(|f| (f.path.as_str(), f)).collect();
+    assert_eq!(by_path["src/lib.txt"].additions, Some(1));
+    assert_eq!(by_path["draft.txt"].status, "added");
+    assert_eq!(by_path["GUIDE.md"].status, "renamed");
+    assert_eq!(by_path["GUIDE.md"].old_path.as_deref(), Some("README.md"));
+    assert!(!branch.patch.contains("from main"));
+
+    // Uncommitted leaves the committed change out.
+    let uncommitted = diff(&test, &path, DiffScope::Uncommitted);
+    assert!(uncommitted.files.iter().all(|f| f.path != "src/lib.txt"));
+
+    let explicit = gitdiff::plan_scope(&path, DiffScope::Branch, Some("feature")).unwrap();
+    assert_eq!(explicit.from, Some(commit_id(&path, "HEAD").unwrap()));
+    assert!(gitdiff::plan_scope(&path, DiffScope::Branch, Some("nope")).is_err());
+}
+
+#[test]
+fn diff_works_before_the_first_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = crate::git::plain_canonical(dir.path()).unwrap();
+    Git::at(&repo).run(["init", "--quiet"]).unwrap();
+    fs::write(repo.join("first.txt"), "a\nb\n").unwrap();
+    let plan = gitdiff::plan_scope(&repo, DiffScope::Uncommitted, None).unwrap();
+    let result = gitdiff::run(&repo, &plan, &DiffOptions::default()).unwrap();
+    assert_eq!(result.files.len(), 1);
+    assert_eq!(result.files[0].status, "added");
+    assert_eq!(result.additions, 2);
+
+    let outside = tempfile::tempdir().unwrap();
+    assert!(gitdiff::plan_scope(outside.path(), DiffScope::Uncommitted, None).is_err());
+}
+
+#[test]
+fn checkpoints_capture_restore_and_undo_without_touching_branch_or_index() {
+    let test = TestRepo::new();
+    let head = commit_id(&test.repo, "HEAD").unwrap();
+    test.write("draft.txt", "v1\n");
+    test.git(&["add", "README.md"]);
+
+    let first = checkpoint::create(&test.repo, "before:\n  the\tfirst turn").unwrap();
+    assert_eq!(first.checkpoint.id, 1);
+    assert!(!first.unchanged);
+    assert_eq!(first.checkpoint.label, "before: the first turn");
+    assert_eq!(first.root, test.repo.to_string_lossy());
+    let same = checkpoint::create(&test.repo, "again").unwrap();
+    assert!(same.unchanged);
+    assert_eq!(same.checkpoint, first.checkpoint);
+
+    // The turn: edit, create (one nested), delete; one ignored file changes too.
+    test.write("README.md", "rewritten\n");
+    test.write("draft.txt", "v2\n");
+    test.write("deep/nested/added.txt", "new\n");
+    fs::remove_file(test.repo.join("src/lib.txt")).unwrap();
+    test.write(".env", "SECRET=2\n");
+    let status_after_turn = test.git(&["status", "--porcelain"]);
+    let second = checkpoint::create(&test.repo, "after the first turn").unwrap();
+    assert_eq!(second.checkpoint.id, 2);
+
+    // Nothing visible moved: same HEAD, same branch list, same status.
+    assert_eq!(commit_id(&test.repo, "HEAD").unwrap(), head);
+    assert_eq!(test.git(&["branch", "--format=%(refname:short)"]), "main");
+    assert_eq!(test.git(&["tag", "--list"]), "");
+    assert_eq!(test.git(&["status", "--porcelain"]), status_after_turn);
+    let listed = checkpoint::list(&test.repo).unwrap();
+    assert_eq!(listed.iter().map(|c| c.id).collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(listed[1].label, "after the first turn");
+    assert!(listed[1].created_at_ms > 1_600_000_000_000);
+
+    // The turn as a diff between its two checkpoints.
+    let plan = DiffPlan {
+        scope: "range".to_string(),
+        base: None,
+        from: Some(first.checkpoint.commit.clone()),
+        to: DiffEnd::Commit(second.checkpoint.commit.clone()),
+    };
+    let turn = gitdiff::run(&test.repo, &plan, &DiffOptions::default()).unwrap();
+    let mut changed: Vec<_> = turn
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.status))
+        .collect();
+    changed.sort();
+    assert_eq!(
+        changed,
+        vec![
+            ("README.md", "modified"),
+            ("deep/nested/added.txt", "added"),
+            ("draft.txt", "modified"),
+            ("src/lib.txt", "deleted"),
+        ]
+    );
+    assert_eq!(turn.to.as_deref(), Some(second.checkpoint.commit.as_str()));
+
+    // Restore the first checkpoint.
+    let restored = checkpoint::restore(&test.repo, "1").unwrap();
+    assert_eq!(restored.restored.id, 1);
+    assert_eq!(
+        restored.undo.id, 2,
+        "nothing changed since 2, so it is the undo point"
+    );
+    assert_eq!(restored.removed, vec!["deep/nested/added.txt"]);
+    assert_eq!(test.read("README.md"), "hello\n");
+    assert_eq!(test.read("draft.txt"), "v1\n");
+    assert_eq!(test.read("src/lib.txt"), "one\ntwo\nthree\n");
+    assert!(
+        !test.repo.join("deep").exists(),
+        "emptied directories are removed"
+    );
+    assert_eq!(
+        test.read(".env"),
+        "SECRET=2\n",
+        "ignored files are never touched"
+    );
+    assert_eq!(commit_id(&test.repo, "HEAD").unwrap(), head);
+
+    // Undo the restore.
+    let undone = checkpoint::restore(&test.repo, &restored.undo.id.to_string()).unwrap();
+    assert_eq!(test.read("README.md"), "rewritten\n");
+    assert_eq!(test.read("deep/nested/added.txt"), "new\n");
+    assert!(!test.repo.join("src/lib.txt").exists());
+    // Checkpoint 2 has no `src/lib.txt`, so undoing removes it again.
+    assert_eq!(undone.removed, vec!["src/lib.txt"]);
+    assert_eq!(test.git(&["status", "--porcelain"]), status_after_turn);
+
+    // The second restore saved the restored state as its own undo point.
+    assert_eq!(undone.undo.id, 3);
+    assert_eq!(checkpoint::resolve(&test.repo, "latest").unwrap().id, 3);
+    assert!(checkpoint::resolve(&test.repo, "9").is_err());
+    assert!(checkpoint::resolve(&test.repo, "HEAD").is_err());
+
+    assert_eq!(checkpoint::clear(&test.repo).unwrap(), 3);
+    assert!(checkpoint::list(&test.repo).unwrap().is_empty());
+    assert_eq!(test.git(&["for-each-ref", "refs/sgian"]), "");
+}
+
+#[test]
+fn checkpoints_are_per_worktree_and_work_before_the_first_commit() {
+    let test = TestRepo::new();
+    let created = worktree::create(&test.worktrees, &test.repo, "side", None, None).unwrap();
+    let side = PathBuf::from(&created.worktree.path);
+    fs::write(side.join("side.txt"), "side\n").unwrap();
+    test.write("main.txt", "main\n");
+
+    assert_eq!(checkpoint::create(&side, "side").unwrap().checkpoint.id, 1);
+    assert_eq!(
+        checkpoint::create(&test.repo, "main")
+            .unwrap()
+            .checkpoint
+            .id,
+        1
+    );
+    assert_eq!(checkpoint::list(&side).unwrap().len(), 1);
+    assert_eq!(checkpoint::list(&side).unwrap()[0].label, "side");
+    assert_eq!(checkpoint::list(&test.repo).unwrap()[0].label, "main");
+    assert_ne!(
+        checkpoint::scope_prefix(&side),
+        checkpoint::scope_prefix(&test.repo)
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let fresh = crate::git::plain_canonical(dir.path()).unwrap();
+    Git::at(&fresh).run(["init", "--quiet"]).unwrap();
+    fs::write(fresh.join("a.txt"), "a\n").unwrap();
+    let first = checkpoint::create(&fresh, "").unwrap();
+    assert_eq!(first.checkpoint.label, "checkpoint");
+    fs::write(fresh.join("a.txt"), "changed\n").unwrap();
+    fs::write(fresh.join("b.txt"), "b\n").unwrap();
+    checkpoint::restore(&fresh, "1").unwrap();
+    assert_eq!(fs::read_to_string(fresh.join("a.txt")).unwrap(), "a\n");
+    assert!(!fresh.join("b.txt").exists());
+}
+
+fn args(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| value.to_string()).collect()
+}
+
+#[test]
+fn ctl_worktree_diff_and_checkpoint_parsers() {
+    assert_eq!(
+        parse_worktree_args(&args(&[])),
+        Ok(WorktreeCommand::List { repo: None })
+    );
+    assert_eq!(
+        parse_worktree_args(&args(&[
+            "create",
+            "fix",
+            "--branch",
+            "fix/login",
+            "--base",
+            "main",
+            "--repo",
+            "api"
+        ])),
+        Ok(WorktreeCommand::Create {
+            name: "fix".into(),
+            branch: Some("fix/login".into()),
+            base: Some("main".into()),
+            repo: Some("api".into()),
+        })
+    );
+    assert_eq!(
+        parse_worktree_args(&args(&["rm", "fix", "--force", "--delete-branch"])),
+        Ok(WorktreeCommand::Remove {
+            name: "fix".into(),
+            force: true,
+            delete_branch: true,
+            repo: None,
+        })
+    );
+    for bad in [
+        vec!["create"],
+        vec!["create", "a", "b"],
+        vec!["create", "a", "--force"],
+        vec!["remove"],
+        vec!["remove", "a", "--base", "main"],
+        vec!["list", "a"],
+        vec!["prune"],
+        vec!["create", "a", "--branch"],
+    ] {
+        assert!(
+            parse_worktree_args(&args(&bad)).is_err(),
+            "accepted {bad:?}"
+        );
+    }
+
+    assert_eq!(parse_diff_args(&args(&[])), Ok(DiffArgs::default()));
+    let parsed = parse_diff_args(&args(&[
+        "--worktree",
+        "fix",
+        "--branch",
+        "--base",
+        "main",
+        "--stat",
+        "--",
+        "src/a b.rs",
+    ]))
+    .unwrap();
+    assert_eq!(parsed.target.worktree.as_deref(), Some("fix"));
+    assert_eq!(parsed.scope, DiffScope::Branch);
+    assert_eq!(parsed.base.as_deref(), Some("main"));
+    assert!(parsed.stat);
+    assert_eq!(parsed.path.as_deref(), Some("src/a b.rs"));
+    let range = parse_diff_args(&args(&[
+        "--pane", "pane-2", "--from", "3", "--to", "latest",
+    ]))
+    .unwrap();
+    assert_eq!(
+        (range.from.as_deref(), range.to.as_deref()),
+        (Some("3"), Some("latest"))
+    );
+    assert_eq!(range.target.pane.as_deref(), Some("pane-2"));
+    for bad in [
+        vec!["--staged", "--branch"],
+        vec!["--base", "main"],
+        vec!["--to", "2"],
+        vec!["--from", "1", "--staged"],
+        vec!["src/a.rs"],
+        vec!["--", "a", "b"],
+        vec!["--pane"],
+        vec!["--pane", "a", "--pane", "b"],
+        vec!["--worktree", "--stat"],
+    ] {
+        assert!(parse_diff_args(&args(&bad)).is_err(), "accepted {bad:?}");
+    }
+
+    assert_eq!(
+        parse_checkpoint_args(&args(&[])).unwrap().verb,
+        CheckpointVerb::List
+    );
+    assert_eq!(
+        parse_checkpoint_args(&args(&["--pane", "p"]))
+            .unwrap()
+            .target
+            .pane
+            .as_deref(),
+        Some("p")
+    );
+    assert_eq!(
+        parse_checkpoint_args(&args(&[
+            "create",
+            "-m",
+            "before refactor",
+            "--worktree",
+            "fix"
+        ]))
+        .unwrap(),
+        CheckpointArgs {
+            verb: CheckpointVerb::Create {
+                label: Some("before refactor".into())
+            },
+            target: TargetArgs {
+                worktree: Some("fix".into()),
+                ..TargetArgs::default()
+            },
+        }
+    );
+    assert_eq!(
+        parse_checkpoint_args(&args(&["restore", "latest"]))
+            .unwrap()
+            .verb,
+        CheckpointVerb::Restore {
+            id: "latest".into()
+        }
+    );
+    for bad in [
+        vec!["restore"],
+        vec!["restore", "1", "2"],
+        vec!["create", "label"],
+        vec!["list", "1"],
+        vec!["clear", "1"],
+        vec!["list", "--label", "x"],
+        vec!["drop"],
+    ] {
+        assert!(
+            parse_checkpoint_args(&args(&bad)).is_err(),
+            "accepted {bad:?}"
+        );
+    }
+
+    let new =
+        parse_new_pane_args_with_spec(&args(&["--worktree", "fix", "--base", "main", "--agent"]))
+            .unwrap();
+    assert_eq!(new.worktree.as_deref(), Some("fix"));
+    assert_eq!(new.base.as_deref(), Some("main"));
+    assert!(new.agent && new.title.is_none());
+    assert_eq!(
+        parse_new_pane_args_with_spec(&args(&["--cwd", "/tmp"]))
+            .unwrap()
+            .cwd
+            .as_deref(),
+        Some("/tmp")
+    );
+    for bad in [
+        vec!["--cwd", "/tmp", "--worktree", "fix"],
+        vec!["--branch", "b"],
+        vec!["--base", "main"],
+        vec!["--worktree"],
+        vec!["--cwd", "a", "--cwd", "b"],
+    ] {
+        assert!(
+            parse_new_pane_args_with_spec(&args(&bad)).is_err(),
+            "accepted {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn git_requests_have_the_right_scopes_and_wire_names() {
+    let target = GitTarget::default();
+    for read in [
+        DaemonRequest::WorktreeList { repo: None },
+        DaemonRequest::CheckpointList {
+            target: target.clone(),
+        },
+        serde_json::from_value(json!({ "command": "git_diff" })).unwrap(),
+    ] {
+        assert_eq!(request_scope(&read), ClientScope::Read, "{read:?}");
+    }
+    for write in [
+        serde_json::from_value(json!({ "command": "worktree_create", "name": "a" })).unwrap(),
+        serde_json::from_value(json!({ "command": "worktree_remove", "name": "a" })).unwrap(),
+        DaemonRequest::CheckpointCreate {
+            target: target.clone(),
+            label: None,
+        },
+        DaemonRequest::CheckpointRestore {
+            target: target.clone(),
+            id: "1".into(),
+        },
+        DaemonRequest::CheckpointClear { target },
+    ] {
+        assert_eq!(request_scope(&write), ClientScope::Write, "{write:?}");
+    }
+    // The defaults a minimal client can rely on.
+    let diff: DaemonRequest = serde_json::from_value(json!({
+        "command": "git_diff",
+        "target": { "pane_id": "pane-2" },
+        "scope": "branch",
+    }))
+    .unwrap();
+    assert_eq!(
+        diff,
+        DaemonRequest::GitDiff {
+            target: GitTarget {
+                pane_id: Some("pane-2".into()),
+                ..GitTarget::default()
+            },
+            scope: DiffScope::Branch,
+            base: None,
+            path: None,
+            stat_only: false,
+            from_checkpoint: None,
+            to_checkpoint: None,
+        }
+    );
+    // An older client's create_pane, without `cwd`, still parses.
+    let create: DaemonRequest =
+        serde_json::from_value(json!({ "command": "create_pane", "title": "t" })).unwrap();
+    assert_eq!(
+        create,
+        DaemonRequest::CreatePane {
+            title: Some("t".into()),
+            profile: None,
+            cwd: None
+        }
+    );
+
+    assert!(Config {
+        auto_checkpoint: Some("sometimes".into()),
+        ..Config::default()
+    }
+    .validate()
+    .unwrap_err()
+    .contains("auto_checkpoint"));
+    for mode in ["worktrees", "all", "off"] {
+        assert!(Config {
+            auto_checkpoint: Some(mode.into()),
+            ..Config::default()
+        }
+        .validate()
+        .is_ok());
+    }
+}
+
+#[cfg(unix)]
+fn wait_for_file(path: &Path) -> String {
+    for _ in 0..200 {
+        if let Ok(text) = fs::read_to_string(path) {
+            if !text.is_empty() {
+                return text;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("{} never appeared", path.display());
+}
+
+/// End to end through a daemon: a worktree, a pane started in it, the diff
+/// and checkpoints for that pane, restart survival, and guarded removal.
+#[cfg(unix)]
+#[test]
+fn daemon_runs_a_pane_in_a_worktree_and_reviews_its_changes() {
+    let test = TestRepo::new();
+    // Each pane's shell records where it started and which workspace it was
+    // told about, then stays alive.
+    let config = Config {
+        shell: Some("/bin/sh".to_string()),
+        shell_args: Some(vec![
+            "-c".to_string(),
+            "printf '%s|%s' \"$PWD\" \"$SGIAN_WORKSPACE\" > started.txt; sleep 30".to_string(),
+        ]),
+        worktree_dir: Some(test.worktrees.to_string_lossy().to_string()),
+        ..Config::default()
+    };
+    let mut daemon = TestDaemon::spawn_with_cwd(config.clone(), test.repo.clone());
+    let client = daemon.client();
+
+    let created: Value = client
+        .request(DaemonRequest::WorktreeCreate {
+            repo: None,
+            name: "fix-login".into(),
+            branch: None,
+            base: None,
+        })
+        .expect("create worktree");
+    let path = PathBuf::from(created["path"].as_str().unwrap());
+    assert!(path.starts_with(&test.worktrees));
+    assert_eq!(created["branch"], json!("fix-login"));
+    assert_eq!(created["branch_created"], json!(true));
+
+    let pane: Pane = client
+        .request(DaemonRequest::CreatePane {
+            title: Some("fix".into()),
+            profile: None,
+            cwd: Some(path.to_string_lossy().to_string()),
+        })
+        .expect("create pane in worktree");
+    let started = wait_for_file(&path.join("started.txt"));
+    assert_eq!(
+        started,
+        format!("{}|{}", path.display(), test.repo.display()),
+        "the pane starts in the worktree and knows its workspace"
+    );
+    let snapshot: Value = client
+        .request(DaemonRequest::Snapshot {
+            pane_id: pane.id.clone(),
+        })
+        .expect("snapshot");
+    assert_eq!(snapshot["cwd"], json!(path.to_string_lossy()));
+
+    // A pane without a cwd still starts in the workspace, with no variable.
+    let plain: Pane = client
+        .request(DaemonRequest::CreatePane {
+            title: None,
+            profile: None,
+            cwd: None,
+        })
+        .expect("create plain pane");
+    assert_eq!(
+        wait_for_file(&test.repo.join("started.txt")),
+        format!("{}|", test.repo.display())
+    );
+    let missing: Result<Pane, String> = client.request(DaemonRequest::CreatePane {
+        title: None,
+        profile: None,
+        cwd: Some("no/such/dir".into()),
+    });
+    assert!(missing.unwrap_err().contains("pane cwd"));
+
+    // The pane's work, reviewed by pane id.
+    fs::write(path.join("README.md"), "hello\nfixed\n").unwrap();
+    let by_pane = GitTarget {
+        pane_id: Some(pane.id.clone()),
+        ..GitTarget::default()
+    };
+    let diff: Value = client
+        .request(DaemonRequest::GitDiff {
+            target: by_pane.clone(),
+            scope: DiffScope::Branch,
+            base: None,
+            path: None,
+            stat_only: false,
+            from_checkpoint: None,
+            to_checkpoint: None,
+        })
+        .expect("diff by pane");
+    assert_eq!(diff["root"], json!(path.to_string_lossy()));
+    assert_eq!(diff["base"], json!("main"));
+    let mut paths: Vec<&str> = diff["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    paths.sort();
+    assert_eq!(paths, vec!["README.md", "started.txt"]);
+    assert!(diff["patch"].as_str().unwrap().contains("+fixed"));
+
+    // Checkpoint, change, compare, restore: all addressed by worktree name.
+    let by_name = GitTarget {
+        worktree: Some("fix-login".into()),
+        ..GitTarget::default()
+    };
+    let first: Value = client
+        .request(DaemonRequest::CheckpointCreate {
+            target: by_pane.clone(),
+            label: Some("before".into()),
+        })
+        .expect("checkpoint");
+    assert_eq!(first["id"], json!(1));
+    fs::write(path.join("README.md"), "hello\nbroken\n").unwrap();
+    fs::write(path.join("scratch.txt"), "junk\n").unwrap();
+    let since: Value = client
+        .request(DaemonRequest::GitDiff {
+            target: by_name.clone(),
+            scope: DiffScope::default(),
+            base: None,
+            path: None,
+            stat_only: true,
+            from_checkpoint: Some("1".into()),
+            to_checkpoint: None,
+        })
+        .expect("diff since checkpoint");
+    assert_eq!(since["scope"], json!("range"));
+    assert_eq!(since["files"].as_array().unwrap().len(), 2);
+    assert_eq!(since["patch"], json!(""));
+    let dangling: Result<Value, String> = client.request(DaemonRequest::GitDiff {
+        target: by_name.clone(),
+        scope: DiffScope::default(),
+        base: None,
+        path: None,
+        stat_only: true,
+        from_checkpoint: None,
+        to_checkpoint: Some("1".into()),
+    });
+    assert!(dangling.unwrap_err().contains("needs from_checkpoint"));
+
+    let restored: Value = client
+        .request(DaemonRequest::CheckpointRestore {
+            target: by_name.clone(),
+            id: "1".into(),
+        })
+        .expect("restore");
+    assert_eq!(restored["undo"]["id"], json!(2));
+    assert_eq!(restored["removed"], json!(["scratch.txt"]));
+    assert_eq!(
+        fs::read_to_string(path.join("README.md")).unwrap(),
+        "hello\nfixed\n"
+    );
+    let listed: Value = client
+        .request(DaemonRequest::CheckpointList {
+            target: by_name.clone(),
+        })
+        .expect("list checkpoints");
+    assert_eq!(listed["checkpoints"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["root"], json!(path.to_string_lossy()));
+
+    // The worktree list names the pane working in it.
+    let worktrees: Value = client
+        .request(DaemonRequest::WorktreeList { repo: None })
+        .expect("list worktrees");
+    let entries = worktrees["worktrees"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["main"], json!(true));
+    assert_eq!(entries[0]["panes"], json!([]));
+    assert_eq!(entries[1]["name"], json!("fix-login"));
+    assert_eq!(entries[1]["panes"], json!([pane.id]));
+    assert_eq!(entries[1]["dirty"], json!(true));
+
+    // The pane's directory survives a daemon restart.
+    fs::remove_file(path.join("started.txt")).unwrap();
+    daemon.restart(config);
+    let client = daemon.client();
+    client
+        .request::<Value>(DaemonRequest::RestartPaneTerminal {
+            pane_id: pane.id.clone(),
+        })
+        .expect("restart pane");
+    assert!(wait_for_file(&path.join("started.txt")).starts_with(&format!("{}|", path.display())));
+
+    // Removal is refused while a pane is in it, then while it is dirty.
+    let remove = |force: bool| -> Result<Value, String> {
+        client.request(DaemonRequest::WorktreeRemove {
+            repo: None,
+            name: "fix-login".into(),
+            force,
+            delete_branch: true,
+        })
+    };
+    let in_use = remove(false).unwrap_err();
+    assert!(
+        in_use.contains(&format!("in use by {}", pane.id)),
+        "{in_use}"
+    );
+    // Forcing it closes the pane rather than leaving it in a deleted
+    // directory.
+    let removed = remove(true).expect("forced removal");
+    assert_eq!(removed["forced"], json!(true));
+    assert_eq!(removed["branch_deleted"], json!(true));
+    assert_eq!(removed["closed_panes"], json!([pane.id]));
+    assert!(!path.exists());
+    let after: WorkspaceSnapshot = client
+        .request(DaemonRequest::BootstrapWorkspace)
+        .expect("bootstrap after removal");
+    assert!(after.panes.iter().all(|open| open.id != pane.id));
+    assert!(after.panes.iter().any(|open| open.id == plain.id));
+    // Its checkpoints went with it.
+    assert_eq!(test.git(&["for-each-ref", "refs/sgian"]), "");
+
+    // Every change is in the repository's ledger, in order, and the chain
+    // verifies; the closed pane's own ledger says why it went.
+    let ledger_kinds = |key: &str| -> Vec<String> {
+        let ledger: Value = client
+            .request(DaemonRequest::PaneLedger {
+                pane_id: key.to_string(),
+                limit: 0,
+                verify: true,
+            })
+            .expect("ledger verifies");
+        assert_eq!(ledger["ok"], json!(true));
+        ledger["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| record["type"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let key = removed["ledger"].as_str().expect("ledger key");
+    assert_eq!(created["ledger"], json!(key));
+    assert!(key.starts_with("git-"), "{key}");
+    assert_eq!(
+        ledger_kinds(key),
+        [
+            "worktree.created",
+            "checkpoint.created",
+            "checkpoint.restored",
+            "worktree.removed",
+        ]
+    );
+    assert!(ledger_kinds(&pane.id).contains(&"worktree.removed".to_string()));
+
+    let _ = plain;
+    daemon.shutdown();
+}
+
+/// An agent pane started in a worktree is checkpointed before each message
+/// sent to it; a pane in the workspace is not, unless `auto_checkpoint` says
+/// `all`; `off` stops both.
+#[cfg(unix)]
+#[test]
+fn agent_messages_checkpoint_worktree_panes_automatically() {
+    let test = TestRepo::new();
+    let fake = install_fake_claude();
+    let config = |mode: Option<&str>| Config {
+        worktree_dir: Some(test.worktrees.to_string_lossy().to_string()),
+        auto_checkpoint: mode.map(str::to_string),
+        ..agent_test_config(&fake)
+    };
+    let mut daemon = TestDaemon::spawn_with_cwd(config(None), test.repo.clone());
+    let client = daemon.client();
+    let created: Value = client
+        .request(DaemonRequest::WorktreeCreate {
+            repo: None,
+            name: "agent".into(),
+            branch: None,
+            base: None,
+        })
+        .expect("create worktree");
+    let path = PathBuf::from(created["path"].as_str().unwrap());
+
+    let mut reader = subscribe_events(&client);
+    let in_worktree: Pane = client
+        .request(DaemonRequest::CreateAgentPaneWithSpec {
+            title: None,
+            backend: None,
+            model: None,
+            cwd: Some(path.to_string_lossy().to_string()),
+        })
+        .expect("agent pane in worktree");
+    read_agent_event(&mut reader, &in_worktree.id, "session");
+    let in_workspace: Pane = client
+        .request(DaemonRequest::CreateAgentPane { title: None })
+        .expect("agent pane in workspace");
+    read_agent_event(&mut reader, &in_workspace.id, "session");
+
+    let send = |client: &DaemonClient, pane: &Pane, text: &str| {
+        client
+            .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+                message_id: None,
+                pane_id: pane.id.clone(),
+                text: text.to_string(),
+            })
+            .expect("send agent message");
+    };
+    let checkpoints = |client: &DaemonClient, pane: &Pane| -> Vec<String> {
+        let listed: Value = client
+            .request(DaemonRequest::CheckpointList {
+                target: GitTarget {
+                    pane_id: Some(pane.id.clone()),
+                    ..GitTarget::default()
+                },
+            })
+            .expect("list checkpoints");
+        listed["checkpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|checkpoint| checkpoint["label"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    fs::write(path.join("notes.txt"), "one\n").unwrap();
+    send(
+        &client,
+        &in_worktree,
+        "\n  rename the helper\nand fix its callers",
+    );
+    read_agent_event(&mut reader, &in_worktree.id, "turn_complete");
+    assert_eq!(
+        checkpoints(&client, &in_worktree),
+        vec![format!("{} before: rename the helper", in_worktree.id)]
+    );
+    // Nothing changed before the next message: no duplicate.
+    send(&client, &in_worktree, "thanks");
+    read_agent_event(&mut reader, &in_worktree.id, "turn_complete");
+    assert_eq!(checkpoints(&client, &in_worktree).len(), 1);
+    fs::write(path.join("notes.txt"), "two\n").unwrap();
+    send(&client, &in_worktree, "again");
+    read_agent_event(&mut reader, &in_worktree.id, "turn_complete");
+    assert_eq!(checkpoints(&client, &in_worktree).len(), 2);
+
+    // The default leaves a pane in the workspace alone.
+    test.write("main-notes.txt", "one\n");
+    send(&client, &in_workspace, "hello");
+    read_agent_event(&mut reader, &in_workspace.id, "turn_complete");
+    assert!(checkpoints(&client, &in_workspace).is_empty());
+    drop(reader);
+
+    daemon.restart(config(Some("all")));
+    let client = daemon.client();
+    let mut reader = subscribe_events(&client);
+    send(&client, &in_workspace, "hello again");
+    read_agent_event(&mut reader, &in_workspace.id, "turn_complete");
+    assert_eq!(
+        checkpoints(&client, &in_workspace),
+        vec![format!("{} before: hello again", in_workspace.id)]
+    );
+    drop(reader);
+
+    daemon.restart(config(Some("off")));
+    let client = daemon.client();
+    let mut reader = subscribe_events(&client);
+    fs::write(path.join("notes.txt"), "three\n").unwrap();
+    send(&client, &in_worktree, "one more");
+    read_agent_event(&mut reader, &in_worktree.id, "turn_complete");
+    assert_eq!(checkpoints(&client, &in_worktree).len(), 2);
+    drop(reader);
+    daemon.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn git_calls_with_a_deadline_are_killed_when_they_overrun() {
+    let test = TestRepo::new();
+    let started = Instant::now();
+    let slow = Git::at(&test.repo)
+        .deadline(Some(Instant::now() + Duration::from_millis(150)))
+        .output(["-c", "alias.wait=!sleep 3", "wait"]);
+    assert_eq!(slow.unwrap_err(), crate::git::GIT_TIMED_OUT);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // Inside its deadline a call behaves as it does without one.
+    let quick = Git::at(&test.repo)
+        .deadline(Some(Instant::now() + Duration::from_secs(30)))
+        .run(["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert_eq!(quick.as_deref(), Ok("main"));
+    // A capture that cannot read the tree in time records nothing.
+    fs::write(test.repo.join("new.txt"), "x\n").unwrap();
+    let late = checkpoint::create_within(&test.repo, "late", Some(Duration::ZERO));
+    assert!(late.unwrap_err().ends_with(crate::git::GIT_TIMED_OUT));
+    assert!(checkpoint::list(&test.repo).unwrap().is_empty());
+    assert_eq!(test.git(&["status", "--porcelain"]), "?? new.txt");
+}
+
+/// An agent running in an ordinary shell pane reports `UserPromptSubmit`
+/// through its hook; a pane in a worktree is checkpointed at that moment, a
+/// pane in the workspace is not.
+#[cfg(unix)]
+#[test]
+fn prompt_submit_hooks_checkpoint_shell_panes_in_worktrees() {
+    let test = TestRepo::new();
+    let daemon = TestDaemon::spawn_with_cwd(
+        Config {
+            shell: Some("/bin/sh".to_string()),
+            agent_probe_interval_ms: Some(0),
+            worktree_dir: Some(test.worktrees.to_string_lossy().to_string()),
+            ..Config::default()
+        },
+        test.repo.clone(),
+    );
+    let client = daemon.client();
+    let created: Value = client
+        .request(DaemonRequest::WorktreeCreate {
+            repo: None,
+            name: "tui".into(),
+            branch: None,
+            base: None,
+        })
+        .expect("create worktree");
+    let path = PathBuf::from(created["path"].as_str().unwrap());
+    let in_worktree: Pane = client
+        .request(DaemonRequest::CreatePane {
+            title: None,
+            profile: None,
+            cwd: Some(path.to_string_lossy().to_string()),
+        })
+        .expect("pane in worktree");
+    let in_workspace: Pane = client
+        .request(DaemonRequest::CreatePane {
+            title: None,
+            profile: None,
+            cwd: None,
+        })
+        .expect("pane in workspace");
+
+    let shell_pid = |pane_id: &str| -> u32 {
+        client
+            .request::<CommandOk>(DaemonRequest::EnsurePaneTerminal {
+                pane_id: pane_id.to_string(),
+            })
+            .expect("ensure terminal");
+        client
+            .request::<CommandOk>(DaemonRequest::SendInput {
+                pane_id: pane_id.to_string(),
+                input: "echo SHELLPID=$$\n".to_string(),
+            })
+            .expect("print pid");
+        for _ in 0..200 {
+            let found: Value = client
+                .request(DaemonRequest::SearchScrollback {
+                    pane_id: pane_id.to_string(),
+                    needle: "SHELLPID=".to_string(),
+                    ignore_case: false,
+                    limit: 0,
+                })
+                .expect("search");
+            let pid = found["matches"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|hit| hit["text"].as_str())
+                .filter_map(|text| text.strip_prefix("SHELLPID="))
+                .filter_map(|rest| rest.trim().parse::<u32>().ok())
+                .next();
+            if let Some(pid) = pid {
+                return pid;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        panic!("pane {pane_id} never printed its shell pid");
+    };
+    let signal = |pid: u32, event: &str| -> Value {
+        client
+            .request(DaemonRequest::AgentSignal {
+                pid,
+                event: event.to_string(),
+                notification_type: None,
+                message: None,
+                session_id: Some("s1".to_string()),
+            })
+            .expect("signal")
+    };
+    let labels = |dir: &Path| -> Vec<String> {
+        checkpoint::list(dir)
+            .unwrap()
+            .into_iter()
+            .map(|checkpoint| checkpoint.label)
+            .collect()
+    };
+
+    let worktree_pid = shell_pid(&in_worktree.id);
+    fs::write(path.join("notes.txt"), "one\n").unwrap();
+    // Only the start of a turn captures.
+    assert_eq!(signal(worktree_pid, "PreToolUse")["mapped"], json!(true));
+    assert!(labels(&path).is_empty());
+    let mapped = signal(worktree_pid, "UserPromptSubmit");
+    assert_eq!(mapped["pane_id"], json!(in_worktree.id));
+    assert_eq!(labels(&path), [format!("{} before prompt", in_worktree.id)]);
+    // Nothing changed since: no second checkpoint.
+    signal(worktree_pid, "UserPromptSubmit");
+    assert_eq!(labels(&path).len(), 1);
+    fs::write(path.join("notes.txt"), "two\n").unwrap();
+    signal(worktree_pid, "UserPromptSubmit");
+    assert_eq!(labels(&path).len(), 2);
+
+    // The pane's ledger carries each capture and what triggered it.
+    let ledger: Value = client
+        .request(DaemonRequest::PaneLedger {
+            pane_id: in_worktree.id.clone(),
+            limit: 0,
+            verify: false,
+        })
+        .expect("pane ledger");
+    let captures: Vec<&Value> = ledger["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|record| record["type"] == json!("checkpoint.created"))
+        .collect();
+    assert_eq!(captures.len(), 2);
+    assert_eq!(captures[0]["payload"]["trigger"], json!("hook"));
+    assert_eq!(captures[0]["payload"]["id"], json!(1));
+
+    // A pane in the workspace itself is left alone under the default mode.
+    let workspace_pid = shell_pid(&in_workspace.id);
+    fs::write(test.repo.join("scratch.txt"), "x\n").unwrap();
+    assert_eq!(
+        signal(workspace_pid, "UserPromptSubmit")["pane_id"],
+        json!(in_workspace.id)
+    );
+    assert!(labels(&test.repo).is_empty());
+    daemon.shutdown();
+}
+
+/// A forced removal that cannot succeed is refused before any pane closes.
+#[test]
+fn forced_worktree_removal_never_loses_panes_to_a_refusal() {
+    let test = TestRepo::new();
+    let daemon = TestDaemon::spawn_with_cwd(
+        Config {
+            worktree_dir: Some(test.worktrees.to_string_lossy().to_string()),
+            ..Config::default()
+        },
+        test.repo.clone(),
+    );
+    let client = daemon.client();
+    let initial: WorkspaceSnapshot = client
+        .request(DaemonRequest::BootstrapWorkspace)
+        .expect("bootstrap");
+    let created: Value = client
+        .request(DaemonRequest::WorktreeCreate {
+            repo: None,
+            name: "only".into(),
+            branch: None,
+            base: None,
+        })
+        .expect("create worktree");
+    let path = created["path"].as_str().unwrap().to_string();
+    for _ in 0..2 {
+        client
+            .request::<Pane>(DaemonRequest::CreatePane {
+                title: None,
+                profile: None,
+                cwd: Some(path.clone()),
+            })
+            .expect("pane in worktree");
+    }
+    let remove = || -> Result<Value, String> {
+        client.request(DaemonRequest::WorktreeRemove {
+            repo: None,
+            name: "only".into(),
+            force: true,
+            delete_branch: false,
+        })
+    };
+    let open = || -> usize {
+        client
+            .request::<WorkspaceSnapshot>(DaemonRequest::BootstrapWorkspace)
+            .expect("bootstrap")
+            .panes
+            .len()
+    };
+
+    test.git(&["worktree", "lock", &path]);
+    assert!(remove().unwrap_err().contains("locked"));
+    assert_eq!(open(), initial.panes.len() + 2);
+    test.git(&["worktree", "unlock", &path]);
+
+    for pane in &initial.panes {
+        client
+            .request::<Value>(DaemonRequest::ClosePane {
+                pane_id: pane.id.clone(),
+            })
+            .expect("close initial pane");
+    }
+    assert!(remove().unwrap_err().contains("every open pane"));
+    assert_eq!(open(), 2);
+    assert!(Path::new(&path).exists());
+
+    client
+        .request::<Pane>(DaemonRequest::CreatePane {
+            title: None,
+            profile: None,
+            cwd: None,
+        })
+        .expect("pane elsewhere");
+    assert_eq!(
+        remove().expect("removal")["closed_panes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(open(), 1);
+    assert!(!Path::new(&path).exists());
+    daemon.shutdown();
+}

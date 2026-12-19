@@ -466,6 +466,7 @@ fn live_shell_change_affects_new_panes() {
     // updated live.
     let pane: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })

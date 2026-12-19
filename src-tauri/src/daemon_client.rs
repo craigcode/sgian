@@ -895,6 +895,9 @@ pub(crate) struct LoadedWorkspace {
     /// Frozen shell profile overrides restored from workspace.json (empty for
     /// a fresh, corrupt, or pre-§4 workspace).
     pub(crate) pane_shells: HashMap<String, ShellConfig>,
+    /// Per-pane working directories restored from workspace.json (empty for a
+    /// fresh, corrupt, or pre-worktree workspace).
+    pub(crate) pane_cwds: HashMap<String, String>,
     /// Held keyboard leases restored from workspace.json (empty for a fresh,
     /// corrupt, or pre-lease workspace).
     pub(crate) leases: HashMap<String, HeldLease>,
@@ -921,6 +924,7 @@ pub(crate) fn load_workspace(persist_path: &Path, cwd: String) -> LoadedWorkspac
                 agents_v2: HashMap::new(),
                 agent_specs: HashMap::new(),
                 pane_shells: HashMap::new(),
+                pane_cwds: HashMap::new(),
                 leases: HashMap::new(),
                 projects: HashMap::new(),
                 was_corrupt: false,
@@ -942,6 +946,7 @@ pub(crate) fn load_workspace(persist_path: &Path, cwd: String) -> LoadedWorkspac
             let agents_v2 = persisted.agents_v2.clone();
             let agent_specs = persisted.agent_specs.clone();
             let pane_shells = persisted.pane_shells.clone();
+            let pane_cwds = persisted.pane_cwds.clone();
             let leases = persisted.leases.clone();
             let projects = persisted.projects.clone();
             let persisted_cwd = Some(persisted.cwd.clone());
@@ -956,6 +961,7 @@ pub(crate) fn load_workspace(persist_path: &Path, cwd: String) -> LoadedWorkspac
                 agents_v2,
                 agent_specs,
                 pane_shells,
+                pane_cwds,
                 leases,
                 projects,
                 was_corrupt: false,
@@ -976,6 +982,7 @@ pub(crate) fn load_workspace(persist_path: &Path, cwd: String) -> LoadedWorkspac
                 agents_v2: HashMap::new(),
                 agent_specs: HashMap::new(),
                 pane_shells: HashMap::new(),
+                pane_cwds: HashMap::new(),
                 leases: HashMap::new(),
                 projects: HashMap::new(),
                 was_corrupt: true,
