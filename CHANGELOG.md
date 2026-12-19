@@ -32,6 +32,11 @@ follow SemVer once the first public tag exists.
   (`git-<hash>`, named in each response) and in the ledger of the pane they
   were made through.
 - Config keys `worktree_dir` and `auto_checkpoint`.
+- Setup scripts for new worktrees. A repository's `.worktreesetup` runs in
+  a shell pane in each new worktree, but only once you have read it and
+  approved that exact content (`sgian ctl worktree setup NAME --approve
+  SHA256`); a changed script asks again. `--no-setup` skips it. macOS and
+  Linux only for now.
 
 See [the design note](docs/design/worktrees-diff-checkpoints.md). The native
 and web clients do not show worktrees, diffs or checkpoints yet.
