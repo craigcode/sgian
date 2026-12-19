@@ -1,8 +1,8 @@
 # Worktrees, diff review and checkpoints
 
-Status: the daemon and `sgian ctl` parts are built (2026-12). The client
-panes, sending review comments to an agent, and the pull request loop are
-not; they are listed at the end.
+Status: the daemon and `sgian ctl` parts are built (2026-12), and so is a
+Review window in the native macOS client with line comments sent to an
+agent. What is left is listed at the end.
 
 ## Why
 
@@ -126,11 +126,41 @@ repository's common git directory; responses carry it as `ledger`, and
 removal, the same record also goes in that pane's ledger, which is what a
 project ledger gathers. The structured daemon log events remain.
 
+## macOS client (`apps/macos/Sources/SgianMac/Review`)
+
+Review Changes (toolbar, Pane menu, ⌥⌘R or the command palette) opens a
+sheet over the workspace. It starts on the worktree the selected pane works
+in, showing its uncommitted changes. On the left: the worktrees, with
+buttons to start an agent or shell in the selected one, to remove it, and to
+create one (starting an agent, a shell or nothing in it); the changed files;
+the comments; and the checkpoints, each of which can show the changes since
+it or be restored. On the right, the selected file's diff.
+
+Removing a worktree and restoring a checkpoint ask first, and the removal
+question says what it would destroy (uncommitted changes, panes). The list is
+read again just before a removal, and the removal is refused if what it would
+destroy changed since the question was asked.
+
+`+` beside a diff line opens a comment on it; a removed line is commented on
+by its old number, anything else by its new one. Comments are kept per
+worktree until sent and survive closing the sheet; those of a worktree that
+is gone are dropped. They are sent together, as one message, to a pane you
+pick, by default the first agent pane started in that worktree. A chat agent
+gets the message, or has it added to its draft while a turn runs. A terminal
+gets it as a bracketed paste, unsubmitted; a terminal not in bracketed-paste
+mode is refused, because each line would reach the program as its own Enter.
+The sheet then closes on that pane.
+
+Review requests run off the client's serial request queue, each on its own
+connection with a 60-second wait, so a slow diff never holds up terminal
+input. `ReviewModel` drops an answer meant for a worktree or scope no longer
+shown. Parsing and wording follow the web client's `ui/src/review.js`, so
+both clients read a diff and phrase a comment the same way.
+
 ## Not built yet
 
-1. A diff pane and worktree controls in the macOS, Windows and web clients.
-2. Line comments on a diff, sent back to the pane's agent through the
-   existing lease and send path and recorded in the ledger.
+1. A diff pane and worktree controls in the Windows and web clients.
+2. A record of sent comments in the ledger.
 3. Commit, push and pull request creation, and feeding failing checks back
    to an agent as quoted, untrusted text the user sees before it is sent.
 4. A per-project setup script after worktree creation, approved once by
