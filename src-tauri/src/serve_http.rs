@@ -107,6 +107,7 @@ pub(crate) fn frontend_command(
     let request = match command {
         "bootstrap_workspace" => DaemonRequest::BootstrapWorkspace,
         "create_pane" => DaemonRequest::CreatePane {
+            cwd: None,
             title: opt_text(args, "title"),
             profile: opt_text(args, "profile"),
         },
@@ -151,6 +152,7 @@ pub(crate) fn frontend_command(
             config: args["config"].clone(),
         },
         "create_agent_pane" => DaemonRequest::CreateAgentPaneWithSpec {
+            cwd: None,
             title: opt_text(args, "title"),
             backend: args["backend"]
                 .as_str()

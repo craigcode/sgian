@@ -2869,9 +2869,10 @@ impl TerminalStore {
             .or_else(|| self.agent_resume.get(pane_id).cloned())
             .filter(|id| is_safe_cli_token(id));
         let permission_mode = self.configured_mode_for(pane_id);
+        let pane_cwd = self.pane_start_dir(pane_id);
         let mut args = if let Some(per_turn_args) = adapter.per_turn_spawn_args {
             per_turn_args(
-                &self.cwd,
+                pane_cwd,
                 permission_mode,
                 spec.model.as_deref(),
                 resume_session_id.as_deref(),
@@ -2883,7 +2884,7 @@ impl TerminalStore {
                 resume_session_id.as_deref(),
             )
         };
-        let mut env = self.shell.env.clone();
+        let mut env = self.pane_env(pane_id, &self.shell.env);
         if spec.consult {
             apply_consult_isolation(spec.backend, &mut args);
             env.insert(CONSULT_DEPTH_ENV.to_string(), "1".to_string());
@@ -2891,7 +2892,7 @@ impl TerminalStore {
         let command_str = format!("{} {}", agent_bin_display(&bin), args.join(" "));
         let initial_input = (adapter.initial_stdin)(
             pane_id,
-            &self.cwd,
+            pane_cwd,
             spec.model.as_deref(),
             resume_session_id.as_deref(),
         );
@@ -2901,9 +2902,9 @@ impl TerminalStore {
             args,
             env,
             scrub_env: self.shell.scrub_env.clone(),
-            cwd: self.cwd.clone(),
+            cwd: pane_cwd.to_path_buf(),
             command_str,
-            cwd_str: self.cwd.to_string_lossy().to_string(),
+            cwd_str: pane_cwd.to_string_lossy().to_string(),
             initial_input,
         }
     }

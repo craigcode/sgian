@@ -15,6 +15,7 @@ fn structured_log_has_levels_timestamps_and_fields() {
     // CreatePane → pane_create log entry.
     let pane: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -95,6 +96,7 @@ fn structured_log_records_close_and_rename() {
     let pane: Pane = serde_json::from_value(
         server
             .handle(DaemonRequest::CreatePane {
+                cwd: None,
                 title: None,
                 profile: None,
             })
@@ -465,6 +467,7 @@ fn structured_log_never_records_pty_output() {
 
     let pane: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -513,6 +516,7 @@ fn structured_log_isolated_per_workspace() {
     let client1 = daemon1.client();
     let _pane1: Pane = client1
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -522,6 +526,7 @@ fn structured_log_isolated_per_workspace() {
     let client2 = daemon2.client();
     let _pane2: Pane = client2
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -708,6 +713,7 @@ fn ctl_logs_reads_live_daemon_log() {
     // client_connect).
     let pane: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -756,6 +762,7 @@ fn ctl_logs_honors_line_count_limit() {
     for _ in 0..10 {
         let _: Pane = client
             .request(DaemonRequest::CreatePane {
+                cwd: None,
                 title: None,
                 profile: None,
             })
@@ -1129,6 +1136,7 @@ fn run_daemon_status_verbose_integration() {
     // Create a pane so we have at least one Live pane (cat stays alive).
     let pane: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })

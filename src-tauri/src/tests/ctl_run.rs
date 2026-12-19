@@ -17,6 +17,7 @@ pub(crate) fn spawn_run_daemon(shell: &str) -> (TestDaemon, DaemonClient, String
     // is running (ensure_pane spawns before returning).
     let pane: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -305,12 +306,14 @@ fn control_run_correct_under_sync_input() {
     // Create two panes so sync has somewhere to mirror.
     let pane_a: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
         .expect("create pane A");
     let pane_b: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -684,6 +687,7 @@ pub(crate) fn spawn_byte_dumper_daemon(
     for _ in 0..count {
         let pane: Pane = client
             .request(DaemonRequest::CreatePane {
+                cwd: None,
                 title: None,
                 profile: None,
             })
@@ -800,6 +804,7 @@ fn control_send_default_submits_line_no_regression() {
 
     let pane: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -919,6 +924,7 @@ fn control_broadcast_default_submits_line_all_panes() {
     for _ in 0..2 {
         let pane: Pane = client
             .request(DaemonRequest::CreatePane {
+                cwd: None,
                 title: None,
                 profile: None,
             })
@@ -1002,6 +1008,7 @@ pub(crate) fn spawn_batched_daemon(
     for name in names {
         let pane: Pane = client
             .request(DaemonRequest::CreatePane {
+                cwd: None,
                 title: Some(name.to_string()),
                 profile: None,
             })
