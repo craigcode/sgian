@@ -404,10 +404,11 @@ access were already level; the gaps are below, in build order.
   hook), ledger records for every worktree and checkpoint change, and a
   `.worktreesetup` script run in a pane in each new worktree once its exact
   content is approved.
-- Open: the diff pane and worktree controls in the macOS, Windows and web
-  clients; line comments sent back to the agent; commit, push and pull
-  request creation with failing checks fed back to an agent; setup scripts on
-  Windows and a client view for approving one.
+- Shipped in the macOS app: a Review window with worktrees, diffs,
+  checkpoints and line comments sent to an agent pane.
+- Open: the diff pane and worktree controls in the Windows and web clients;
+  commit, push and pull request creation with failing checks fed back to an
+  agent; setup scripts on Windows and a client view for approving one.
 
 **Phase 2: notifications and status.** Native macOS and Windows
 notifications on needs-input and done. Read the OSC 7501 program status

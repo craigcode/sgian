@@ -32,6 +32,11 @@ follow SemVer once the first public tag exists.
   (`git-<hash>`, named in each response) and in the ledger of the pane they
   were made through.
 - Config keys `worktree_dir` and `auto_checkpoint`.
+- A Review window in the macOS app (⌥⌘R): worktrees, the diff of each,
+  checkpoints, and comments on diff lines sent together to a pane you pick.
+  A chat agent gets them as a message, or in its draft while a turn runs; a
+  terminal gets them pasted at its prompt without Enter, and one that does
+  not take bracketed paste is refused.
 - Setup scripts for new worktrees. A repository's `.worktreesetup` runs in
   a shell pane in each new worktree, but only once you have read it and
   approved that exact content (`sgian ctl worktree setup NAME --approve
