@@ -774,3 +774,238 @@ fn mcp_server_refuses_to_consult_from_inside_a_consultation() {
     );
     assert_eq!(listed[0]["result"]["isError"], json!(false));
 }
+
+// ---------- sgian mcp install (step 3) ----------
+
+use crate::mcp_install::*;
+
+fn install_dirs(root: &Path) -> McpInstallDirs {
+    McpInstallDirs {
+        claude: root.join("claude-home"),
+        codex: root.join("codex-home"),
+    }
+}
+
+#[test]
+fn install_plans_use_each_agents_own_command_and_skill_folder() {
+    let root = tempfile::tempdir().expect("root");
+    let dirs = install_dirs(root.path());
+    let exe = Path::new("/opt/sgian/bin/sgian");
+
+    let claude =
+        mcp_install_plan(McpClient::Claude, "claude", exe, &dirs, None, true).expect("claude");
+    assert_eq!(
+        claude.args,
+        [
+            "mcp",
+            "add",
+            "--scope",
+            "user",
+            "sgian",
+            "--",
+            "/opt/sgian/bin/sgian",
+            "mcp"
+        ]
+    );
+    assert_eq!(
+        claude.skill_path.as_deref(),
+        Some(
+            root.path()
+                .join("claude-home/skills/sgian-consult/SKILL.md")
+                .as_path()
+        )
+    );
+    let project = mcp_install_plan(
+        McpClient::Claude,
+        "claude",
+        exe,
+        &dirs,
+        Some("project"),
+        false,
+    )
+    .expect("project scope");
+    assert_eq!(project.args[2..4], ["--scope", "project"]);
+    assert_eq!(project.skill_path, None);
+    assert!(mcp_install_plan(
+        McpClient::Claude,
+        "claude",
+        exe,
+        &dirs,
+        Some("global"),
+        true
+    )
+    .is_err());
+
+    let codex = mcp_install_plan(McpClient::Codex, "codex", exe, &dirs, None, true).expect("codex");
+    assert_eq!(
+        codex.args,
+        ["mcp", "add", "sgian", "--", "/opt/sgian/bin/sgian", "mcp"]
+    );
+    assert_eq!(
+        codex.skill_path.as_deref(),
+        Some(
+            root.path()
+                .join("codex-home/skills/sgian-consult/SKILL.md")
+                .as_path()
+        )
+    );
+    assert!(mcp_install_plan(McpClient::Codex, "codex", exe, &dirs, Some("user"), true).is_err());
+
+    // Antigravity gets the server but no skill file: its personal skill
+    // folder is not one Sgian knows.
+    let agy = mcp_install_plan(McpClient::Antigravity, "agy", exe, &dirs, None, true).expect("agy");
+    assert_eq!(agy.args, codex.args);
+    assert_eq!(agy.skill_path, None);
+
+    // No plan pre-approves a tool or touches a permission setting.
+    for plan in [&claude, &codex, &agy] {
+        let line = plan_command_line(plan);
+        assert!(!line.contains("allow") && !line.contains("permission") && !line.contains("trust"));
+    }
+    assert_eq!(shell_word("/a b/sgian"), "'/a b/sgian'");
+    assert_eq!(shell_word("it's"), "'it'\\''s'");
+    assert_eq!(shell_word("--scope"), "--scope");
+}
+
+#[test]
+fn install_arguments_are_parsed_and_unknown_ones_refused() {
+    let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let parsed = parse_mcp_install_args(&args(&["agy", "--apply", "--no-skill"])).expect("parse");
+    assert_eq!(parsed.client, McpClient::Antigravity);
+    assert!(parsed.apply && !parsed.with_skill);
+    let dry = parse_mcp_install_args(&args(&["claude", "--scope", "local"])).expect("parse");
+    assert!(!dry.apply && dry.with_skill);
+    assert_eq!(dry.scope.as_deref(), Some("local"));
+    assert!(parse_mcp_install_args(&args(&[])).is_err());
+    assert!(parse_mcp_install_args(&args(&["gemini"])).is_err());
+    assert!(parse_mcp_install_args(&args(&["claude", "--yes"])).is_err());
+    assert!(parse_mcp_install_args(&args(&["claude", "codex"])).is_err());
+    assert!(parse_mcp_install_args(&args(&["claude", "--scope"])).is_err());
+}
+
+#[test]
+fn the_shipped_skill_is_a_valid_skill_and_names_the_real_tools() {
+    let (front, body) = CONSULT_SKILL
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .expect("front matter");
+    assert!(front.lines().any(|line| line == "name: sgian-consult"));
+    assert!(front.lines().any(|line| line.starts_with("description: ")));
+    // Every tool the skill tells an agent to call is one the server offers,
+    // and it names all of them.
+    let tools = crate::mcp::mcp_tools();
+    for tool in tools.as_array().expect("tools") {
+        let name = tool["name"].as_str().expect("name");
+        assert!(body.contains(name), "skill does not mention {name}");
+    }
+    for word in body.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
+        if word.starts_with("sgian_") {
+            assert!(
+                tools
+                    .as_array()
+                    .expect("tools")
+                    .iter()
+                    .any(|tool| tool["name"] == word),
+                "skill names a tool that does not exist: {word}"
+            );
+        }
+    }
+    // The wait it recommends is the one the daemon allows.
+    assert!(body.contains(&CONSULT_WAIT_MAX_MS.to_string()));
+    let installed = installed_skill_text();
+    assert!(installed.starts_with("---\nname: sgian-consult\n"));
+    assert!(installed.contains(CONSULT_SKILL_MARKER));
+    assert!(installed.ends_with(body));
+}
+
+#[cfg(unix)]
+#[test]
+fn applying_an_install_runs_the_agents_cli_and_writes_only_its_own_skill() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().expect("root");
+    let log = root.path().join("args.log");
+    let fake = root.path().join("fake-agent");
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n[ \"$FAKE_FAIL\" = 1 ] && exit 3\nexit 0\n",
+            log.display()
+        ),
+    )
+    .expect("write fake");
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let dirs = install_dirs(root.path());
+    let exe = Path::new("/opt/sgian/bin/sgian");
+    let plan = mcp_install_plan(
+        McpClient::Codex,
+        fake.to_str().expect("utf8"),
+        exe,
+        &dirs,
+        None,
+        true,
+    )
+    .expect("plan");
+    let skill = plan.skill_path.clone().expect("skill path");
+
+    apply_mcp_install(&plan).expect("apply");
+    assert_eq!(
+        fs::read_to_string(&log).expect("log"),
+        "mcp\nadd\nsgian\n--\n/opt/sgian/bin/sgian\nmcp\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&skill).expect("skill"),
+        installed_skill_text()
+    );
+    // Nothing but the skill was written under the agent's folder.
+    let written: Vec<_> = fs::read_dir(root.path().join("codex-home"))
+        .expect("codex home")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(written, ["skills"]);
+
+    // A second install replaces its own copy.
+    fs::write(&skill, format!("stale\n{CONSULT_SKILL_MARKER}\n")).expect("stale");
+    apply_mcp_install(&plan).expect("reapply");
+    assert_eq!(
+        fs::read_to_string(&skill).expect("skill"),
+        installed_skill_text()
+    );
+
+    // A skill a person wrote under the same name is left alone.
+    fs::write(&skill, "---\nname: sgian-consult\n---\nmine\n").expect("own skill");
+    let error = apply_mcp_install(&plan).expect_err("must not overwrite");
+    assert!(error.contains("was not written by sgian"), "{error}");
+    assert!(fs::read_to_string(&skill)
+        .expect("skill")
+        .ends_with("mine\n"));
+
+    // A missing CLI is reported with the override to set.
+    let missing = McpInstallPlan {
+        program: root.path().join("nope").to_string_lossy().into_owned(),
+        ..plan.clone()
+    };
+    let error = apply_mcp_install(&missing).expect_err("missing cli");
+    assert!(error.contains("SGIAN_CODEX_BIN"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_registration_writes_no_skill() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().expect("root");
+    let fake = root.path().join("fake-agent");
+    fs::write(&fake, "#!/bin/sh\nexit 3\n").expect("write fake");
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let plan = mcp_install_plan(
+        McpClient::Claude,
+        fake.to_str().expect("utf8"),
+        Path::new("/opt/sgian/bin/sgian"),
+        &install_dirs(root.path()),
+        None,
+        true,
+    )
+    .expect("plan");
+    let error = apply_mcp_install(&plan).expect_err("must fail");
+    assert!(error.contains("nothing else was changed"), "{error}");
+    assert!(!root.path().join("claude-home").exists());
+}

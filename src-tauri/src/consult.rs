@@ -393,6 +393,7 @@ impl DaemonServer {
         })
         .collect();
         Ok(json!({
+            "workspace": self.cwd.to_string_lossy(),
             "reviewers": reviewers,
             "timeout_ms": config.consult_timeout().as_millis() as u64,
             "max_running": config.consult_max_running(),

@@ -193,6 +193,13 @@ the pane, its conversation and its ledger remain. Config gains
 `consult_timeout_ms` (default 600000) and `consult_max_running` (default 3).
 `sgian mcp` (also `sgian ctl mcp`) serves these as the MCP tools
 `sgian_agents`, `sgian_consult` and `sgian_consult_result` over stdio.
+`consult_agents` also returns `workspace`, the directory the daemon serves,
+so an agent can tell which workspace it is consulting in.
+`sgian mcp install <claude|codex|antigravity> [--apply] [--no-skill]
+[--scope local|user|project]` and `sgian mcp skill` are local commands that
+make no daemon request: the first prints (and with `--apply` runs) the
+agent's own command that registers `sgian mcp`, and writes the consult
+skill; with `--json` it prints `{agent, command, skill_path, applied}`.
 
 Kranz execution grants (`docs/design/execution-grants.md`) add five additive
 `write`-scoped requests: `grant_exec {grant, signature, pane?}` (verifies the
