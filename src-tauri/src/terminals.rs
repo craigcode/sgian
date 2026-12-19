@@ -11,6 +11,10 @@ pub(crate) struct TerminalStore {
     /// Per-pane shell overrides from named profiles (frozen at create time;
     /// persisted across daemon restarts and preserved across in-process restart).
     pub(crate) pane_shells: HashMap<String, ShellConfig>,
+    /// Per-pane working directories (a git worktree, usually). A pane without
+    /// an entry starts in the workspace `cwd`. Frozen at create time,
+    /// persisted across daemon restarts and preserved across in-process restart.
+    pub(crate) pane_cwds: HashMap<String, PathBuf>,
     /// Panes whose spawn (openpty + fork/exec) is currently running WITHOUT the
     /// store lock held (M7). Checked/inserted/removed only under the lock;
     /// paired with DaemonServer::spawn_cvar so a concurrent ensure for the same
@@ -244,6 +248,7 @@ impl TerminalStore {
             router,
             shell,
             pane_shells: HashMap::new(),
+            pane_cwds: HashMap::new(),
             spawning: HashSet::new(),
             #[cfg(any(unix, windows))]
             agent_sessions: HashMap::new(),
@@ -346,12 +351,38 @@ impl TerminalStore {
                 .unwrap_or_else(default_pty_size),
             shell,
             args: cfg.args.clone(),
-            env: cfg.env.clone(),
+            env: self.pane_env(pane_id, &cfg.env),
             scrub_env: cfg.scrub_env.clone(),
-            cwd: self.cwd.clone(),
+            cwd: self.pane_start_dir(pane_id).to_path_buf(),
             command_str,
-            cwd_str: self.cwd.to_string_lossy().to_string(),
+            cwd_str: self.pane_start_dir(pane_id).to_string_lossy().to_string(),
         }
+    }
+
+    /// Where a pane's process starts: its own directory when it has one (a
+    /// worktree pane), the workspace otherwise.
+    pub(crate) fn pane_start_dir(&self, pane_id: &str) -> &Path {
+        self.pane_cwds
+            .get(pane_id)
+            .map(PathBuf::as_path)
+            .unwrap_or(&self.cwd)
+    }
+
+    /// A pane's explicit environment. A pane started outside the workspace
+    /// (a worktree pane) also gets `SGIAN_WORKSPACE`, so `sgian ctl` run
+    /// inside it reaches this daemon rather than treating the worktree as a
+    /// workspace of its own. A configured value wins.
+    pub(crate) fn pane_env(
+        &self,
+        pane_id: &str,
+        configured: &HashMap<String, String>,
+    ) -> HashMap<String, String> {
+        let mut env = configured.clone();
+        if self.pane_cwds.contains_key(pane_id) {
+            env.entry("SGIAN_WORKSPACE".to_string())
+                .or_insert_with(|| self.cwd.to_string_lossy().to_string());
+        }
+        env
     }
 
     /// Single-caller path (unit tests): plan → execute → commit, all under
@@ -532,6 +563,7 @@ impl TerminalStore {
     pub(crate) fn close_pane(&mut self, pane_id: &str) {
         self.sessions.remove(pane_id);
         self.pane_shells.remove(pane_id);
+        self.pane_cwds.remove(pane_id);
         // (T2) Dropping the AgentSession denies its pending approvals (waking
         // a blocked reader) and kills the CLI (SIGTERM→SIGKILL on unix,
         // TerminateProcess on Windows).
@@ -674,12 +706,16 @@ impl TerminalStore {
     pub(crate) fn restart_pane(&mut self, pane_id: &str) -> Result<(), String> {
         let size = self.sizes.get(pane_id).copied();
         let shell = self.pane_shells.get(pane_id).cloned();
+        let pane_cwd = self.pane_cwds.get(pane_id).cloned();
         self.close_pane(pane_id);
         if let Some(size) = size {
             self.sizes.insert(pane_id.to_string(), size);
         }
         if let Some(shell) = shell {
             self.pane_shells.insert(pane_id.to_string(), shell);
+        }
+        if let Some(pane_cwd) = pane_cwd {
+            self.pane_cwds.insert(pane_id.to_string(), pane_cwd);
         }
         self.spawn_pane(pane_id)
     }

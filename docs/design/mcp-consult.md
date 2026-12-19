@@ -121,7 +121,9 @@ ordinary agent pane:
   approval is answered "no" by the daemon at once, since nothing it is
   allowed to do needs approval. A Claude Code reviewer's process is stopped
   when its one turn is over; a person's follow-up in the pane resumes the
-  session with the same restrictions.
+  session with the same restrictions. A reviewer pane is not started again
+  when a client bootstraps or the daemon restarts, which would leave its
+  CLI running with nothing to do.
 - **It cannot consult.** The reviewer starts with no user MCP
   configuration (`--strict-mcp-config` for Claude Code, `--ignore-user-config`
   for Codex), so `sgian mcp` is not among its tools. Antigravity has no
@@ -222,6 +224,15 @@ every reviewer.
    `sgian_consult_result` unprompted and held `sgian_consult` for a
    person's approval, which `codex exec` cannot give. The desktop app,
    where a person can approve, has not been tried.
+
+   A live Claude Code reviewer (2.1.281, 2026-12-19), driven by a script
+   speaking MCP to the built binary: it answered correctly in 8 seconds,
+   listed `Glob`, `Grep` and `Read` as its only tools, and did not attempt
+   a file write or a shell command for lack of a tool; the repository was
+   unchanged and the pane ended with a verified ledger. That run also
+   showed three earlier reviewer panes being started again, idle, when the
+   daemon restarted; they kept their restrictions. Fixed as described
+   under "It is never left waiting for a person".
 3. `sgian mcp install`, and a skill per agent carrying the independent-review
    wording. **Built**, as one skill, not one per agent: `sgian-consult`
    (`src-tauri/skills/sgian-consult/SKILL.md`, compiled into the binary and

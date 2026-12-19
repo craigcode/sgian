@@ -91,7 +91,8 @@ whose sequence is not newer than the last applied sequence.
 
 `get_config` returns the effective configuration a settings form edits,
 including the coordination keys a form may not show (`lease_policy`,
-`agent_probe_interval_ms`, `kranz_bin`, `identity`, `scrub_env`).
+`agent_probe_interval_ms`, `kranz_bin`, `identity`, `scrub_env`,
+`worktree_dir`, `auto_checkpoint`).
 `write_config` replaces the workspace file with the payload, with one rule a
 client can rely on: a key the payload omits keeps its current value, and a
 key it carries, including an explicit `null`, `[]` or `{}`, replaces it. A
@@ -195,7 +196,8 @@ error?}` with `state` one of `running`, `done`, `failed`, `cancelled`,
 `timed_out`; `wait_ms` blocks until it finishes, capped at 45000. A
 permission request from a consult pane is denied by the daemon, and a
 Claude Code reviewer's process is stopped when its turn ends, so the pane
-shows as ended while its conversation stays. The pane's
+shows as ended while its conversation stays; `bootstrap_workspace` does not
+start a consult pane's session again, and a message to it does. The pane's
 ledger gets `consult.started {consult, asker, reviewer, enforcement, model?,
 question_hash, paths}` and `consult.finished {consult, state, elapsed_ms,
 answer_hash?, truncated?, error?}`. Consultation records are held in memory:
@@ -293,6 +295,47 @@ Clients reconcile by ID rather than text, preserving distinct identical prompts
 sent by different clients. Only pending local bubbles may be rolled back after
 a failed request. Older daemons ignore the additive ID, and their history cannot
 restore prompts that were never saved.
+
+### Worktrees, diffs and checkpoints
+
+Design and behaviour: `docs/design/worktrees-diff-checkpoints.md`. All of
+these are additive; a daemon that predates them answers
+`unknown variant`.
+
+`create_pane` and `create_agent_pane` accept an optional `cwd` (absolute, or
+relative to the workspace). The pane's process starts there, the directory
+is persisted with the workspace, and the pane's environment gains
+`SGIAN_WORKSPACE`. Without `cwd` nothing changes.
+
+| Request | Scope | Fields | Result |
+| --- | --- | --- | --- |
+| `worktree_create` | write | `name`, optional `repo`, `branch`, `base` | The worktree (`name`, `path`, `branch`, `head`, `base`, `dirty`, ...), `branch_created`, and the `.worktreeinclude` paths `copied` and `skipped` (`path`, `reason`) |
+| `worktree_list` | read | optional `repo` | `worktrees`: every worktree of the repository, main checkout first, each with `managed`, `main`, `dirty` and the `panes` started in it |
+| `worktree_remove` | write | `name`, optional `repo`, `force`, `delete_branch` | `path`, `branch`, `forced`, `branch_deleted`, `branch_kept` with the reason when the branch was not deleted, and `closed_panes`: with `force`, panes started in the worktree are closed first (each gets a `pane_closed` event) |
+| `git_diff` | read | optional `target`, `scope`, `base`, `path`, `stat_only`, `from_checkpoint`, `to_checkpoint` | `root`, `scope`, `branch`, `base`, `from`, `to`, `files`, `additions`, `deletions`, `patch`, `truncated` |
+| `checkpoint_create` | write | optional `target`, `label` | `id`, `commit`, `label`, `created_at_ms`, `unchanged`, `root` |
+| `checkpoint_list` | read | optional `target` | `root` and `checkpoints`, oldest first |
+| `checkpoint_restore` | write | `id` (a number, or `latest`), optional `target` | `restored`, `undo` (the checkpoint taken just before), and the `removed` paths |
+| `checkpoint_clear` | write | optional `target` | `cleared`: how many were deleted |
+
+The write requests also return `ledger`, the key of the repository's ledger
+(`git-<12 hex>`), where each change is recorded as `worktree.created`,
+`worktree.removed`, `checkpoint.created`, `checkpoint.restored` or
+`checkpoint.cleared`; read it with `pane_ledger`. `worktree_list` returns
+the key too. A change made through a pane is also in that pane's ledger.
+
+`repo` is a directory relative to the workspace (or absolute); the workspace
+itself when absent. `target` is an object naming the working tree to act on:
+`pane_id` (that pane's directory), else `worktree` (a managed worktree by
+name, looked up in `repo`), else `repo`, else the workspace.
+
+`scope` is `uncommitted` (default), `staged`, `unstaged` or `branch`; `base`
+applies to `branch`. With `from_checkpoint` the diff runs from that
+checkpoint to `to_checkpoint`, or to the working tree when that is absent,
+and `scope` reads `range`. Each entry of `files` has `path`, `status`
+(`added`, `modified`, `deleted`, `renamed`, `copied`, `type_changed`,
+`unmerged`), `additions` and `deletions` (null for a binary file), `binary`,
+and `old_path` for a rename.
 
 ## Event handling
 

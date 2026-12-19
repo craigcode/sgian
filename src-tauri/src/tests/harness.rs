@@ -208,6 +208,7 @@ fn run_daemon_integration_ping_create_subscribe_broadcast_shutdown() {
     // CreatePane — spawns /bin/cat in pane-2 (pane-1 exists but has no shell).
     let pane: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -299,6 +300,7 @@ pub(crate) fn capture_pane_env_print(config: Config, var_name: &str) -> String {
 
     let _pane: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })

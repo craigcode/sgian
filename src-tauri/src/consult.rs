@@ -638,6 +638,8 @@ impl DaemonServer {
         let pane = self.handle_create_agent_pane(
             Some(format!("consult: {}", backend.as_str())),
             spec.clone(),
+            // A reviewer reads the workspace itself, not a worktree.
+            None,
         )?;
         let pane_id = pane
             .get("id")

@@ -464,6 +464,7 @@ fn lease_round_trip_over_ipc_gates_input_and_writes_ledger() {
         .expect("retake");
     let created: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -2175,6 +2176,7 @@ fn closing_a_pane_terminates_its_grandchildren() {
 
     let _: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -2238,6 +2240,7 @@ fn output_flood_keeps_the_daemon_responsive_bounded_and_killable() {
         .expect("ensure terminal");
     let _: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -2847,6 +2850,7 @@ fn projects_changed_is_broadcast_on_every_mutation() {
         .expect("assign");
     let extra: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -2917,6 +2921,7 @@ fn projects_round_trip_over_ipc_and_persist() {
     let first = initial.panes[0].id.clone();
     let second: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: Some("worker".to_string()),
             profile: None,
         })
@@ -3473,6 +3478,7 @@ fn serve_maps_frontend_commands_and_guards_assets() {
     assert!(matches!(
         frontend_command("create_agent_pane", &json!({ "backend": "droid" }), "x").expect("agent"),
         FrontendCall::Request(DaemonRequest::CreateAgentPaneWithSpec {
+            cwd: None,
             backend: Some(AgentBackendKind::Droid),
             ..
         })
@@ -3844,6 +3850,7 @@ fn review_p2_pure_guards() {
     let refused = check_persisted_cwd(Path::new("/tmp/b"), dir.path()).expect_err("collision");
     assert!(refused.contains("collision"), "{refused}");
     let loaded = LoadedWorkspace {
+        pane_cwds: HashMap::new(),
         registry: PaneRegistry::new("/tmp/b".into()),
         sizes: HashMap::new(),
         layout: None,
