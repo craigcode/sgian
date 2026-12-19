@@ -953,6 +953,7 @@ fn agent_mark_dies_with_closed_pane() {
     let pane: Pane = serde_json::from_value(
         server
             .handle(DaemonRequest::CreatePane {
+                cwd: None,
                 title: None,
                 profile: None,
             })
@@ -1502,6 +1503,7 @@ fn droid_agent_pane_streams_and_persists_provider_identity() {
     let client = daemon.client();
     let pane: Pane = client
         .request(DaemonRequest::CreateAgentPaneWithSpec {
+            cwd: None,
             title: Some("fireworks-reviewer".to_string()),
             backend: Some(AgentBackendKind::Droid),
             model: Some("custom:Fireworks-Qwen-0".to_string()),
@@ -1572,6 +1574,7 @@ fn droid_agent_pane_streams_and_persists_provider_identity() {
 
     let disposable: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: Some("disposable".to_string()),
             profile: None,
         })
@@ -2683,6 +2686,10 @@ fn parse_new_pane_args_provider_model_and_compatibility() {
     assert_eq!(
         parsed,
         ParsedNewPaneArgs {
+            cwd: None,
+            worktree: None,
+            branch: None,
+            base: None,
             agent: true,
             title: Some("reviewer".to_string()),
             backend: Some(AgentBackendKind::Droid),
@@ -2699,6 +2706,10 @@ fn parse_new_pane_args_provider_model_and_compatibility() {
         parse_new_pane_args_with_spec(&str_args(&["--model", "sonnet", "review"]))
             .expect("model plus positional title"),
         ParsedNewPaneArgs {
+            cwd: None,
+            worktree: None,
+            branch: None,
+            base: None,
             agent: true,
             title: Some("review".to_string()),
             backend: None,
@@ -2711,6 +2722,10 @@ fn parse_new_pane_args_provider_model_and_compatibility() {
     assert_eq!(
         parse_new_pane_args_with_spec(&str_args(&["plain-shell"])).expect("legacy shell title"),
         ParsedNewPaneArgs {
+            cwd: None,
+            worktree: None,
+            branch: None,
+            base: None,
             agent: false,
             title: Some("plain-shell".to_string()),
             backend: None,
@@ -3769,6 +3784,7 @@ printf '{"type":"result","status":"success","stats":{"duration_ms":15,"total_tok
     // 1. Create Codex pane: no process spawned while idle, effective mode is `workspace-write` (`unattended: true`).
     let codex_pane: Pane = client
         .request(DaemonRequest::CreateAgentPaneWithSpec {
+            cwd: None,
             title: Some("codex-worker".to_string()),
             backend: Some(AgentBackendKind::Codex),
             model: Some("gpt-5.4".to_string()),
@@ -3832,6 +3848,7 @@ printf '{"type":"result","status":"success","stats":{"duration_ms":15,"total_tok
     // 5. Gemini pane: user echo suppressed, exit 41 auth stderr surfaced cleanly.
     let gemini_pane: Pane = client
         .request(DaemonRequest::CreateAgentPaneWithSpec {
+            cwd: None,
             title: Some("gemini-worker".to_string()),
             backend: Some(AgentBackendKind::Gemini),
             model: Some("gemini-2.5-pro".to_string()),

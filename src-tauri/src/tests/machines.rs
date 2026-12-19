@@ -429,6 +429,7 @@ fn loopback_tcp_listener_requires_client_token_and_serves_framed_ipc() {
 
     let created: Pane = tcp_client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: Some("remote-shell".to_string()),
             profile: None,
         })
@@ -866,6 +867,7 @@ fn subscription_handle_cancel_wakes_parked_subscriber_and_exits_worker() {
         seq += 1;
         let _: Value = client
             .request(DaemonRequest::CreatePane {
+                cwd: None,
                 title: Some(format!("sub-test-{seq}")),
                 profile: None,
             })
@@ -889,6 +891,7 @@ fn subscription_handle_cancel_wakes_parked_subscriber_and_exits_worker() {
     let after_cancel = received.load(Ordering::SeqCst);
     let _: Value = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: Some("post-cancel".to_string()),
             profile: None,
         })
