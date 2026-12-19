@@ -328,6 +328,10 @@ Shipped:
   close, and focus restoration for settings, palette, and session overview.
 - **Keyboard split resize.** Separators expose `role="separator"` with arrow-key
   resize and `aria-valuenow`; Vitest covers keyboard resize and modal Tab traps.
+- **Agent notifications (macOS).** A notification when an agent pane needs
+  input or finishes a turn, except for the pane being looked at; clicking it
+  opens the pane, and the Dock badge counts panes waiting. Design:
+  `docs/design/native-notifications.md`. Open: Windows notifications.
 
 Still open (manual):
 

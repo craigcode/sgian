@@ -5,6 +5,11 @@ follow SemVer once the first public tag exists.
 
 ## Unreleased
 
+- macOS app: notifications when an agent pane needs your input or finishes a
+  turn, except for the pane you are looking at. Clicking one opens its pane;
+  the Dock badge counts panes waiting on you. Each kind can be turned off in
+  Settings → Notifications.
+
 ## 0.2.0 - Unreleased
 
 Prepared on 2026-11-23; not tagged or published. Publication remains subject
