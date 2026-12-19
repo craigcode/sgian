@@ -679,8 +679,7 @@ fn finished_claude_reviewer_stays_stopped_across_a_daemon_restart() {
     let invoked = fs::read_to_string(&fake.log).expect("driver log");
     let argv = invoked
         .lines()
-        .filter(|line| line.contains("--strict-mcp-config"))
-        .next_back()
+        .rfind(|line| line.contains("--strict-mcp-config"))
         .expect("second argv");
     assert!(argv.contains("--permission-mode plan"), "{argv}");
     assert!(
