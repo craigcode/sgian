@@ -404,10 +404,11 @@ access were already level; the gaps are below, in build order.
   hook), and ledger records for every worktree and checkpoint change.
 - Shipped in the web client (served page and Linux app): a review panel with
   the diff, worktree controls and checkpoints.
-- Open: the same panel in the native macOS and Windows clients; line
-  comments sent back to the agent; commit, push and pull request creation
-  with failing checks fed back to an agent; a hash-approved per-project
-  setup script.
+- Shipped in the macOS app: a Review window with worktrees, diffs,
+  checkpoints and line comments sent to an agent pane.
+- Open: the same panel in the native Windows client; line comments in the
+  web client; commit, push and pull request creation with failing checks fed
+  back to an agent; a hash-approved per-project setup script.
 
 **Phase 2: notifications and status.** Native macOS and Windows
 notifications on needs-input and done. Read the OSC 7501 program status
