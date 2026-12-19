@@ -183,6 +183,8 @@ pub(crate) fn request_scope(request: &DaemonRequest) -> ClientScope {
         | DaemonRequest::Snapshot { .. }
         | DaemonRequest::Find { .. }
         | DaemonRequest::Subscribe
+        | DaemonRequest::ConsultAgents
+        | DaemonRequest::ConsultResult { .. }
         | DaemonRequest::Whoami => ClientScope::Read,
         DaemonRequest::WriteConfig { .. }
         | DaemonRequest::Shutdown
@@ -229,6 +231,7 @@ pub(crate) fn bind_holder(
         | DaemonRequest::ReleaseLease { ref holder, .. }
         | DaemonRequest::ProjectNoteAdd { ref holder, .. }
         | DaemonRequest::ProjectNoteRemove { ref holder, .. }
+        | DaemonRequest::ConsultStart { ref holder, .. }
             if holder != own =>
         {
             return Err(mismatch(holder));

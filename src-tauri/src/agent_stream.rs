@@ -2837,6 +2837,21 @@ impl TerminalStore {
     /// (T2) The cheap half of an agent spawn, read under the store lock (M7).
     /// The CLI session to resume comes from the previous (or active per-turn)
     /// session when there is one, else the persisted `agents_v2` seed.
+    /// The permission mode a pane's CLI is started with. A consultation
+    /// reviewer never takes the configured one: the daemon picks the
+    /// read-only mode and nothing a caller sends widens it.
+    pub(crate) fn configured_mode_for(&self, pane_id: &str) -> &str {
+        if self
+            .agent_specs
+            .get(pane_id)
+            .is_some_and(|spec| spec.consult)
+        {
+            CONSULT_PERMISSION_MODE
+        } else {
+            self.agent_config.permission_mode.as_str()
+        }
+    }
+
     pub(crate) fn plan_agent_spawn(&self, pane_id: &str) -> AgentSpawnPlan {
         let spec = self.agent_specs.get(pane_id).cloned().unwrap_or_default();
         let adapter = spec.backend.adapter();
@@ -2853,20 +2868,26 @@ impl TerminalStore {
             })
             .or_else(|| self.agent_resume.get(pane_id).cloned())
             .filter(|id| is_safe_cli_token(id));
-        let args = if let Some(per_turn_args) = adapter.per_turn_spawn_args {
+        let permission_mode = self.configured_mode_for(pane_id);
+        let mut args = if let Some(per_turn_args) = adapter.per_turn_spawn_args {
             per_turn_args(
                 &self.cwd,
-                &self.agent_config.permission_mode,
+                permission_mode,
                 spec.model.as_deref(),
                 resume_session_id.as_deref(),
             )
         } else {
             (adapter.spawn_args)(
-                &self.agent_config.permission_mode,
+                permission_mode,
                 spec.model.as_deref(),
                 resume_session_id.as_deref(),
             )
         };
+        let mut env = self.shell.env.clone();
+        if spec.consult {
+            apply_consult_isolation(spec.backend, &mut args);
+            env.insert(CONSULT_DEPTH_ENV.to_string(), "1".to_string());
+        }
         let command_str = format!("{} {}", agent_bin_display(&bin), args.join(" "));
         let initial_input = (adapter.initial_stdin)(
             pane_id,
@@ -2878,7 +2899,7 @@ impl TerminalStore {
             backend: spec.backend,
             bin,
             args,
-            env: self.shell.env.clone(),
+            env,
             scrub_env: self.shell.scrub_env.clone(),
             cwd: self.cwd.clone(),
             command_str,
@@ -2923,7 +2944,7 @@ impl TerminalStore {
             pending_escape: String::new(),
         }));
         let effective_mode =
-            (plan.backend.adapter().effective_permission_mode)(&self.agent_config.permission_mode)
+            (plan.backend.adapter().effective_permission_mode)(self.configured_mode_for(pane_id))
                 .to_string();
         self.agent_sessions.insert(
             pane_id.to_string(),
@@ -3056,7 +3077,7 @@ impl TerminalStore {
         #[cfg(windows)]
         let killer = AgentChildKiller { child, job };
         let effective_mode =
-            (backend.adapter().effective_permission_mode)(&self.agent_config.permission_mode)
+            (backend.adapter().effective_permission_mode)(self.configured_mode_for(pane_id))
                 .to_string();
         self.agent_sessions.insert(
             pane_id.to_string(),

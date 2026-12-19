@@ -1,0 +1,190 @@
+# `sgian mcp` and cross-provider consultation
+
+Status: step 1 of the build order is built (2026-12-19): `sgian mcp` with
+the three tools and a Codex reviewer. The Claude Code and Antigravity
+reviewers, the installer and the skills are not. This note widens
+Phase 4 of `ENHANCEMENTS.md` §7 (`sgian mcp`, pane control over MCP) with one
+more capability: an agent in one provider's interface asks an agent from
+another provider for an independent, read-only assessment, and the
+consultation is a visible, ledgered pane like any other.
+
+Provider facts below were read from the official documentation on
+2026-12-18. They change often; re-check each against the pinned CLI version
+before building on it, as the backend qualification checklist in
+`docs/scripting-and-local-operation.md` §3 already requires.
+
+## Why
+
+A second opinion from a different model catches what the first model's
+blind spots hide. Tools that do this over MCP exist (PAL MCP, Owlex,
+OpenAI's Codex plugin for Claude Code, T3 Code's `delegate_task`). What they
+lack is what Sgian already has: a reviewer that provably cannot write, a
+record of who asked whom and what came back, a bound on recursion, and a
+person able to watch the reviewer and take its keyboard.
+
+So the consultation itself is not the feature. The feature is that a
+consultation is a Sgian pane.
+
+## Shape
+
+```
+Codex app / Claude Code / Antigravity
+        │  MCP over stdio
+   sgian mcp            a thin client of the daemon, like ctl
+        │  framed IPC, client credential
+     daemon ── consult pane (agent pane, read-only reviewer)
+        │
+     ledger: consult.started / consult.finished
+```
+
+`sgian mcp` is a third front end beside the GUI clients and `ctl`. It holds
+no state and makes no decisions: every tool is one or two daemon requests
+under the caller's credential and scope (`identity.rs::request_scope`).
+
+## Tools
+
+Three, not twelve. Council, cross-check, debate and red team are prompts
+and fan-out over the same primitive, and belong in a skill or plugin per
+agent, not in the daemon.
+
+| Tool | Scope | Effect |
+|---|---|---|
+| `sgian_agents` | read | The reviewers available here: backend, whether its CLI is installed, and how read-only is enforced for it (see below). The installed version and whether it is signed in are not reported yet; a reviewer that is not signed in fails its consultation with the CLI's own message. |
+| `sgian_consult` | write | Start a consultation: `{ reviewer, question, paths?, model? }`. Returns `{ consult_id, pane_id }` at once. |
+| `sgian_consult_result` | read | `{ consult_id, wait_ms? }`. Returns the state (`running`, `done`, `failed`, `cancelled`, `timed_out`) and, when done, the reviewer's answer. |
+
+Start and result are separate calls because Codex cancels an MCP tool call
+after 60 seconds by default (`tool_timeout_sec`), Antigravity after 180, and
+a review takes longer than either. `wait_ms` is capped below the smallest
+default so one call never times out on the client side.
+
+Pane control tools from the original Phase 4 (list, snapshot, lines, send
+under a lease) sit beside these and are not specified here.
+
+## The reviewer
+
+A consultation spawns a chat-native agent pane through the existing
+`AgentBackendAdapter` and sends it one turn. Three things differ from an
+ordinary agent pane:
+
+- **It is read-only, and the note says how.** The daemon picks the mode; the
+  caller cannot widen it.
+  - Codex: `sandbox_mode="read-only"`, which `codex_build_args` already
+    passes by default. This is an OS sandbox (Seatbelt, bubblewrap) and the
+    only one of the three that is a real boundary.
+  - Claude Code: plan mode plus the built-in tools cut to `Read`, `Glob`
+    and `Grep`, and MCP tools disallowed. This is tool removal, not
+    isolation. `claude_spawn_args` passes only the permission mode today, so
+    the tool flags are new.
+  - Antigravity: deny rules for writes, commands and MCP, with `--sandbox`.
+    Its headless mode defaults to `auto`, so the mode must always be set
+    explicitly. The current `Gemini` adapter targets Gemini CLI, which
+    stopped serving consumer Google logins on 2026-06-18; a consult reviewer
+    on a Google subscription needs an Antigravity adapter (`agy -p`, or the
+    ACP client from Phase 3).
+
+  `sgian_agents` reports `sandboxed` or `tool-restricted` per reviewer so
+  the caller and the person reading the ledger know which they got. A
+  consult pane never maps to `unattended`; a mode that would is refused.
+- **It cannot consult.** The reviewer starts with no user MCP
+  configuration (`--strict-mcp-config` for Claude Code, `--ignore-user-config`
+  for Codex, an empty server list for Antigravity), so `sgian mcp` is not
+  among its tools. The adapters do not pass these today, which means an
+  ordinary agent pane does inherit the user's servers; only consult panes
+  change. As a second guard the daemon sets `SGIAN_CONSULT_DEPTH` in the
+  reviewer's environment and `sgian mcp` refuses `sgian_consult` when it is
+  set. Depth is therefore one. Raising it is a later decision, not a
+  setting.
+- **It does not see the asker's conclusions.** The reviewer gets the
+  question and the paths, in the repository at its current state. The
+  daemon adds nothing from the asking session. Whether the asker leaks its
+  own view into `question` is up to the asker; the skill text that ships
+  with each installer tells it not to.
+
+The daemon does not compare or reconcile answers. It has no model and
+should not gain one for this. The asking agent reads the answers and
+investigates the differences; tests and source decide, not a vote.
+
+## Limits
+
+Daemon-enforced, in config with these defaults:
+
+- one turn per consultation, with a wall-clock timeout (10 minutes), after
+  which the pane's process tree is killed as `ctl process` does today;
+- at most three consultations running per workspace, further starts
+  refused, not queued;
+- the answer returned to the caller capped (64 KiB) and passed through the
+  agent-event scrub, since it is text another agent will act on.
+
+No token or money budget in the first version. The status line already
+gives usage for Claude Code only; a budget that covers one provider of three
+would mislead. Every consultation draws on the user's own plan limits with
+that provider, and the installer says so.
+
+## Records
+
+On the consult pane's ledger:
+
+- `consult.started { consult, asker, reviewer, enforcement, model?,
+  question_hash, paths }`, durable. `asker` is the credential holder of the
+  `sgian mcp` connection, derived, never declared.
+- `consult.finished { consult, state, elapsed_ms, answer_hash }`.
+- `pane.ended` and `output.suspicious` as for any pane.
+
+The question and answer stay in the pane's conversation log, citable by
+line. The daemon's own table of consultations is in memory: after a restart
+`sgian_consult_result` no longer knows an earlier id, and the pane and its
+ledger are the record. A consult pane joins the asker's project when the asking process sits
+in a pane that has one (the same process-tree placement `ctl hook` uses), so
+the project's merged ledger and dossier include it.
+
+## Identity and installation
+
+`sgian mcp` connects as `ctl` does: the workspace token, or
+`SGIAN_CLIENT_TOKEN` when set. `sgian mcp install <claude|codex|antigravity>`
+prints the registration command for that agent and runs it only with
+`--apply`. It never edits an agent's permission settings or pre-approves
+its own tools, in line with "Not copying" in `ENHANCEMENTS.md` §7. Codex and
+Claude Code each share their MCP configuration between the CLI and the
+desktop app, so one registration covers both.
+
+## Authentication and terms
+
+Sgian spawns the provider's unmodified CLI under the login the user already
+has, and never reads, stores or forwards a provider credential. Antigravity's
+terms permit headless use from another harness in so many words. Anthropic's
+permit a user's own login in the unmodified binary and forbid third parties
+from intermediating plan credentials; OpenAI's documentation recommends API
+keys for automation. Neither names the case of a local tool starting the
+CLI, so treat that as unconfirmed and keep API-key operation working for
+every reviewer.
+
+## Not in scope
+
+- Delegation with write access. That is authorization, which belongs to
+  Kranz (`docs/design/execution-grants.md`); a write-capable hand-off should
+  arrive as a Kranz grant, not as a wider consult.
+- A knowledge store. Verified findings can go in project notes
+  (`docs/design/shared-context-notes.md`); adding `status` and `commit` to a
+  note's front matter is a separate small change.
+- Reconciliation, debate rounds or scoring inside the daemon.
+- Source disclosure policy beyond the reviewer being chosen explicitly per
+  call. A per-project allowlist of reviewers is the likely next step and is
+  needed before this is used on a customer's code.
+
+## Build order
+
+1. `sgian mcp` over stdio with `sgian_agents`, and the daemon requests and
+   ledger records for a consultation with a Codex reviewer. Tests with the
+   fake driver in `tests/agents.rs`; one live run started from Claude Code.
+2. The Claude Code reviewer with the tool restrictions, and a live run
+   started from the Codex desktop app.
+3. `sgian mcp install`, and a skill per agent carrying the independent-review
+   wording.
+4. An Antigravity reviewer, after the Phase 3 ACP client or a `agy -p`
+   adapter exists.
+5. Parallel consultations from one call, if steps 1 to 3 show people asking
+   two reviewers by hand.
+
+Each step ends with something usable; step 1 alone gives Claude Code a
+sandboxed Codex reviewer with a receipt.

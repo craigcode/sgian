@@ -788,6 +788,11 @@ pub(crate) fn run_control_cli_from_args(args: &[String]) -> Result<(), String> {
             let client = connect_existing()?;
             control_list_panes(&client, options.json)
         }
+        "mcp" => {
+            ensure_no_extra_args("mcp", &sub_args)?;
+            let client = connect_or_spawn()?;
+            mcp::control_mcp(&client)
+        }
         "new" => {
             let client = connect_or_spawn()?;
             control_new_pane(&client, &sub_args, options.json)

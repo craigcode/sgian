@@ -1,0 +1,594 @@
+//! Cross-provider consultation and `sgian mcp` (docs/design/mcp-consult.md,
+//! step 1): the pure pieces, the daemon path end to end against a fake Codex
+//! CLI, and the MCP server against a recording backend.
+
+use super::*;
+use crate::mcp::*;
+use std::cell::RefCell;
+
+#[test]
+fn consult_paths_prompt_outcome_and_truncation_are_pure() {
+    assert!(validate_consult_paths(&["src/lib.rs".into(), "docs".into()]).is_ok());
+    for bad in ["", "/etc/passwd", "../other", "src/../../x", "-rf", "a\nb"] {
+        assert!(
+            validate_consult_paths(&[bad.to_string()]).is_err(),
+            "{bad:?} must be refused"
+        );
+    }
+    assert!(validate_consult_paths(&vec!["a".to_string(); 33]).is_err());
+
+    let prompt = consult_prompt("  Is the lock order safe?  ", &["src/serve.rs".into()]);
+    assert!(prompt.contains("independent review"));
+    assert!(prompt.contains("- src/serve.rs\n"));
+    assert!(prompt.ends_with("Question:\nIs the lock order safe?\n"));
+    assert!(!consult_prompt("q", &[]).contains("Start with these paths"));
+
+    // The last complete assistant message after the last user message wins;
+    // an earlier turn and the reviewer's narration are not the answer.
+    let events = vec![
+        json!({"kind": "user_message", "text": "old"}),
+        json!({"kind": "message_start"}),
+        json!({"kind": "text_delta", "text": "old answer"}),
+        json!({"kind": "message_complete"}),
+        json!({"kind": "turn_complete", "subtype": "success"}),
+        json!({"kind": "user_message", "text": "new"}),
+        json!({"kind": "message_start"}),
+        json!({"kind": "text_delta", "text": "Looking at the code."}),
+        json!({"kind": "message_complete"}),
+        json!({"kind": "tool_use", "name": "shell"}),
+        json!({"kind": "message_start"}),
+        json!({"kind": "text_delta", "text": "It is "}),
+        json!({"kind": "text_delta", "text": "safe."}),
+        json!({"kind": "message_complete"}),
+    ];
+    let running = consult_outcome(&events);
+    assert_eq!(running.subtype, None);
+    assert_eq!(running.answer.as_deref(), Some("It is safe."));
+    let mut done = events.clone();
+    done.push(json!({"kind": "turn_complete", "subtype": "success"}));
+    assert_eq!(consult_outcome(&done).subtype.as_deref(), Some("success"));
+    let failed = consult_outcome(&[
+        json!({"kind": "user_message"}),
+        json!({"kind": "error", "message": "not signed in"}),
+        json!({"kind": "turn_complete", "subtype": "error_during_execution"}),
+    ]);
+    assert_eq!(failed.answer, None);
+    assert_eq!(failed.error.as_deref(), Some("not signed in"));
+    assert_eq!(failed.subtype.as_deref(), Some("error_during_execution"));
+
+    assert_eq!(truncate_answer("short", 64), ("short".to_string(), false));
+    // "é" is two bytes: a cut inside it backs up to the boundary.
+    assert_eq!(truncate_answer("aé", 2), ("a".to_string(), true));
+
+    // Only Codex reviews in step 1, and it is the sandboxed one.
+    assert_eq!(
+        consult_reviewer_enforcement(AgentBackendKind::Codex),
+        Ok("sandboxed")
+    );
+    for backend in [
+        AgentBackendKind::Claude,
+        AgentBackendKind::Gemini,
+        AgentBackendKind::Droid,
+    ] {
+        assert!(consult_reviewer_enforcement(backend).is_err());
+    }
+    let mut first = vec!["exec".to_string(), "--json".to_string(), "-".to_string()];
+    apply_consult_isolation(AgentBackendKind::Codex, &mut first);
+    assert_eq!(first, ["exec", "--ignore-user-config", "--json", "-"]);
+    let mut resumed = vec![
+        "exec".to_string(),
+        "resume".to_string(),
+        "--json".to_string(),
+    ];
+    apply_consult_isolation(AgentBackendKind::Codex, &mut resumed);
+    assert_eq!(
+        resumed,
+        ["exec", "resume", "--ignore-user-config", "--json"]
+    );
+}
+
+#[cfg(unix)]
+fn write_fake_codex(dir: &Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let log = dir.join("codex.log");
+    let bin = dir.join("fake-codex.sh");
+    fs::write(
+        &bin,
+        format!(
+            r#"#!/bin/sh
+prompt="$(cat)"
+printf 'ARGS:%s|DEPTH:%s\n' "$*" "$SGIAN_CONSULT_DEPTH" >> "{log}"
+printf '{{"type":"thread.started","thread_id":"codex-thread-1"}}\n'
+case "$prompt" in
+  *SLEEP*) sleep 30; exit 0 ;;
+  *FAIL*)
+    printf '{{"type":"turn.failed","error":{{"message":"reviewer blew up"}}}}\n'
+    exit 0
+    ;;
+esac
+printf '{{"type":"item.completed","item":{{"id":"m0","type":"agent_message","text":"Reading the code."}}}}\n'
+printf '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"VERDICT: looks correct"}}}}\n'
+printf '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}\n'
+"#,
+            log = log.display()
+        ),
+    )
+    .expect("write fake codex");
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    (bin, log)
+}
+
+#[cfg(unix)]
+fn consult_ledger(client: &DaemonClient, pane_id: &str) -> Vec<Value> {
+    let ledger: Value = client
+        .request(DaemonRequest::PaneLedger {
+            pane_id: pane_id.to_string(),
+            limit: 0,
+            verify: true,
+        })
+        .expect("pane ledger");
+    ledger["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|record| {
+            record["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("consult."))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn start_consult(client: &DaemonClient, question: &str) -> Result<Value, String> {
+    client.request(DaemonRequest::ConsultStart {
+        holder: "asker@test".to_string(),
+        reviewer: "codex".to_string(),
+        question: question.to_string(),
+        paths: vec!["src/lib.rs".to_string()],
+        model: None,
+        pid: None,
+    })
+}
+
+#[cfg(unix)]
+fn wait_consult(client: &DaemonClient, consult_id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let result: Value = client
+            .request(DaemonRequest::ConsultResult {
+                consult_id: consult_id.to_string(),
+                wait_ms: Some(2_000),
+            })
+            .expect("consult result");
+        if result["state"] != json!("running") {
+            return result;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "consultation never finished: {result}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn consultation_runs_a_read_only_reviewer_and_ledgers_start_and_finish() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (codex_bin, codex_log) = write_fake_codex(dir.path());
+    // The workspace is configured for unattended agents; a reviewer must not
+    // inherit that.
+    let config = Config {
+        shell: Some("/bin/cat".to_string()),
+        agent_codex_bin: Some(codex_bin.display().to_string()),
+        agent_permission_mode: Some("bypassPermissions".to_string()),
+        ..Default::default()
+    };
+    let daemon = TestDaemon::spawn_with_cwd(config, dir.path().to_path_buf());
+    let client = daemon.client();
+
+    let agents: Value = client
+        .request(DaemonRequest::ConsultAgents)
+        .expect("consult agents");
+    let codex = agents["reviewers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["reviewer"] == json!("codex"))
+        .expect("codex listed");
+    assert_eq!(codex["available"], json!(true));
+    assert_eq!(codex["enforcement"], json!("sandboxed"));
+    let claude = agents["reviewers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["reviewer"] == json!("claude"))
+        .expect("claude listed");
+    assert_eq!(claude["available"], json!(false));
+
+    let started = start_consult(&client, "Is the parser right?").expect("start");
+    let consult_id = started["consult_id"].as_str().unwrap().to_string();
+    let pane_id = started["pane_id"].as_str().unwrap().to_string();
+    assert!(consult_id.starts_with("c-"));
+    assert_eq!(started["enforcement"], json!("sandboxed"));
+
+    let result = wait_consult(&client, &consult_id);
+    assert_eq!(result["state"], json!("done"), "{result}");
+    assert_eq!(result["answer"], json!("VERDICT: looks correct"));
+    assert_eq!(result["truncated"], json!(false));
+    assert_eq!(result["pane_id"], json!(pane_id));
+    // Reading again returns the same finished record.
+    let again: Value = client
+        .request(DaemonRequest::ConsultResult {
+            consult_id: consult_id.clone(),
+            wait_ms: None,
+        })
+        .expect("second read");
+    assert_eq!(again["answer"], result["answer"]);
+
+    // Read-only whatever the workspace mode, without the user's config, and
+    // marked so the reviewer's own `sgian mcp` refuses to consult.
+    let invoked = fs::read_to_string(&codex_log).expect("codex log");
+    assert!(invoked.contains("sandbox_mode=\"read-only\""), "{invoked}");
+    assert!(invoked.contains("--ignore-user-config"), "{invoked}");
+    assert!(!invoked.contains("dangerously-bypass"), "{invoked}");
+    assert!(invoked.contains("|DEPTH:1"), "{invoked}");
+
+    let snapshot: WorkspaceSnapshot = client
+        .request(DaemonRequest::BootstrapWorkspace)
+        .expect("bootstrap");
+    assert!(snapshot.agent_specs[&pane_id].consult);
+    assert_eq!(
+        snapshot.agent_states[&pane_id].mode.as_deref(),
+        Some("read-only")
+    );
+    assert!(!snapshot.agent_states[&pane_id].unattended);
+
+    let records = consult_ledger(&client, &pane_id);
+    assert_eq!(records.len(), 2, "{records:?}");
+    let begun = &records[0];
+    assert_eq!(begun["type"], json!("consult.started"));
+    assert_eq!(begun["payload"]["consult"], json!(consult_id));
+    assert_eq!(begun["payload"]["asker"], json!("asker@test"));
+    assert_eq!(begun["payload"]["reviewer"], json!("codex"));
+    assert_eq!(begun["payload"]["enforcement"], json!("sandboxed"));
+    assert_eq!(begun["payload"]["paths"], json!(["src/lib.rs"]));
+    assert_eq!(
+        begun["payload"]["question_hash"],
+        json!(crate::notes::note_hash(b"Is the parser right?"))
+    );
+    let ended = &records[1];
+    assert_eq!(ended["type"], json!("consult.finished"));
+    assert_eq!(ended["payload"]["state"], json!("done"));
+    assert_eq!(
+        ended["payload"]["answer_hash"],
+        json!(crate::notes::note_hash(b"VERDICT: looks correct"))
+    );
+
+    // A person's follow-up in the reviewer pane is still read-only.
+    let _: Value = client
+        .request(DaemonRequest::SendAgentMessage {
+            pane_id: pane_id.clone(),
+            text: "and the tests?".to_string(),
+            message_id: None,
+        })
+        .expect("follow-up");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let invoked = fs::read_to_string(&codex_log).unwrap_or_default();
+        if invoked.lines().count() >= 2 {
+            let second = invoked.lines().nth(1).unwrap();
+            assert!(
+                second.contains("exec resume --ignore-user-config"),
+                "{second}"
+            );
+            assert!(second.contains("sandbox_mode=\"read-only\""), "{second}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "follow-up never ran");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // A reviewer's failure is a failed consultation with its message.
+    let failing = start_consult(&client, "FAIL please").expect("start failing");
+    let failed = wait_consult(&client, failing["consult_id"].as_str().unwrap());
+    assert_eq!(failed["state"], json!("failed"), "{failed}");
+    assert_eq!(failed["error"], json!("reviewer blew up"));
+    assert!(failed.get("answer").is_none());
+
+    // Refusals leave no pane behind.
+    let pane_count = || -> usize {
+        let snapshot: WorkspaceSnapshot = client
+            .request(DaemonRequest::BootstrapWorkspace)
+            .expect("bootstrap");
+        snapshot.panes.len()
+    };
+    let panes_before = pane_count();
+    for (reviewer, question, paths) in [
+        ("claude", "q", vec![]),
+        ("nope", "q", vec![]),
+        ("codex", "   ", vec![]),
+        ("codex", "q", vec!["../outside".to_string()]),
+    ] {
+        let refused: Result<Value, String> = client.request(DaemonRequest::ConsultStart {
+            holder: "asker@test".to_string(),
+            reviewer: reviewer.to_string(),
+            question: question.to_string(),
+            paths,
+            model: None,
+            pid: None,
+        });
+        assert!(refused.is_err(), "{reviewer}/{question:?} must be refused");
+    }
+    assert_eq!(panes_before, pane_count());
+    let unknown: Result<Value, String> = client.request(DaemonRequest::ConsultResult {
+        consult_id: "c-0000".to_string(),
+        wait_ms: None,
+    });
+    assert!(unknown.unwrap_err().contains("unknown consultation"));
+
+    daemon.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn consultation_limits_stop_a_slow_reviewer_and_cap_how_many_run() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (codex_bin, _log) = write_fake_codex(dir.path());
+    let config = Config {
+        shell: Some("/bin/cat".to_string()),
+        agent_codex_bin: Some(codex_bin.display().to_string()),
+        consult_timeout_ms: Some(1_500),
+        consult_max_running: Some(1),
+        ..Default::default()
+    };
+    let daemon = TestDaemon::spawn_with_cwd(config, dir.path().to_path_buf());
+    let client = daemon.client();
+
+    let slow = start_consult(&client, "SLEEP on it").expect("start slow");
+    let slow_id = slow["consult_id"].as_str().unwrap().to_string();
+    let slow_pane = slow["pane_id"].as_str().unwrap().to_string();
+    assert_eq!(slow["timeout_ms"], json!(1_500));
+
+    let refused = start_consult(&client, "second").unwrap_err();
+    assert!(refused.contains("consultation limit reached"), "{refused}");
+
+    // Nobody asks for the result: the daemon's own sweep enforces the limit
+    // and writes the record.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let finished = loop {
+        let records = consult_ledger(&client, &slow_pane);
+        if let Some(record) = records
+            .iter()
+            .find(|record| record["type"] == json!("consult.finished"))
+        {
+            break record.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the slow reviewer was never stopped"
+        );
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(finished["payload"]["state"], json!("timed_out"));
+    let result: Value = client
+        .request(DaemonRequest::ConsultResult {
+            consult_id: slow_id,
+            wait_ms: None,
+        })
+        .expect("result");
+    assert_eq!(result["state"], json!("timed_out"));
+    assert!(result.get("answer").is_none());
+
+    // The slot is free again.
+    let next = start_consult(&client, "third").expect("start after timeout");
+    let done = wait_consult(&client, next["consult_id"].as_str().unwrap());
+    assert_eq!(done["state"], json!("done"));
+
+    daemon.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn consultation_needs_write_scope_and_binds_the_asker_to_the_credential() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (codex_bin, _log) = write_fake_codex(dir.path());
+    let config = Config {
+        shell: Some("/bin/cat".to_string()),
+        agent_codex_bin: Some(codex_bin.display().to_string()),
+        ..Default::default()
+    };
+    let daemon = TestDaemon::spawn_with_cwd(config, dir.path().to_path_buf());
+    let client = daemon.client();
+    let issue = |holder: &str, scopes: Vec<String>| -> String {
+        let issued: Value = client
+            .request(DaemonRequest::IdentityIssue {
+                holder: holder.to_string(),
+                scopes,
+            })
+            .expect("issue");
+        issued["token"].as_str().unwrap().to_string()
+    };
+    let consult_as = |holder: &str| DaemonRequest::ConsultStart {
+        holder: holder.to_string(),
+        reviewer: "codex".to_string(),
+        question: "q".to_string(),
+        paths: vec![],
+        model: None,
+        pid: None,
+    };
+
+    let mut viewer = connect_with_client_token(&daemon, &issue("viewer", vec![])).expect("hello");
+    let listed = viewer
+        .request(&DaemonRequest::ConsultAgents)
+        .expect("agents");
+    assert!(listed.ok, "{listed:?}");
+    let refused = viewer.request(&consult_as("viewer")).expect("reply");
+    assert!(!refused.ok);
+    assert!(refused.error.unwrap().contains("'write' scope required"));
+
+    let mut writer = connect_with_client_token(&daemon, &issue("claude-1", vec!["write".into()]))
+        .expect("hello");
+    let forged = writer.request(&consult_as("someone-else")).expect("reply");
+    assert!(!forged.ok);
+    assert!(forged.error.unwrap().contains("does not match"));
+    let started = writer.request(&consult_as("claude-1")).expect("reply");
+    assert!(started.ok, "{started:?}");
+    let pane_id = started.result["pane_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        consult_ledger(&client, &pane_id)[0]["payload"]["asker"],
+        json!("claude-1")
+    );
+
+    daemon.shutdown();
+}
+
+#[derive(Default)]
+struct RecordingBackend {
+    calls: RefCell<Vec<String>>,
+}
+
+impl McpBackend for RecordingBackend {
+    fn agents(&self) -> Result<Value, String> {
+        self.calls.borrow_mut().push("agents".to_string());
+        Ok(json!({ "reviewers": [] }))
+    }
+
+    fn consult(&self, args: ConsultArgs) -> Result<Value, String> {
+        self.calls.borrow_mut().push(format!(
+            "consult {} {:?} {:?} {:?}",
+            args.reviewer, args.question, args.paths, args.model
+        ));
+        if args.reviewer == "claude" {
+            return Err("'claude' cannot review: not built yet".to_string());
+        }
+        Ok(json!({ "consult_id": "c-1" }))
+    }
+
+    fn consult_result(&self, consult_id: String, wait_ms: Option<u64>) -> Result<Value, String> {
+        self.calls
+            .borrow_mut()
+            .push(format!("result {consult_id} {wait_ms:?}"));
+        Ok(json!({ "state": "done", "answer": "fine" }))
+    }
+}
+
+fn mcp_roundtrip(backend: &RecordingBackend, input: &str, inside: bool) -> Vec<Value> {
+    let mut out = Vec::new();
+    mcp_serve(backend, input.as_bytes(), &mut out, inside).expect("serve");
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("each reply is one JSON line"))
+        .collect()
+}
+
+#[test]
+fn mcp_server_speaks_the_protocol_and_maps_tools_to_the_backend() {
+    let backend = RecordingBackend::default();
+    let input = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":"a","method":"tools/call","params":{"name":"sgian_agents"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sgian_consult","arguments":{"reviewer":"codex","question":"ok?","paths":["src"],"model":"gpt-x"}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sgian_consult_result","arguments":{"consult_id":"c-1","wait_ms":500}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sgian_consult","arguments":{"reviewer":"claude","question":"ok?"}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sgian_consult","arguments":{"reviewer":"codex"}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"nope"}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"resources/list"}"#,
+        "",
+        "not json",
+        r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#,
+    ]
+    .join("\n");
+    let replies = mcp_roundtrip(&backend, &input, false);
+    // One reply per request; the notification and the blank line get none.
+    assert_eq!(replies.len(), 11, "{replies:?}");
+
+    assert_eq!(replies[0]["id"], json!(1));
+    assert_eq!(replies[0]["result"]["protocolVersion"], json!("2025-03-26"));
+    assert_eq!(replies[0]["result"]["serverInfo"]["name"], json!("sgian"));
+    assert!(replies[0]["result"]["capabilities"]["tools"].is_object());
+
+    let tools = replies[1]["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["sgian_agents", "sgian_consult", "sgian_consult_result"]
+    );
+    for tool in tools {
+        assert_eq!(tool["inputSchema"]["type"], json!("object"));
+        assert!(tool["description"].as_str().unwrap().len() > 40);
+    }
+
+    assert_eq!(replies[2]["id"], json!("a"));
+    assert_eq!(replies[2]["result"]["isError"], json!(false));
+    let consult_text = replies[3]["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(consult_text).unwrap(),
+        json!({ "consult_id": "c-1" })
+    );
+    assert_eq!(replies[4]["result"]["isError"], json!(false));
+    // A tool's own failure is an error result the model can read, not a
+    // protocol error.
+    assert_eq!(replies[5]["result"]["isError"], json!(true));
+    assert!(replies[5]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("cannot review"));
+    assert_eq!(replies[6]["result"]["isError"], json!(true));
+    assert!(replies[6]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("'question' is required"));
+    assert_eq!(replies[7]["result"]["isError"], json!(true));
+    assert_eq!(replies[8]["error"]["code"], json!(-32601));
+    assert_eq!(replies[9]["error"]["code"], json!(-32700));
+    assert_eq!(replies[10]["result"], json!({}));
+
+    assert_eq!(
+        *backend.calls.borrow(),
+        [
+            "agents",
+            r#"consult codex "ok?" ["src"] Some("gpt-x")"#,
+            "result c-1 Some(500)",
+            r#"consult claude "ok?" [] None"#,
+        ]
+    );
+
+    // An unknown protocol revision is answered with one this server knows.
+    let fallback = mcp_roundtrip(
+        &backend,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#,
+        false,
+    );
+    assert_eq!(
+        fallback[0]["result"]["protocolVersion"],
+        json!("2025-06-18")
+    );
+}
+
+#[test]
+fn mcp_server_refuses_to_consult_from_inside_a_consultation() {
+    let backend = RecordingBackend::default();
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sgian_consult","arguments":{"reviewer":"codex","question":"ok?"}}}"#;
+    let replies = mcp_roundtrip(&backend, call, true);
+    assert_eq!(replies[0]["result"]["isError"], json!(true));
+    assert!(replies[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("a reviewer cannot consult"));
+    assert!(backend.calls.borrow().is_empty());
+    // Reading is still allowed there.
+    let listed = mcp_roundtrip(
+        &backend,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sgian_agents"}}"#,
+        true,
+    );
+    assert_eq!(listed[0]["result"]["isError"], json!(false));
+}

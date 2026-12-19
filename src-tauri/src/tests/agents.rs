@@ -1559,6 +1559,7 @@ fn droid_agent_pane_streams_and_persists_provider_identity() {
         Some(&AgentPaneSpec {
             backend: AgentBackendKind::Droid,
             model: Some("custom:Fireworks-Qwen-0".to_string()),
+            consult: false,
         })
     );
     let turn_count = snapshot
@@ -1586,6 +1587,7 @@ fn droid_agent_pane_streams_and_persists_provider_identity() {
         Some(&AgentPaneSpec {
             backend: AgentBackendKind::Droid,
             model: Some("custom:Fireworks-Qwen-0".to_string()),
+            consult: false,
         }),
         "close snapshots must preserve surviving provider identity"
     );
@@ -2748,6 +2750,7 @@ fn agent_pane_spec_normalizes_default_and_model() {
         AgentPaneSpec {
             backend: AgentBackendKind::Droid,
             model: Some("custom:Fireworks-0".to_string()),
+            consult: false,
         }
     );
     let oversized = "x".repeat(MAX_TITLE_CHARS + 1);
@@ -3276,6 +3279,7 @@ fn agent_spawn_plan_is_provider_and_model_aware() {
         AgentPaneSpec {
             backend: AgentBackendKind::Droid,
             model: Some("custom:Fireworks-Qwen-0".to_string()),
+            consult: false,
         },
     );
     let droid = store.plan_agent_spawn("pane-d");
@@ -3325,6 +3329,7 @@ fn agent_spawn_plan_is_provider_and_model_aware() {
         AgentPaneSpec {
             backend: AgentBackendKind::Claude,
             model: Some("sonnet".to_string()),
+            consult: false,
         },
     );
     let claude = store.plan_agent_spawn("pane-c");

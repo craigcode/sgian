@@ -248,3 +248,4 @@ pub(crate) use machines::*;
 mod ssm;
 #[allow(unused_imports)]
 pub(crate) use ssm::*;
+mod consult;
