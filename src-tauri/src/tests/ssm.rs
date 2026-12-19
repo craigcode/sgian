@@ -1512,6 +1512,7 @@ fn ssm_mock_mgs_end_to_end_multiplexing_auth_and_tunnel_reuse() {
 
     let created: Value = remote_client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: Some("ssm-shell".to_string()),
             profile: None,
         })
@@ -1910,6 +1911,7 @@ fn ssm_mock_mgs_kms_encrypted_discovery_multiplexing_resume_and_tamper_refusal()
 
     let created: Value = remote_client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: Some("kms-shell".to_string()),
             profile: None,
         })
