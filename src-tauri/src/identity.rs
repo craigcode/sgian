@@ -172,6 +172,9 @@ pub(crate) fn request_scope(request: &DaemonRequest) -> ClientScope {
         | DaemonRequest::PaneLedger { .. }
         | DaemonRequest::ProjectDossier { .. }
         | DaemonRequest::ProjectNotes { .. }
+        | DaemonRequest::WorktreeList { .. }
+        | DaemonRequest::GitDiff { .. }
+        | DaemonRequest::CheckpointList { .. }
         | DaemonRequest::AgentStatus { .. }
         | DaemonRequest::AgentSignal { .. }
         | DaemonRequest::GetScrollback { .. }

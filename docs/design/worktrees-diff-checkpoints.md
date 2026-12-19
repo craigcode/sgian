@@ -1,0 +1,137 @@
+# Worktrees, diff review and checkpoints
+
+Status: the daemon and `sgian ctl` parts are built (2026-12). The client
+panes, sending review comments to an agent, and the pull request loop are
+not; they are listed at the end.
+
+## Why
+
+Two agents working on one checkout overwrite each other, and a person
+reviewing an agent's work needs to see what it changed and be able to take a
+turn back. Three pieces cover that, each usable on its own from `sgian ctl`:
+
+- a **worktree** gives a pane its own checkout and branch;
+- a **diff** shows what changed in a pane's checkout, at the granularity a
+  reviewer wants (uncommitted, staged, the whole branch, or one turn);
+- a **checkpoint** snapshots a checkout so a turn can be reviewed alone and
+  undone.
+
+The daemon runs the user's own `git` (`src-tauri/src/git.rs`) rather than
+linking a library, so hooks, config, credential helpers and LFS behave as
+they do in the user's shell. Every call strips the variables that would
+point git at another repository.
+
+## Worktrees (`worktree.rs`)
+
+A managed worktree lives at `<root>/<repo>-<id>/<name>`. `<root>` is the
+`worktree_dir` config key, or the app-support `worktrees` directory; `<id>`
+is eight hex digits of the SHA-256 of the repository's common git directory.
+Worktrees are outside the repository: nothing to add to `.gitignore`, and no
+tool that walks the repository finds a second copy.
+
+Creating one cuts a new branch (named after the worktree unless told
+otherwise) from a base: the one given, else the remote's default branch,
+else the current branch. The branch is created `--no-track`, so a first
+`git push` cannot land on the base, and the base is recorded in
+`branch.<name>.sgian-base` for the branch diff. An existing branch is
+checked out as it is.
+
+Ignored files a checkout needs are copied from the main checkout when the
+repository lists them in `.worktreeinclude`: one literal relative path per
+line, `#` comments, no patterns. Only paths git ignores are copied. A listed
+path that is tracked, missing, a symbolic link, or outside the repository is
+skipped, and the response says why.
+
+A pane is started in a worktree with a `cwd` on `create_pane` or
+`create_agent_pane`, persisted with the workspace. Such a pane also gets
+`SGIAN_WORKSPACE`, so `sgian ctl` run inside it reaches the daemon that owns
+it rather than treating the worktree as a workspace.
+
+Removal is refused while the worktree has uncommitted work or a pane
+started in it, unless forced. A forced removal closes those panes first: a
+pane left in a deleted directory can do nothing useful, and on Windows its
+open handle would block the removal. It is refused before any pane closes
+when the worktree is locked, or when it holds every open pane (one must stay
+open). Deleting the branch is a separate flag and
+uses `git branch -d`: a branch with unmerged commits is kept and reported,
+never force-deleted. Worktrees the daemon did not create are listed but
+never removed.
+
+## Diffs (`gitdiff.rs`)
+
+| scope         | from                   | to           |
+| ------------- | ---------------------- | ------------ |
+| `uncommitted` | `HEAD`                 | working tree |
+| `staged`      | `HEAD`                 | index        |
+| `unstaged`    | index                  | working tree |
+| `branch`      | merge-base(base, HEAD) | working tree |
+| `range`       | a checkpoint           | a checkpoint, or the working tree |
+
+A diff that ends at the working tree includes untracked files, because an
+agent's new files are most of what a reviewer needs and plain `git diff`
+omits them. They are added with intent-to-add to a scratch copy of the
+index, which is deleted afterwards; the user's index is never written.
+
+The response is a file list (status, old path for a rename, line counts,
+binary flag), totals, and the unified patch. The patch is cut at 2 MiB and
+the list at 5,000 files, with `truncated` set; a client asks again per path.
+
+## Checkpoints (`checkpoint.rs`)
+
+A checkpoint is a commit no branch points at, held by a hidden ref,
+`refs/sgian/checkpoints/<scope>/<sequence>`. `<scope>` is derived from the
+working tree's path, so each worktree has its own series. Hidden refs do not
+appear in `git branch`, are not pushed by default, and keep their objects
+alive until deleted. A working tree keeps its latest 200.
+
+Capture builds the tree in a scratch index (`git add -A`: untracked files
+in, ignored files out) and commits it with `commit-tree`. The branch, the
+index and the files are untouched. An unchanged tree returns the latest
+checkpoint instead of a duplicate.
+
+Restore first captures the current state, so a restore can be undone by
+restoring that checkpoint. It then deletes files created since the target
+and restores the rest. The index is left alone and ignored files are never
+touched.
+
+Panes are checkpointed automatically at the start of each agent turn. For a
+chat-style agent pane that is just before a message is sent to it. For an
+agent running in an ordinary shell pane it is the `UserPromptSubmit` report
+from the agent's hook (`sgian ctl hook`), so it needs the hook installed.
+`auto_checkpoint` controls which panes: `worktrees` (default; panes started
+in their own directory), `all`, or `off`. A shell that has changed directory
+is followed, but never out of the worktree its pane was given.
+
+The capture is synchronous and best effort: outside a git repository, or on
+failure, the turn still goes ahead. Reading the working tree is limited to
+10 seconds, because a message or a hook is waiting on it. A capture that
+runs out of time is abandoned, the pane's ledger gets a `checkpoint.skipped`
+record with the reason, and the turn proceeds without a snapshot to return
+to. A checkpoint asked for explicitly has no limit.
+
+Removing a managed worktree deletes its checkpoints.
+
+## Permissions
+
+`worktree_list`, `git_diff` and `checkpoint_list` need the read scope; the
+rest need write. A hook report from a credential needs write already, so a
+read-only credential cannot cause a checkpoint.
+
+Every change is recorded in a ledger kept per repository, shared by all its
+worktrees. Its key is `git-` and 12 hex digits of the SHA-256 of the
+repository's common git directory; responses carry it as `ledger`, and
+`sgian ctl ledger <key>` reads it. The record types are `worktree.created`,
+`worktree.removed`, `checkpoint.created`, `checkpoint.restored` and
+`checkpoint.cleared`. When a pane was the target, or was closed by a forced
+removal, the same record also goes in that pane's ledger, which is what a
+project ledger gathers. The structured daemon log events remain.
+
+## Not built yet
+
+1. A diff pane and worktree controls in the macOS, Windows and web clients.
+2. Line comments on a diff, sent back to the pane's agent through the
+   existing lease and send path and recorded in the ledger.
+3. Commit, push and pull request creation, and feeding failing checks back
+   to an agent as quoted, untrusted text the user sees before it is sent.
+4. A per-project setup script after worktree creation, approved once by
+   content hash.

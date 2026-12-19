@@ -626,6 +626,70 @@ fn claude_reviewer_that_never_finishes_is_stopped_at_the_limit() {
     daemon.shutdown();
 }
 
+#[cfg(unix)]
+#[test]
+fn finished_claude_reviewer_stays_stopped_across_a_daemon_restart() {
+    let fake = install_fake_claude();
+    let workspace = tempfile::tempdir().expect("workspace");
+    let mut daemon =
+        TestDaemon::spawn_with_cwd(agent_test_config(&fake), workspace.path().to_path_buf());
+    let client = daemon.client();
+    let started = start_claude_consult(&client, "Is the parser right?");
+    let pane_id = started["pane_id"].as_str().unwrap().to_string();
+    let result = wait_consult(&client, started["consult_id"].as_str().unwrap());
+    assert_eq!(result["state"], json!("done"), "{result}");
+    await_pane_ended(&client, &pane_id);
+    let spawns = |log: &Path| {
+        fs::read_to_string(log)
+            .expect("driver log")
+            .lines()
+            .filter(|line| line.contains("--strict-mcp-config"))
+            .count()
+    };
+    assert_eq!(spawns(&fake.log), 1);
+
+    // A restart brings every pane back. The reviewer's CLI must not be
+    // started again to sit idle.
+    daemon.restart(agent_test_config(&fake));
+    let client = daemon.client();
+    let _: WorkspaceSnapshot = client
+        .request(DaemonRequest::BootstrapWorkspace)
+        .expect("bootstrap after restart");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        spawns(&fake.log),
+        1,
+        "the finished reviewer's CLI was started again on restart"
+    );
+    await_pane_ended(&client, &pane_id);
+
+    // A person's follow-up starts it, still restricted.
+    client
+        .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            message_id: None,
+            pane_id: pane_id.clone(),
+            text: "and the lexer?".to_string(),
+        })
+        .expect("follow-up");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while spawns(&fake.log) < 2 {
+        assert!(Instant::now() < deadline, "the follow-up started no CLI");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let invoked = fs::read_to_string(&fake.log).expect("driver log");
+    let argv = invoked
+        .lines()
+        .rfind(|line| line.contains("--strict-mcp-config"))
+        .expect("second argv");
+    assert!(argv.contains("--permission-mode plan"), "{argv}");
+    assert!(
+        argv.ends_with("--restricted --strict-mcp-config --tools Read,Glob,Grep"),
+        "{argv}"
+    );
+
+    daemon.shutdown();
+}
+
 #[derive(Default)]
 struct RecordingBackend {
     calls: RefCell<Vec<String>>,
