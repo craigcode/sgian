@@ -48,6 +48,11 @@ follow SemVer once the first public tag exists.
   `git` and `gh`. A push never forces and leaves the remote's default
   branch to you. A failed check's log is shown before it can be sent to an
   agent, quoted as the build's output.
+- A Review window in the macOS app (⌥⌘R): worktrees, the diff of each,
+  checkpoints, and comments on diff lines sent together to a pane you pick.
+  A chat agent gets them as a message, or in its draft while a turn runs; a
+  terminal gets them pasted at its prompt without Enter, and one that does
+  not take bracketed paste is refused.
 
 See [the design note](docs/design/worktrees-diff-checkpoints.md). The native
 macOS and Windows clients do not show worktrees, diffs or checkpoints yet.

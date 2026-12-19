@@ -3,7 +3,11 @@ import SwiftUI
 struct AgentChatView: View {
     @ObservedObject var model: WorkspaceModel
     let pane: Pane
-    @State private var draft = ""
+
+    /// Kept in the model, so review comments can wait here while a turn runs.
+    private var draft: Binding<String> {
+        Binding(get: { model.chatDrafts[pane.id] ?? "" }, set: { model.chatDrafts[pane.id] = $0 })
+    }
 
     private var chat: AgentChatState { model.chats[pane.id] ?? AgentChatState() }
 
@@ -54,7 +58,7 @@ struct AgentChatView: View {
 
     private var composer: some View {
         HStack(alignment: .bottom, spacing: 10) {
-            TextField("Message the agent…", text: $draft, axis: .vertical)
+            TextField("Message the agent…", text: draft, axis: .vertical)
                 .textFieldStyle(.plain)
                 .lineLimit(1...6)
                 .padding(.horizontal, 12)
@@ -77,7 +81,7 @@ struct AgentChatView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(chat.busy ? .red : .accentColor)
-            .disabled(!chat.busy && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(!chat.busy && draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .help(chat.busy ? "Interrupt agent" : "Send message")
             .accessibilityLabel(chat.busy ? "Interrupt agent" : "Send message")
         }
@@ -89,9 +93,9 @@ struct AgentChatView: View {
     }
 
     private func send() {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !chat.busy else { return }
-        draft = ""
+        draft.wrappedValue = ""
         model.sendAgentMessage(paneID: pane.id, text: text)
     }
 

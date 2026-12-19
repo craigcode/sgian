@@ -406,9 +406,11 @@ access were already level; the gaps are below, in build order.
   the diff, worktree controls, checkpoints, line comments sent to an agent
   pane, and commit, push and pull requests with a failed check's log sent
   to an agent after you have read it.
-- Open: the same panel in the native macOS and Windows clients; pull
-  requests on hosts other than GitHub; a hash-approved per-project setup
-  script.
+- Shipped in the macOS app: a Review window with worktrees, diffs,
+  checkpoints and line comments sent to an agent pane.
+- Open: the same panel in the native Windows client; commit, push and pull
+  requests in the macOS app; pull requests on hosts other than GitHub; a
+  hash-approved per-project setup script.
 
 **Phase 2: notifications and status.** Native macOS and Windows
 notifications on needs-input and done. Read the OSC 7501 program status
