@@ -36,6 +36,11 @@ follow SemVer once the first public tag exists.
   worktrees, diffs and checkpoints. A read-only served page can view them,
   including untracked files that are not ignored; changing anything needs
   `--allow-write`.
+- Line comments in the Review panel's diff. They are sent together to a
+  pane you pick, by default the first agent started in that worktree: a chat
+  agent gets one message (or a draft while its turn runs), and a terminal
+  gets them pasted at its prompt without Enter. A terminal that does not
+  take bracketed paste is refused, so a shell never runs the lines.
 - A Review window in the macOS app (⌥⌘R): worktrees, the diff of each,
   checkpoints, and comments on diff lines sent together to a pane you pick.
   A chat agent gets them as a message, or in its draft while a turn runs; a

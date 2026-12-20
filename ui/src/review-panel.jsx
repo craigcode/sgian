@@ -2,7 +2,15 @@
 // with the changed files and checkpoints, the selected file's diff beside it.
 
 import React, { useLayoutEffect, useRef, useState } from "react";
-import { REVIEW_SCOPES, checkpointScope, removalCost } from "./review.js";
+import {
+  REVIEW_SCOPES,
+  checkpointScope,
+  commentAnchor,
+  commentAt,
+  commentsFor,
+  removalCost,
+  sendTargets,
+} from "./review.js";
 
 // Lines drawn before "Show all": a generated file can run to tens of
 // thousands, and laying them all out stalls the page.
@@ -214,6 +222,165 @@ function Files({ review, actions, onShow }) {
   );
 }
 
+function paneLabel(pane, id) {
+  const name = pane?.title || id;
+  return pane?.kind === "agent" ? `${name} (agent)` : name;
+}
+
+function commentPlace(comment) {
+  return comment.side === "old"
+    ? `${comment.path}, removed line ${comment.line}`
+    : `${comment.path}:${comment.line}`;
+}
+
+function Comments({ state, review, actions, onShow }) {
+  const [chosen, setChosen] = useState(null);
+  const comments = commentsFor(review, review.target);
+  if (comments.length === 0) {
+    return (
+      <section aria-label="Comments">
+        <h3>Comments</h3>
+        <p className="review-empty">
+          Select + beside a line to comment on it, then send them to an agent together.
+        </p>
+      </section>
+    );
+  }
+  const { here, others, preferred } = sendTargets(
+    review.worktrees,
+    review.target,
+    state.panes,
+    state.activePaneId,
+  );
+  const paneId = [...here, ...others].includes(chosen) ? chosen : preferred;
+  const pane = paneId ? state.panes.get(paneId) : null;
+  const options = (ids) =>
+    ids.map((id) => (
+      <option key={id} value={id}>
+        {paneLabel(state.panes.get(id), id)}
+      </option>
+    ));
+  return (
+    <section aria-label="Comments">
+      <h3>
+        Comments
+        <span className="review-counts">{comments.length}</span>
+      </h3>
+      <ul className="review-list">
+        {comments.map((comment) => (
+          <li key={comment.id}>
+            <button
+              type="button"
+              className="review-item review-comment-item"
+              title="Show this line"
+              onClick={() => {
+                void actions.selectFile(comment.path);
+                onShow();
+              }}
+            >
+              <span className="review-path">{commentPlace(comment)}</span>
+              <span className="review-item-meta">{comment.body.trim().split("\n")[0]}</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+      {review.confirm?.kind === "clear-comments" ? (
+        <Confirm
+          question={`Delete ${comments.length === 1 ? "this comment" : `these ${comments.length} comments`} without sending?`}
+          action="Delete"
+          busy={false}
+          onConfirm={actions.clearComments}
+          onCancel={actions.cancelConfirm}
+        />
+      ) : (
+        <>
+          <div className="review-send">
+            <select
+              aria-label="Send comments to"
+              value={paneId ?? ""}
+              disabled={!paneId}
+              onChange={(event) => setChosen(event.target.value)}
+            >
+              {!paneId ? <option value="">No open panes</option> : null}
+              {here.length && others.length ? (
+                <>
+                  <optgroup label="Started here">{options(here)}</optgroup>
+                  <optgroup label="Other panes">{options(others)}</optgroup>
+                </>
+              ) : (
+                options([...here, ...others])
+              )}
+            </select>
+            <button
+              type="button"
+              className="review-button primary"
+              disabled={!paneId}
+              onClick={() => actions.sendComments(paneId)}
+            >
+              Send {comments.length === 1 ? "comment" : `${comments.length} comments`}
+            </button>
+            <button
+              type="button"
+              className="review-button"
+              onClick={() => actions.askConfirm("clear-comments", null)}
+            >
+              Clear…
+            </button>
+          </div>
+          {pane ? (
+            <p className="review-hint">
+              {pane.kind === "agent"
+                ? "Sent as one message. If the agent is busy, it waits in the pane's draft."
+                : "Pasted at the pane's prompt without pressing Enter, for you to read and send."}
+            </p>
+          ) : null}
+        </>
+      )}
+    </section>
+  );
+}
+
+function CommentEditor({ initial, onSave, onCancel }) {
+  const [text, setText] = useState(initial);
+  const ref = useRef(null);
+  useLayoutEffect(() => ref.current?.focus(), []);
+  return (
+    <div className="review-comment-editor">
+      <textarea
+        ref={ref}
+        aria-label="Comment for the agent"
+        placeholder="What should the agent change here?"
+        rows={3}
+        value={text}
+        onChange={(event) => setText(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            onCancel();
+          } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
+            onSave(text);
+          }
+        }}
+      />
+      <div className="review-row">
+        <button
+          type="button"
+          className="review-button primary"
+          disabled={!text.trim() && !initial}
+          onClick={() => onSave(text)}
+        >
+          {text.trim() || !initial ? "Save" : "Delete"}
+        </button>
+        <button type="button" className="review-button" onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function Checkpoints({ review, actions }) {
   const busy = Boolean(review.busy);
   const newestFirst = [...review.checkpoints].reverse();
@@ -275,8 +442,29 @@ function Checkpoints({ review, actions }) {
   );
 }
 
-function FileDiff({ review }) {
+function anchorName(anchor) {
+  return anchor.side === "old" ? `removed line ${anchor.line}` : `line ${anchor.line}`;
+}
+
+function FileDiff({ review, actions }) {
   const [showAllOf, setShowAllOf] = useState(null);
+  // The line whose comment is open for writing: { path, side, line }.
+  const [editing, setEditing] = useState(null);
+  // The line button to put focus back on once its editor closes.
+  const returnFocus = useRef(null);
+  const regionRef = useRef(null);
+  useLayoutEffect(() => {
+    if (editing || !returnFocus.current) return;
+    const label = returnFocus.current;
+    returnFocus.current = null;
+    Array.from(regionRef.current?.querySelectorAll("button") ?? [])
+      .find((button) => button.getAttribute("aria-label") === label)
+      ?.focus();
+  });
+  const closeEditor = (anchor) => {
+    returnFocus.current = `Comment on ${anchorName(anchor)}`;
+    setEditing(null);
+  };
   const path = review.selectedPath;
   const file = review.diff?.files?.find((entry) => entry.path === path);
   if (!file) {
@@ -300,19 +488,88 @@ function FileDiff({ review }) {
       ) : lines.length === 0 ? (
         <p className="review-empty">No text changes to show.</p>
       ) : (
-        <div className="review-diff" role="region" aria-label={`Changes to ${file.path}`} tabIndex={0}>
+        <div
+          ref={regionRef}
+          className="review-diff"
+          role="region"
+          aria-label={`Changes to ${file.path}`}
+          tabIndex={0}
+        >
           <table>
             <tbody>
-              {shown.map((line, index) => (
-                <tr key={index} data-line={line.type}>
-                  <td className="review-gutter">{line.oldLine}</td>
-                  <td className="review-gutter">{line.newLine}</td>
-                  <td className="review-code">
-                    {LINE_SIGNS[line.type] ?? ""}
-                    {line.text}
-                  </td>
-                </tr>
-              ))}
+              {shown.map((line, index) => {
+                const anchor = commentAnchor(line);
+                const comment = anchor
+                  ? review.comments.find(
+                      (entry) => entry.target === review.target && commentAt(entry, path, anchor),
+                    )
+                  : null;
+                const open = anchor && editing && commentAt({ ...editing }, path, anchor);
+                const finish = (body) => {
+                  actions.saveComment(path, anchor, line.text, body);
+                  closeEditor(anchor);
+                };
+                return (
+                  <React.Fragment key={index}>
+                    <tr data-line={line.type} data-commented={comment ? "" : undefined}>
+                      <td className="review-gutter review-comment-cell">
+                        {anchor ? (
+                          <button
+                            type="button"
+                            className="review-comment-add"
+                            aria-label={`Comment on ${anchorName(anchor)}`}
+                            title="Comment on this line"
+                            onClick={() => setEditing({ path, ...anchor })}
+                          >
+                            +
+                          </button>
+                        ) : null}
+                      </td>
+                      <td className="review-gutter">{line.oldLine}</td>
+                      <td className="review-gutter">{line.newLine}</td>
+                      <td className="review-code">
+                        {LINE_SIGNS[line.type] ?? ""}
+                        {line.text}
+                      </td>
+                    </tr>
+                    {open ? (
+                      <tr className="review-comment-row">
+                        <td colSpan={4}>
+                          <CommentEditor
+                            initial={comment?.body ?? ""}
+                            onSave={finish}
+                            onCancel={() => closeEditor(anchor)}
+                          />
+                        </td>
+                      </tr>
+                    ) : comment ? (
+                      <tr className="review-comment-row">
+                        <td colSpan={4}>
+                          <div className="review-comment">
+                            <p>{comment.body}</p>
+                            <button
+                              type="button"
+                              className="review-button"
+                              aria-label={`Edit the comment on ${anchorName(anchor)}`}
+                              onClick={() => setEditing({ path, ...anchor })}
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              className="review-button"
+                              aria-label={`Delete the comment on ${anchorName(anchor)}`}
+                              onClick={() => actions.deleteComment(comment.id)}
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ) : null}
+                  </React.Fragment>
+                );
+              })}
             </tbody>
           </table>
           {shown.length < lines.length ? (
@@ -348,7 +605,7 @@ export function ReviewPanel({ state, controller }) {
   const trapFocus = (event) => {
     if (event.key !== "Tab") return;
     const focusable = Array.from(
-      modalRef.current.querySelectorAll('button, input, select, [tabindex]:not([tabindex="-1"])'),
+      modalRef.current.querySelectorAll('button, input, select, textarea, [tabindex]:not([tabindex="-1"])'),
     ).filter((element) => !element.disabled);
     const first = focusable[0];
     const last = focusable.at(-1);
@@ -440,10 +697,11 @@ export function ReviewPanel({ state, controller }) {
           <div className="review-side">
             <Worktrees review={review} actions={actions} />
             <Files review={review} actions={actions} onShow={showDiff} />
+            <Comments state={state} review={review} actions={actions} onShow={showDiff} />
             <Checkpoints review={review} actions={actions} />
           </div>
           <div ref={mainRef} className="review-main">
-            <FileDiff review={review} />
+            <FileDiff review={review} actions={actions} />
           </div>
         </div>
       </div>

@@ -4,9 +4,12 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ReviewPanel } from "../ui/src/review-panel.jsx";
 import {
+  commentAnchor,
   createReviewController,
   createReviewState,
+  formatComments,
   parsePatch,
+  sendTargets,
   patchesByPath,
   removalCost,
 } from "../ui/src/review.js";
@@ -74,8 +77,18 @@ const FIX = {
   panes: ["pane-a"],
 };
 
-function harness({ worktrees = [WORKSPACE, FIX], overrides = {}, activePaneId = "pane-b" } = {}) {
-  const state = { review: createReviewState(), activePaneId };
+const PANES = new Map([
+  ["pane-a", { id: "pane-a", title: "fixer", kind: "agent" }],
+  ["pane-b", { id: "pane-b", title: "shell", kind: "terminal" }],
+]);
+
+function harness({
+  worktrees = [WORKSPACE, FIX],
+  overrides = {},
+  activePaneId = "pane-b",
+  deliver = vi.fn(() => "sent"),
+} = {}) {
+  const state = { review: createReviewState(), activePaneId, panes: PANES };
   const subscribers = new Set();
   const replies = {
     worktree_list: () => ({ worktrees }),
@@ -102,12 +115,15 @@ function harness({ worktrees = [WORKSPACE, FIX], overrides = {}, activePaneId = 
   const invoke = vi.fn(async (command, args) => replies[command](args));
   const startPaneIn = vi.fn(async () => {});
   const focusActiveSurface = vi.fn();
+  const focusPane = vi.fn();
   const review = createReviewController({
     state,
     invoke,
     notify: () => subscribers.forEach((fn) => fn()),
     startPaneIn,
     focusActiveSurface,
+    deliver,
+    focusPane,
   });
   function Host() {
     const [, bump] = React.useReducer((n) => n + 1, 0);
@@ -118,8 +134,127 @@ function harness({ worktrees = [WORKSPACE, FIX], overrides = {}, activePaneId = 
     return state.review.open ? <ReviewPanel state={state} controller={{ review }} /> : null;
   }
   const calls = (command) => invoke.mock.calls.filter(([name]) => name === command).map(([, args]) => args);
-  return { state, review, invoke, startPaneIn, calls, Host };
+  return { state, review, invoke, startPaneIn, deliver, focusPane, calls, Host };
 }
+
+describe("line comments", () => {
+  const comment = (over) => ({
+    id: "c",
+    target: null,
+    path: "src/a.js",
+    side: "new",
+    line: 2,
+    code: "++ y",
+    body: "Why?",
+    ...over,
+  });
+
+  it("anchors removed lines by their old number and the rest by their new one", () => {
+    expect(commentAnchor({ type: "del", oldLine: 7, newLine: null })).toEqual({ side: "old", line: 7 });
+    expect(commentAnchor({ type: "add", oldLine: null, newLine: 3 })).toEqual({ side: "new", line: 3 });
+    expect(commentAnchor({ type: "context", oldLine: 4, newLine: 5 })).toEqual({ side: "new", line: 5 });
+    expect(commentAnchor({ type: "hunk" })).toBeNull();
+    expect(commentAnchor({ type: "meta" })).toBeNull();
+  });
+
+  it("writes one message, in file and line order, quoting each line", () => {
+    const text = formatComments(
+      [
+        comment({ path: "z.js", line: 1, code: "x".repeat(250), body: "Shorter.\nMuch shorter." }),
+        comment({ side: "old", line: 9, code: "gone()", body: "  Keep this.  " }),
+        comment(),
+      ],
+      "fix",
+    );
+    expect(text).toBe(
+      [
+        "I reviewed the changes in worktree fix and left 3 comments. Please address each one, then tell me what you changed.",
+        "",
+        "1. src/a.js:2",
+        "   > ++ y",
+        "   Why?",
+        "",
+        "2. src/a.js, removed line 9",
+        "   > gone()",
+        "   Keep this.",
+        "",
+        "3. z.js:1",
+        `   > ${"x".repeat(200)}…`,
+        "   Shorter.",
+        "   Much shorter.",
+      ].join("\n"),
+    );
+    expect(formatComments([comment()], null)).toMatch(/^I reviewed the changes in this workspace and left a comment\./);
+  });
+
+  it("offers the panes started in the worktree first, an agent by default", () => {
+    const panes = new Map([
+      ["p1", { kind: "terminal" }],
+      ["p2", { kind: "agent" }],
+      ["p3", { kind: "terminal" }],
+    ]);
+    const worktrees = [
+      { managed: false, panes: ["p1", "p2", "p3"] },
+      { managed: true, name: "fix", panes: ["p2", "gone"] },
+    ];
+    expect(sendTargets(worktrees, "fix", panes, "p1")).toEqual({ here: ["p2"], others: ["p1", "p3"], preferred: "p2" });
+    // A pane in a managed worktree is not the workspace's own.
+    expect(sendTargets(worktrees, null, panes, "p3")).toEqual({ here: ["p1", "p3"], others: ["p2"], preferred: "p1" });
+    expect(sendTargets(worktrees, "other", panes, "p3").preferred).toBe("p3");
+    expect(sendTargets([], null, new Map(), null)).toEqual({ here: [], others: [], preferred: null });
+  });
+
+  it("keeps one comment per line, per worktree, and empties remove it", async () => {
+    const { state, review } = harness({ activePaneId: "pane-a" });
+    await review.open();
+    const anchor = { side: "new", line: 2 };
+    review.saveComment("src/a.js", anchor, "++ y", "first");
+    review.saveComment("src/a.js", anchor, "++ y", "second");
+    expect(state.review.comments).toMatchObject([{ target: "fix", body: "second", code: "++ y" }]);
+    await review.setTarget(null);
+    review.saveComment("src/a.js", anchor, "++ y", "elsewhere");
+    expect(state.review.comments).toHaveLength(2);
+    review.saveComment("src/a.js", anchor, "++ y", "   ");
+    expect(state.review.comments).toMatchObject([{ target: "fix" }]);
+    review.saveComment("src/a.js", anchor, "++ y", "again");
+    review.clearComments();
+    expect(state.review.comments).toMatchObject([{ target: "fix" }]);
+  });
+
+  it("drops comments on a worktree that is gone", async () => {
+    let worktrees = [WORKSPACE, FIX];
+    const { state, review } = harness({ activePaneId: "pane-a", overrides: { worktree_list: () => ({ worktrees }) } });
+    await review.open();
+    review.saveComment("src/a.js", { side: "new", line: 2 }, "++ y", "note");
+    worktrees = [WORKSPACE];
+    await review.refresh();
+    expect(state.review.comments).toEqual([]);
+  });
+
+  it("sends the worktree's comments to a pane and lands there", async () => {
+    const { state, review, deliver, focusPane } = harness({ activePaneId: "pane-a" });
+    await review.open();
+    review.saveComment("src/a.js", { side: "new", line: 2 }, "++ y", "Why?");
+    expect(review.sendComments("pane-a")).toBe(true);
+    expect(deliver).toHaveBeenCalledWith("pane-a", expect.stringContaining("1. src/a.js:2\n   > ++ y\n   Why?"));
+    expect(focusPane).toHaveBeenCalledWith("pane-a");
+    expect(state.review.open).toBe(false);
+    expect(state.review.comments).toEqual([]);
+  });
+
+  it("keeps the comments and says why when they cannot be delivered", async () => {
+    const deliver = vi.fn(() => {
+      throw new Error("That pane has closed.");
+    });
+    const { state, review } = harness({ deliver });
+    await review.open();
+    review.saveComment("src/a.js", { side: "old", line: 2 }, "-- x", "Keep");
+    expect(review.sendComments("pane-b")).toBe(false);
+    expect(state.review.open).toBe(true);
+    expect(state.review.error).toBe("That pane has closed.");
+    expect(state.review.comments).toHaveLength(1);
+  });
+});
 
 describe("review controller", () => {
   it("opens on the active pane's worktree, or the workspace", async () => {
@@ -286,6 +421,52 @@ describe("ReviewPanel", () => {
     expect(screen.getByRole("status").textContent).toContain("restore checkpoint 2");
     // The confirmation that held focus is gone; the keyboard stays inside.
     expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(true);
+  });
+
+  it("writes, edits and sends a comment on a line", async () => {
+    const { user, deliver } = await openPanel({ activePaneId: "pane-a" });
+    await user.click(screen.getByRole("button", { name: "Comment on removed line 2" }));
+    const box = screen.getByRole("textbox", { name: "Comment for the agent" });
+    expect(document.activeElement).toBe(box);
+    await user.type(box, "Bring this back");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("textbox", { name: "Comment for the agent" })).toBeNull();
+    expect(document.activeElement.getAttribute("aria-label")).toBe("Comment on removed line 2");
+    expect(screen.getByRole("dialog")).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "Comment on removed line 2" }));
+    await user.type(screen.getByRole("textbox", { name: "Comment for the agent" }), "Bring this back{Control>}{Enter}{/Control}");
+    expect(screen.getByText("Bring this back", { selector: ".review-comment p" })).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "Edit the comment on removed line 2" }));
+    const editing = screen.getByRole("textbox", { name: "Comment for the agent" });
+    await user.clear(editing);
+    await user.type(editing, "Restore it");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    const comments = screen.getByRole("region", { name: "Comments" });
+    expect(within(comments).getByText("src/a.js, removed line 2")).toBeTruthy();
+    const picker = within(comments).getByRole("combobox", { name: "Send comments to" });
+    // The agent started in this worktree comes first.
+    expect(picker.value).toBe("pane-a");
+    expect(within(comments).getByText(/Sent as one message/)).toBeTruthy();
+    await user.selectOptions(picker, "pane-b");
+    expect(within(comments).getByText(/without pressing Enter/)).toBeTruthy();
+    await user.click(within(comments).getByRole("button", { name: "Send comment" }));
+    expect(deliver).toHaveBeenCalledWith("pane-b", expect.stringContaining("removed line 2\n   > -- x\n   Restore it"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("deletes comments without sending only after a second click", async () => {
+    const { user, state } = await openPanel();
+    await user.click(screen.getByRole("button", { name: "Comment on line 2" }));
+    await user.type(screen.getByRole("textbox", { name: "Comment for the agent" }), "x");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.click(screen.getByRole("button", { name: "Clear…" }));
+    expect(state.review.comments).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    expect(state.review.comments).toEqual([]);
+    expect(screen.getByText(/Select \+ beside a line/)).toBeTruthy();
   });
 
   it("says what removing a worktree costs, and compares against a checkpoint", async () => {
