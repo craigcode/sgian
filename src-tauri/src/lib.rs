@@ -1273,6 +1273,21 @@ pub struct GitTarget {
     pub repo: Option<String>,
 }
 
+/// How long a client waits for a request's answer. Most answer at once; a
+/// commit runs the repository's hooks, a push talks to the remote, and `gh`
+/// talks to GitHub, so those get as long as the daemon gives them.
+pub(crate) fn client_timeout(request: &DaemonRequest) -> Duration {
+    const MARGIN: Duration = Duration::from_secs(30);
+    match request {
+        DaemonRequest::GitCommit { .. } => ship::COMMIT_TIMEOUT + MARGIN,
+        DaemonRequest::GitPush { .. } => ship::PUSH_TIMEOUT + MARGIN,
+        DaemonRequest::PrStatus { .. }
+        | DaemonRequest::PrCreate { .. }
+        | DaemonRequest::PrCheckLog { .. } => ship::GH_TIMEOUT + MARGIN,
+        _ => daemon_client::CLIENT_READ_TIMEOUT,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum DaemonRequest {
@@ -1529,6 +1544,55 @@ enum DaemonRequest {
     CheckpointClear {
         #[serde(default)]
         target: GitTarget,
+    },
+    /// Where a working tree's branch stands against its remote (`ship.rs`):
+    /// upstream, ahead/behind, the base a pull request would go into, the
+    /// commits since that base, and why a push would be refused.
+    GitBranchStatus {
+        #[serde(default)]
+        target: GitTarget,
+    },
+    /// Commit a working tree with the user's git and hooks: every change
+    /// (untracked in, ignored out), or only what is staged with `staged_only`.
+    GitCommit {
+        #[serde(default)]
+        target: GitTarget,
+        message: String,
+        #[serde(default)]
+        staged_only: bool,
+    },
+    /// Push the checked-out branch to the same name on its remote, setting
+    /// the upstream on a first push. Never forced; never the remote's
+    /// default branch.
+    GitPush {
+        #[serde(default)]
+        target: GitTarget,
+    },
+    /// The checked-out branch's pull request and its checks, through the
+    /// user's `gh`. `pull_request` is null when the branch has none.
+    PrStatus {
+        #[serde(default)]
+        target: GitTarget,
+    },
+    /// Open a pull request from the pushed branch. `base` defaults to the
+    /// branch the worktree was cut from.
+    PrCreate {
+        #[serde(default)]
+        target: GitTarget,
+        title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        #[serde(default)]
+        draft: bool,
+    },
+    /// The end of a failed GitHub Actions job's log, for a person to read
+    /// before any of it goes to an agent.
+    PrCheckLog {
+        #[serde(default)]
+        target: GitTarget,
+        job_id: u64,
     },
     /// (M6) Issue a per-client credential: the token is returned once.
     IdentityIssue {
@@ -2473,6 +2537,7 @@ mod git;
 mod gitdiff;
 mod notes;
 mod probe;
+mod ship;
 mod worktree;
 mod worktree_setup;
 use probe::*;
@@ -4050,6 +4115,98 @@ impl DaemonServer {
         Ok(json!(gitdiff::run(&dir, &plan, &options)?))
     }
 
+    fn handle_git_commit(
+        &self,
+        target: &GitTarget,
+        message: &str,
+        staged_only: bool,
+    ) -> Result<Value, String> {
+        let dir = self.resolve_git_target(target)?;
+        let committed = ship::commit(&dir, message, !staged_only)?;
+        tracing::info!(
+            workspace_key = %self.workspace_key,
+            event = "git_commit",
+            root = %committed.root,
+            commit = %committed.commit,
+            "working tree committed"
+        );
+        let ledger = self.ledger_git(
+            &dir,
+            target.pane_id.as_deref(),
+            "git.committed",
+            json!({
+                "root": committed.root,
+                "commit": committed.commit,
+                "branch": committed.branch,
+                "subject": committed.subject,
+                "files": committed.files,
+            }),
+        );
+        let mut committed = json!(committed);
+        committed["ledger"] = json!(ledger);
+        Ok(committed)
+    }
+
+    fn handle_git_push(&self, target: &GitTarget) -> Result<Value, String> {
+        let dir = self.resolve_git_target(target)?;
+        let pushed = ship::push(&dir)?;
+        tracing::info!(
+            workspace_key = %self.workspace_key,
+            event = "git_push",
+            root = %pushed.root,
+            branch = %pushed.branch,
+            remote = %pushed.remote,
+            "branch pushed"
+        );
+        let ledger = self.ledger_git(
+            &dir,
+            target.pane_id.as_deref(),
+            "git.pushed",
+            json!({
+                "root": pushed.root,
+                "branch": pushed.branch,
+                "remote": pushed.remote,
+                "commit": pushed.commit,
+                "set_upstream": pushed.set_upstream,
+            }),
+        );
+        let mut pushed = json!(pushed);
+        pushed["ledger"] = json!(ledger);
+        Ok(pushed)
+    }
+
+    fn handle_pr_create(
+        &self,
+        target: &GitTarget,
+        title: &str,
+        body: &str,
+        base: Option<&str>,
+        draft: bool,
+    ) -> Result<Value, String> {
+        let dir = self.resolve_git_target(target)?;
+        let (status, url) = ship::create_pull_request(&dir, title, body, base, draft)?;
+        tracing::info!(
+            workspace_key = %self.workspace_key,
+            event = "pr_create",
+            root = %status.root,
+            url = %url,
+            "pull request opened"
+        );
+        let ledger = self.ledger_git(
+            &dir,
+            target.pane_id.as_deref(),
+            "pr.created",
+            json!({
+                "root": status.root,
+                "branch": status.branch,
+                "base": base.map(str::to_string).or(status.pr_base.clone()),
+                "url": url,
+                "draft": draft,
+            }),
+        );
+        Ok(json!({ "url": url, "branch": status.branch, "ledger": ledger }))
+    }
+
     /// Checkpoint an agent pane's working tree before a message is sent to
     /// it, when `auto_checkpoint` covers the pane. Best effort: a pane
     /// outside a git repository, or a failed capture, never blocks the send.
@@ -5057,6 +5214,31 @@ impl DaemonServer {
                     ),
                 };
                 Ok(json!({ "cleared": cleared, "ledger": ledger }))
+            }
+            DaemonRequest::GitBranchStatus { target } => {
+                Ok(json!(ship::status(&self.resolve_git_target(&target)?)?))
+            }
+            DaemonRequest::GitCommit {
+                target,
+                message,
+                staged_only,
+            } => self.handle_git_commit(&target, &message, staged_only),
+            DaemonRequest::GitPush { target } => self.handle_git_push(&target),
+            DaemonRequest::PrStatus { target } => {
+                let (status, pull_request) =
+                    ship::pull_request(&self.resolve_git_target(&target)?)?;
+                Ok(json!({ "branch": status, "pull_request": pull_request }))
+            }
+            DaemonRequest::PrCreate {
+                target,
+                title,
+                body,
+                base,
+                draft,
+            } => self.handle_pr_create(&target, &title, &body, base.as_deref(), draft),
+            DaemonRequest::PrCheckLog { target, job_id } => {
+                let (_, log) = ship::check_log(&self.resolve_git_target(&target)?, job_id)?;
+                Ok(json!(log))
             }
             DaemonRequest::AgentStatus { pid, payload } => {
                 Ok(self.handle_agent_status(pid, &payload, None))
@@ -8263,7 +8445,10 @@ fn project_notes(name: String, state: State<'_, AppState>) -> Result<Value, Stri
 /// `frontend_command`, which does the mapping.
 fn review_request(command: &str, args: Value, state: &AppState) -> Result<Value, String> {
     match serve_http::frontend_command(command, &args, "")? {
-        serve_http::FrontendCall::Request(request) => state.client()?.request(request),
+        serve_http::FrontendCall::Request(request) => {
+            let timeout = client_timeout(&request);
+            state.client()?.request_with_timeout(request, Some(timeout))
+        }
         _ => Err(format!("{command} is not a daemon request")),
     }
 }
@@ -8361,6 +8546,104 @@ fn checkpoint_restore(
     review_request(
         "checkpoint_restore",
         json!({ "paneId": pane_id, "worktree": worktree, "id": id }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn git_branch_status(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "git_branch_status",
+        json!({ "paneId": pane_id, "worktree": worktree }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn git_commit(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    message: String,
+    staged_only: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "git_commit",
+        json!({
+            "paneId": pane_id,
+            "worktree": worktree,
+            "message": message,
+            "stagedOnly": staged_only.unwrap_or(false),
+        }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn git_push(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "git_push",
+        json!({ "paneId": pane_id, "worktree": worktree }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn pr_status(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "pr_status",
+        json!({ "paneId": pane_id, "worktree": worktree }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+fn pr_create(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    title: String,
+    body: Option<String>,
+    base: Option<String>,
+    draft: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "pr_create",
+        json!({
+            "paneId": pane_id,
+            "worktree": worktree,
+            "title": title,
+            "body": body,
+            "base": base,
+            "draft": draft.unwrap_or(false),
+        }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn pr_check_log(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    job_id: u64,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "pr_check_log",
+        json!({ "paneId": pane_id, "worktree": worktree, "jobId": job_id }),
         &state,
     )
 }
@@ -8638,6 +8921,12 @@ pub fn run() {
             checkpoint_list,
             checkpoint_create,
             checkpoint_restore,
+            git_branch_status,
+            git_commit,
+            git_push,
+            pr_status,
+            pr_create,
+            pr_check_log,
             install_update,
             ui_smoke_enabled,
             complete_ui_smoke

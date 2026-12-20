@@ -265,12 +265,19 @@ is persisted with the workspace, and the pane's environment gains
 | `checkpoint_list` | read | optional `target` | `root` and `checkpoints`, oldest first |
 | `checkpoint_restore` | write | `id` (a number, or `latest`), optional `target` | `restored`, `undo` (the checkpoint taken just before), and the `removed` paths |
 | `checkpoint_clear` | write | optional `target` | `cleared`: how many were deleted |
+| `git_branch_status` | read | optional `target` | `root`, `branch` (null when detached), `head`, `dirty`, `remote`, `remote_repo`, `upstream`, `ahead`, `behind`, `default_branch`, `pr_base`, `commits` (`commit`, `subject`; newest first, at most 50) and `push_blocked` (why a push would be refused, or null) |
+| `git_commit` | write | `message`, optional `target`, `staged_only` | `root`, `commit`, `branch`, `subject`, `files` |
+| `git_push` | write | optional `target` | `root`, `branch`, `remote`, `commit`, `set_upstream` |
+| `pr_status` | read | optional `target` | `branch` (as `git_branch_status`) and `pull_request`: null, or `number`, `url`, `title`, `state`, `draft`, `base`, `head`, `checks` (`name`, `workflow`, `state`, `url`, `job_id`) |
+| `pr_create` | write | `title`, optional `target`, `body`, `base`, `draft` | `url`, `branch` |
+| `pr_check_log` | write | `job_id`, optional `target` | `job_id`, `text`, `truncated` |
 
 The write requests also return `ledger`, the key of the repository's ledger
 (`git-<12 hex>`), where each change is recorded as `worktree.created`,
 `worktree.removed`, `worktree.setup_approved`, `worktree.setup_started`,
-`checkpoint.created`, `checkpoint.restored` or
-`checkpoint.cleared`; read it with `pane_ledger`. `worktree_list` returns
+`checkpoint.created`, `checkpoint.restored` or `checkpoint.cleared`,
+`git.committed`, `git.pushed` or `pr.created`; read it with `pane_ledger`.
+`worktree_list` returns
 the key too. A change made through a pane is also in that pane's ledger.
 
 `repo` is a directory relative to the workspace (or absolute); the workspace

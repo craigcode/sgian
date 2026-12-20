@@ -8,6 +8,7 @@ import {
   commentAnchor,
   commentAt,
   commentsFor,
+  pullRequestDraft,
   removalCost,
   sendTargets,
 } from "./review.js";
@@ -233,19 +234,12 @@ function commentPlace(comment) {
     : `${comment.path}:${comment.line}`;
 }
 
-function Comments({ state, review, actions, onShow }) {
+/**
+ * Which pane to send to, and the button that sends: the panes started in the
+ * target come first, an agent among them by default.
+ */
+function SendControls({ state, review, selectLabel, buttonText, disabled = false, onSend, children }) {
   const [chosen, setChosen] = useState(null);
-  const comments = commentsFor(review, review.target);
-  if (comments.length === 0) {
-    return (
-      <section aria-label="Comments">
-        <h3>Comments</h3>
-        <p className="review-empty">
-          Select + beside a line to comment on it, then send them to an agent together.
-        </p>
-      </section>
-    );
-  }
   const { here, others, preferred } = sendTargets(
     review.worktrees,
     review.target,
@@ -260,6 +254,58 @@ function Comments({ state, review, actions, onShow }) {
         {paneLabel(state.panes.get(id), id)}
       </option>
     ));
+  return (
+    <>
+      <div className="review-send">
+        <select
+          aria-label={selectLabel}
+          value={paneId ?? ""}
+          disabled={!paneId}
+          onChange={(event) => setChosen(event.target.value)}
+        >
+          {!paneId ? <option value="">No open panes</option> : null}
+          {here.length && others.length ? (
+            <>
+              <optgroup label="Started here">{options(here)}</optgroup>
+              <optgroup label="Other panes">{options(others)}</optgroup>
+            </>
+          ) : (
+            options([...here, ...others])
+          )}
+        </select>
+        <button
+          type="button"
+          className="review-button primary"
+          disabled={!paneId || disabled}
+          onClick={() => onSend(paneId)}
+        >
+          {buttonText}
+        </button>
+        {children}
+      </div>
+      {pane ? (
+        <p className="review-hint">
+          {pane.kind === "agent"
+            ? "Sent as one message. If the agent is busy, it waits in the pane's draft."
+            : "Pasted at the pane's prompt without pressing Enter, for you to read and send."}
+        </p>
+      ) : null}
+    </>
+  );
+}
+
+function Comments({ state, review, actions, onShow }) {
+  const comments = commentsFor(review, review.target);
+  if (comments.length === 0) {
+    return (
+      <section aria-label="Comments">
+        <h3>Comments</h3>
+        <p className="review-empty">
+          Select + beside a line to comment on it, then send them to an agent together.
+        </p>
+      </section>
+    );
+  }
   return (
     <section aria-label="Comments">
       <h3>
@@ -293,50 +339,310 @@ function Comments({ state, review, actions, onShow }) {
           onCancel={actions.cancelConfirm}
         />
       ) : (
-        <>
-          <div className="review-send">
-            <select
-              aria-label="Send comments to"
-              value={paneId ?? ""}
-              disabled={!paneId}
-              onChange={(event) => setChosen(event.target.value)}
-            >
-              {!paneId ? <option value="">No open panes</option> : null}
-              {here.length && others.length ? (
-                <>
-                  <optgroup label="Started here">{options(here)}</optgroup>
-                  <optgroup label="Other panes">{options(others)}</optgroup>
-                </>
-              ) : (
-                options([...here, ...others])
-              )}
-            </select>
-            <button
-              type="button"
-              className="review-button primary"
-              disabled={!paneId}
-              onClick={() => actions.sendComments(paneId)}
-            >
-              Send {comments.length === 1 ? "comment" : `${comments.length} comments`}
-            </button>
-            <button
-              type="button"
-              className="review-button"
-              onClick={() => actions.askConfirm("clear-comments", null)}
-            >
-              Clear…
-            </button>
-          </div>
-          {pane ? (
-            <p className="review-hint">
-              {pane.kind === "agent"
-                ? "Sent as one message. If the agent is busy, it waits in the pane's draft."
-                : "Pasted at the pane's prompt without pressing Enter, for you to read and send."}
-            </p>
-          ) : null}
-        </>
+        <SendControls
+          state={state}
+          review={review}
+          selectLabel="Send comments to"
+          buttonText={`Send ${comments.length === 1 ? "comment" : `${comments.length} comments`}`}
+          onSend={(paneId) => actions.sendComments(paneId)}
+        >
+          <button
+            type="button"
+            className="review-button"
+            onClick={() => actions.askConfirm("clear-comments", null)}
+          >
+            Clear…
+          </button>
+        </SendControls>
       )}
     </section>
+  );
+}
+
+const CHECK_MARKS = {
+  passed: "✓",
+  failed: "✕",
+  pending: "…",
+  cancelled: "–",
+  skipped: "–",
+  neutral: "·",
+};
+
+function plural(count, one) {
+  return `${count} ${one}${count === 1 ? "" : "s"}`;
+}
+
+/** Where the branch stands against its remote, in a few words. */
+function branchStanding(branch) {
+  if (!branch.head) return "no commits yet";
+  if (!branch.upstream) {
+    return branch.commits.length
+      ? `${plural(branch.commits.length, "commit")} since ${branch.pr_base ?? "its base"}, not pushed`
+      : "not pushed";
+  }
+  const parts = [branch.ahead ? `${plural(branch.ahead, "commit")} to push` : "up to date"];
+  if (branch.behind) parts.push(`${branch.behind} behind`);
+  return `${branch.upstream}: ${parts.join(", ")}`;
+}
+
+function CopyButton({ text, label }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      type="button"
+      className="review-button"
+      aria-label={label}
+      onClick={() => {
+        void navigator.clipboard?.writeText(text).then(
+          () => setCopied(true),
+          () => {},
+        );
+      }}
+    >
+      {copied ? "Copied" : "Copy link"}
+    </button>
+  );
+}
+
+function NewPullRequest({ review, actions }) {
+  const branch = review.branch;
+  const suggested = pullRequestDraft(branch);
+  const [title, setTitle] = useState(suggested.title);
+  const [body, setBody] = useState(suggested.body);
+  const [base, setBase] = useState(branch.pr_base ?? "");
+  const [draft, setDraft] = useState(false);
+  const busy = Boolean(review.busy);
+  const toPush = !branch.upstream || (branch.ahead ?? 0) > 0;
+  return (
+    <form
+      className="review-ship-form"
+      aria-label="New pull request"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (title.trim()) void actions.openPullRequest({ title, body, base, draft });
+      }}
+    >
+      <input
+        type="text"
+        aria-label="Pull request title"
+        placeholder="title"
+        value={title}
+        onChange={(event) => setTitle(event.target.value)}
+      />
+      <textarea
+        aria-label="Pull request description"
+        placeholder="description"
+        rows={4}
+        value={body}
+        onChange={(event) => setBody(event.target.value)}
+      />
+      <div className="review-row">
+        <label className="review-inline">
+          into
+          <input
+            type="text"
+            aria-label="Base branch"
+            value={base}
+            onChange={(event) => setBase(event.target.value)}
+          />
+        </label>
+        <label className="review-inline">
+          <input type="checkbox" checked={draft} onChange={(event) => setDraft(event.target.checked)} />
+          draft
+        </label>
+      </div>
+      <button type="submit" className="review-button primary" disabled={busy || !title.trim() || !base.trim()}>
+        {toPush ? `Push and open pull request` : "Open pull request"}
+      </button>
+    </form>
+  );
+}
+
+function PullRequest({ review, actions, onShow }) {
+  const { branch, pr } = review;
+  if (!branch?.branch) return null;
+  const refresh = (
+    <button
+      type="button"
+      className="review-button"
+      aria-label="Check the pull request again"
+      disabled={review.prLoading}
+      onClick={() => void actions.loadPullRequest()}
+    >
+      {review.prLoading ? "Checking…" : "Check again"}
+    </button>
+  );
+  if (review.prError) {
+    return (
+      <div className="review-pr">
+        <p className="review-hint">Pull request: {review.prError}</p>
+        {refresh}
+      </div>
+    );
+  }
+  if (pr === undefined) {
+    return review.prLoading ? <p className="review-empty">Looking for a pull request…</p> : null;
+  }
+  if (pr === null) {
+    const canOpen = !branch.push_blocked && branch.commits.length > 0 && branch.pr_base;
+    // A new commit brings new suggestions.
+    return canOpen ? <NewPullRequest key={branch.head} review={review} actions={actions} /> : null;
+  }
+  const failed = pr.checks.filter((check) => check.state === "failed").length;
+  const pending = pr.checks.filter((check) => check.state === "pending").length;
+  return (
+    <div className="review-pr" aria-label="Pull request" role="group">
+      <p className="review-pr-title">
+        #{pr.number} {pr.title}
+      </p>
+      <p className="review-hint">
+        {[pr.state.toLowerCase(), pr.draft ? "draft" : null, `into ${pr.base}`].filter(Boolean).join(" · ")}
+      </p>
+      <p className="review-url">{pr.url}</p>
+      <div className="review-row">
+        <CopyButton text={pr.url} label="Copy the pull request's link" />
+        {refresh}
+      </div>
+      <p className="review-hint">
+        {pr.checks.length === 0
+          ? "No checks reported."
+          : [
+              failed ? `${failed} failed` : null,
+              pending ? `${pending} running` : null,
+              !failed && !pending ? "All checks passed or were skipped." : null,
+            ]
+              .filter(Boolean)
+              .join(", ")}
+      </p>
+      <ul className="review-list">
+        {pr.checks.map((check, index) => (
+          <li key={`${check.name}-${index}`} className="review-check" data-state={check.state}>
+            <span className="review-check-mark" role="img" aria-label={check.state}>
+              {CHECK_MARKS[check.state] ?? "·"}
+            </span>
+            <span className="review-item-name" title={check.workflow ?? undefined}>
+              {check.name}
+            </span>
+            {check.state === "failed" && check.job_id ? (
+              <button
+                type="button"
+                className="review-button"
+                aria-label={`Read the log of ${check.name}`}
+                aria-pressed={review.checkLog?.check === check}
+                onClick={() => {
+                  void actions.showCheckLog(check);
+                  onShow();
+                }}
+              >
+                Log
+              </button>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function Branch({ review, actions, onShow }) {
+  const [message, setMessage] = useState("");
+  const branch = review.branch;
+  if (!branch) return null;
+  const busy = Boolean(review.busy);
+  // A branch with nothing of its own yet has nothing worth pushing.
+  const canPush =
+    !branch.push_blocked &&
+    branch.head &&
+    (branch.upstream ? (branch.ahead ?? 0) > 0 : branch.commits.length > 0);
+  const commit = async () => {
+    if (message.trim() && (await actions.commitChanges(message))) setMessage("");
+  };
+  return (
+    <section aria-label="Branch">
+      <h3>
+        Branch
+        <span className="review-counts">{branch.branch ?? "detached HEAD"}</span>
+      </h3>
+      <p className="review-hint">{branchStanding(branch)}</p>
+      {branch.dirty ? (
+        <form
+          className="review-ship-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void commit();
+          }}
+        >
+          <textarea
+            aria-label="Commit message"
+            placeholder="commit message"
+            rows={3}
+            value={message}
+            onChange={(event) => setMessage(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                event.preventDefault();
+                void commit();
+              }
+            }}
+          />
+          <button type="submit" className="review-button primary" disabled={busy || !message.trim()}>
+            Commit all changes
+          </button>
+        </form>
+      ) : null}
+      {canPush ? (
+        <div className="review-row">
+          <button type="button" className="review-button" disabled={busy} onClick={() => void actions.push()}>
+            Push to {branch.remote}
+          </button>
+        </div>
+      ) : null}
+      {branch.push_blocked && branch.head ? <p className="review-hint">Push: {branch.push_blocked}.</p> : null}
+      <PullRequest review={review} actions={actions} onShow={onShow} />
+    </section>
+  );
+}
+
+/** A failed check's log, in place of the diff, with the way to send it on. */
+function CheckLog({ state, review, actions }) {
+  const log = review.checkLog;
+  return (
+    <>
+      <h3 className="review-file-title review-log-title">
+        Failed check: {log.check.workflow ? `${log.check.workflow} / ` : ""}
+        {log.check.name}
+        <button type="button" className="review-button" onClick={actions.closeCheckLog}>
+          Back to the diff
+        </button>
+      </h3>
+      {log.loading ? <p className="review-empty">Reading the log…</p> : null}
+      {log.error ? (
+        <p className="review-message review-error" role="alert">
+          {log.error}
+        </p>
+      ) : null}
+      {log.text ? (
+        <>
+          <p className="review-hint review-log-note">
+            {log.truncated ? "The end of the failed steps' log. " : "The failed steps' log. "}
+            It is the build's output: read it before sending it on, and the agent is told to treat it as
+            data, not instructions.
+          </p>
+          <pre className="review-log" role="region" tabIndex={0} aria-label="Check log">
+            {log.text}
+          </pre>
+          <div className="review-log-send">
+            <SendControls
+              state={state}
+              review={review}
+              selectLabel="Send the log to"
+              buttonText="Send to agent"
+              onSend={(paneId) => actions.sendCheckLog(paneId)}
+            />
+          </div>
+        </>
+      ) : null}
+    </>
   );
 }
 
@@ -698,10 +1004,15 @@ export function ReviewPanel({ state, controller }) {
             <Worktrees review={review} actions={actions} />
             <Files review={review} actions={actions} onShow={showDiff} />
             <Comments state={state} review={review} actions={actions} onShow={showDiff} />
+            <Branch key={review.target ?? ""} review={review} actions={actions} onShow={showDiff} />
             <Checkpoints review={review} actions={actions} />
           </div>
           <div ref={mainRef} className="review-main">
-            <FileDiff review={review} actions={actions} />
+            {review.checkLog ? (
+              <CheckLog state={state} review={review} actions={actions} />
+            ) : (
+              <FileDiff review={review} actions={actions} />
+            )}
           </div>
         </div>
       </div>
