@@ -319,8 +319,16 @@ every reviewer.
    session listed it with its description without reading the file. The
    install now writes it there. Antigravity's documentation was not
    consulted for that path, and no environment variable is known to move
-   it, so the install always uses the home directory. Not checked: whether
-   the skill changes how Antigravity words a question.
+   it, so the install always uses the home directory.
+
+   The same consultation run again from Antigravity with the
+   installer-written skill (2026-12-20, Codex reviewer, `sandboxed`,
+   correct in 11 seconds, ledger verified): Antigravity read the skill
+   file as its first step without being told to, from a prompt that did
+   not name the tools. Its question now asked the reviewer to cite file
+   and line and to say what it could not check, where the run without the
+   skill asked one bare line, and it reported its own reading of the file
+   separately from the reviewer's answer.
 
    The registered command is the absolute path of the binary that ran the
    install, so moving or replacing the binary at another path needs a new
