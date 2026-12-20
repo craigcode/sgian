@@ -264,16 +264,14 @@ every reviewer.
    registration command (`claude mcp add --scope user`, `codex mcp add`,
    `agy mcp add`) and where the skill would go, and changes nothing.
    `--apply` runs that command and then writes the skill to
-   `$CLAUDE_CONFIG_DIR/skills` or `$CODEX_HOME/skills`. What it leaves
-   alone, on purpose:
+   `$CLAUDE_CONFIG_DIR/skills`, `$CODEX_HOME/skills` or, for Antigravity,
+   `~/.gemini/config/skills`. What it leaves alone, on purpose:
    - It never edits an agent's configuration file itself; the agent's CLI
      does that.
    - It approves no tool. Whether the agent asks before a consultation is
      the agent's setting, and stays the person's to change.
    - It replaces only a skill file it wrote (a marker line says so) and
      refuses to overwrite one a person wrote under the same name.
-   - It writes no skill for Antigravity, whose personal skill folder is not
-     one this was checked against; the server is still registered.
    - If the registration command fails, no skill is written.
 
    Applied with the real CLIs (Claude Code 2.1.281, Codex 0.179.0,
@@ -314,6 +312,15 @@ every reviewer.
 
    Not checked: either agent's interactive approval prompt, and skill
    pickup in Codex's CLI (the desktop app run in step 2 covers the app).
+
+   After those runs the skill was placed by hand in
+   `~/.gemini/config/skills/sgian-consult`, the personal skill folder
+   Antigravity 1.6.1 names in its own migration text, and a new headless
+   session listed it with its description without reading the file. The
+   install now writes it there. Antigravity's documentation was not
+   consulted for that path, and no environment variable is known to move
+   it, so the install always uses the home directory. Not checked: whether
+   the skill changes how Antigravity words a question.
 
    The registered command is the absolute path of the binary that ran the
    install, so moving or replacing the binary at another path needs a new

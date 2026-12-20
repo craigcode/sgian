@@ -78,8 +78,7 @@ pub(crate) struct McpInstallPlan {
     /// The agent's own CLI and the arguments that register the server.
     pub(crate) program: String,
     pub(crate) args: Vec<String>,
-    /// Where the skill goes; `None` when this agent's personal skill folder
-    /// is not one Sgian knows, or the caller asked for no skill.
+    /// Where the skill goes; `None` when the caller asked for no skill.
     pub(crate) skill_path: Option<PathBuf>,
 }
 
@@ -88,6 +87,9 @@ pub(crate) struct McpInstallPlan {
 pub(crate) struct McpInstallDirs {
     pub(crate) claude: PathBuf,
     pub(crate) codex: PathBuf,
+    /// Antigravity's configuration folder, shared by its CLI and its IDE.
+    /// It reads no environment variable for this that Sgian knows of.
+    pub(crate) antigravity: PathBuf,
 }
 
 impl McpInstallDirs {
@@ -106,6 +108,7 @@ impl McpInstallDirs {
         Ok(Self {
             claude: from_env("CLAUDE_CONFIG_DIR", ".claude"),
             codex: from_env("CODEX_HOME", ".codex"),
+            antigravity: home.join(".gemini").join("config"),
         })
     }
 }
@@ -151,16 +154,17 @@ pub(crate) fn mcp_install_plan(
         "mcp".to_string(),
     ]);
     let skill_root = match client {
-        McpClient::Claude => Some(&dirs.claude),
-        McpClient::Codex => Some(&dirs.codex),
-        McpClient::Antigravity => None,
+        McpClient::Claude => &dirs.claude,
+        McpClient::Codex => &dirs.codex,
+        McpClient::Antigravity => &dirs.antigravity,
     };
     Ok(McpInstallPlan {
         client,
         program: program.to_string(),
         args,
-        skill_path: skill_root.filter(|_| with_skill).map(|root| {
-            root.join("skills")
+        skill_path: with_skill.then(|| {
+            skill_root
+                .join("skills")
                 .join(CONSULT_SKILL_NAME)
                 .join("SKILL.md")
         }),
@@ -349,15 +353,11 @@ pub(crate) fn control_mcp_install(args: &[String], json_output: bool) -> Result<
             "To register sgian with {label}, this would run:\n  {}\n",
             plan_command_line(&plan)
         ));
-        match &plan.skill_path {
-            Some(path) => out.push_str(&format!(
+        if let Some(path) = &plan.skill_path {
+            out.push_str(&format!(
                 "and write the consult skill to:\n  {}\n",
                 path.display()
-            )),
-            None if parsed.with_skill => out.push_str(&format!(
-                "No skill is written for {label}: `sgian mcp skill` prints it for you to place.\n"
-            )),
-            None => {}
+            ));
         }
         out.push_str(PLAN_NOTICE);
         out.push_str("Nothing was changed. Run again with --apply to do it.\n");

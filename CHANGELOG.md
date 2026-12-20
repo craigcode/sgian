@@ -71,8 +71,8 @@ and web clients do not show worktrees, diffs or checkpoints yet.
   `consult_max_running`.
 - `sgian mcp install <claude|codex|antigravity>` (step 3). It prints the
   agent's own command that registers `sgian mcp` and changes nothing;
-  `--apply` runs it and writes the `sgian-consult` skill into Claude Code's
-  or Codex's skill folder. The skill tells the asking agent when a second
+  `--apply` runs it and writes the `sgian-consult` skill into Claude Code's,
+  Codex's or Antigravity's personal skill folder. The skill tells the asking agent when a second
   opinion is worth it, how to ask without leading the reviewer, and to
   settle disagreements by checking, not by vote. The install approves no
   tool and edits no agent's settings itself. `sgian mcp skill` prints the

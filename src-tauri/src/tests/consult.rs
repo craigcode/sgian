@@ -952,6 +952,7 @@ fn install_dirs(root: &Path) -> McpInstallDirs {
     McpInstallDirs {
         claude: root.join("claude-home"),
         codex: root.join("codex-home"),
+        antigravity: root.join("agy-home"),
     }
 }
 
@@ -1020,11 +1021,16 @@ fn install_plans_use_each_agents_own_command_and_skill_folder() {
     );
     assert!(mcp_install_plan(McpClient::Codex, "codex", exe, &dirs, Some("user"), true).is_err());
 
-    // Antigravity gets the server but no skill file: its personal skill
-    // folder is not one Sgian knows.
     let agy = mcp_install_plan(McpClient::Antigravity, "agy", exe, &dirs, None, true).expect("agy");
     assert_eq!(agy.args, codex.args);
-    assert_eq!(agy.skill_path, None);
+    assert_eq!(
+        agy.skill_path.as_deref(),
+        Some(
+            root.path()
+                .join("agy-home/skills/sgian-consult/SKILL.md")
+                .as_path()
+        )
+    );
 
     // No plan pre-approves a tool or touches a permission setting.
     for plan in [&claude, &codex, &agy] {
