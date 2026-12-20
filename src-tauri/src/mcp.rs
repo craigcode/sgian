@@ -37,18 +37,41 @@ pub(crate) struct ConsultArgs {
     pub(crate) model: Option<String>,
 }
 
-struct DaemonBackend<'a> {
-    client: &'a DaemonClient,
+/// Reaches the daemon on the first tool call, not when the server starts.
+/// An agent starts every registered MCP server in every session, so
+/// connecting at startup would start a daemon for each folder an agent is
+/// opened in, whether or not anyone there ever consults.
+pub(crate) struct DaemonBackend<'a> {
+    connect: &'a dyn Fn() -> Result<DaemonClient, String>,
+    client: std::cell::OnceCell<DaemonClient>,
+}
+
+impl<'a> DaemonBackend<'a> {
+    pub(crate) fn new(connect: &'a dyn Fn() -> Result<DaemonClient, String>) -> Self {
+        Self {
+            connect,
+            client: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn client(&self) -> Result<&DaemonClient, String> {
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let client = (self.connect)()?;
+        Ok(self.client.get_or_init(|| client))
+    }
 }
 
 impl McpBackend for DaemonBackend<'_> {
     fn agents(&self) -> Result<Value, String> {
-        self.client.request(DaemonRequest::ConsultAgents)
+        self.client()?.request(DaemonRequest::ConsultAgents)
     }
 
     fn consult(&self, args: ConsultArgs) -> Result<Value, String> {
-        self.client.request(DaemonRequest::ConsultStart {
-            holder: effective_holder(self.client),
+        let client = self.client()?;
+        client.request(DaemonRequest::ConsultStart {
+            holder: effective_holder(client),
             reviewer: args.reviewer,
             reviewers: args.reviewers,
             question: args.question,
@@ -60,7 +83,7 @@ impl McpBackend for DaemonBackend<'_> {
 
     fn consult_result(&self, consult_id: String, wait_ms: Option<u64>) -> Result<Value, String> {
         let wait = wait_ms.unwrap_or(0).min(CONSULT_WAIT_MAX_MS);
-        self.client.request_with_timeout(
+        self.client()?.request_with_timeout(
             DaemonRequest::ConsultResult {
                 consult_id,
                 wait_ms: Some(wait),
@@ -337,11 +360,13 @@ pub(crate) fn mcp_serve(
     }
 }
 
-pub(crate) fn control_mcp(client: &DaemonClient) -> Result<(), String> {
+pub(crate) fn control_mcp(
+    connect: &dyn Fn() -> Result<DaemonClient, String>,
+) -> Result<(), String> {
     let inside_consultation = std::env::var_os(CONSULT_DEPTH_ENV).is_some();
     let stdin = std::io::stdin();
     mcp_serve(
-        &DaemonBackend { client },
+        &DaemonBackend::new(connect),
         stdin.lock(),
         std::io::stdout().lock(),
         inside_consultation,

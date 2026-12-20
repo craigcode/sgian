@@ -180,7 +180,11 @@ the project's merged ledger and dossier include it.
 ## Identity and installation
 
 `sgian mcp` connects as `ctl` does: the workspace token, or
-`SGIAN_CLIENT_TOKEN` when set. `sgian mcp install <claude|codex|antigravity>`
+`SGIAN_CLIENT_TOKEN` when set. It reaches the daemon, starting one if
+none is running, on its first tool call and not when it starts: an agent
+starts every registered server in every session, and answering
+`initialize` and `tools/list` must not start a daemon in each folder an
+agent is opened in. `sgian mcp install <claude|codex|antigravity>`
 prints the registration command for that agent and runs it only with
 `--apply`. It never edits an agent's permission settings or pre-approves
 its own tools, in line with "Not copying" in `ENHANCEMENTS.md` §7. Codex and
@@ -239,8 +243,8 @@ every reviewer.
    - A global registration reaches every Codex thread, and `sgian mcp`
      starts a daemon for its folder as soon as Codex connects, before any
      tool is called. Threads already open in other projects each got a
-     daemon with one idle shell pane. Starting the daemon on the first
-     tool call instead is not built.
+     daemon with one idle shell pane. Fixed in step 1: the daemon is
+     now reached on the first tool call.
 
    A live Claude Code reviewer (2.1.281, 2026-12-19), driven by a script
    speaking MCP to the built binary: it answered correctly in 8 seconds,
