@@ -218,8 +218,25 @@ every reviewer.
    started from the Codex desktop app. **Built**, with the live run done
    from the Codex CLI instead: Codex called `sgian_agents` and
    `sgian_consult_result` unprompted and held `sgian_consult` for a
-   person's approval, which `codex exec` cannot give. The desktop app,
-   where a person can approve, has not been tried.
+   person's approval, which `codex exec` cannot give.
+
+   Run from the Codex desktop app (26.1215, 2026-12-19) by a person, with
+   the binary and skill of step 5 registered by `sgian mcp install codex
+   --apply`: Codex read the installed skill, called `sgian_agents`, then
+   `sgian_consult` with the Claude Code reviewer, and read `calc.py`
+   itself while it waited on `sgian_consult_result`. The reviewer answered
+   correctly in 6 seconds as `tool-restricted`; its pane ended with a
+   verified ledger, no reviewer process was left and the repository was
+   unchanged. The thread's approval policy was `on-request` with Codex's
+   automatic approval reviewer, and its log records no approval request
+   for `sgian_consult`, so no person was asked. Two things the run showed:
+   - The app starts `sgian mcp` in the thread's project folder, so that
+     folder is the workspace a reviewer reads.
+   - A global registration reaches every Codex thread, and `sgian mcp`
+     starts a daemon for its folder as soon as Codex connects, before any
+     tool is called. Threads already open in other projects each got a
+     daemon with one idle shell pane. Starting the daemon on the first
+     tool call instead is not built.
 
    A live Claude Code reviewer (2.1.281, 2026-12-19), driven by a script
    speaking MCP to the built binary: it answered correctly in 8 seconds,
