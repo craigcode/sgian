@@ -32,6 +32,10 @@ follow SemVer once the first public tag exists.
   (`git-<hash>`, named in each response) and in the ledger of the pane they
   were made through.
 - Config keys `worktree_dir` and `auto_checkpoint`.
+- A Review panel in the web client (the served page and the Linux app) for
+  worktrees, diffs and checkpoints. A read-only served page can view them,
+  including untracked files that are not ignored; changing anything needs
+  `--allow-write`.
 - A Review window in the macOS app (⌥⌘R): worktrees, the diff of each,
   checkpoints, and comments on diff lines sent together to a pane you pick.
   A chat agent gets them as a message, or in its draft while a turn runs; a
@@ -44,7 +48,7 @@ follow SemVer once the first public tag exists.
   Linux only for now.
 
 See [the design note](docs/design/worktrees-diff-checkpoints.md). The native
-and web clients do not show worktrees, diffs or checkpoints yet.
+macOS and Windows clients do not show worktrees, diffs or checkpoints yet.
 
 ## 0.2.0 - Unreleased
 

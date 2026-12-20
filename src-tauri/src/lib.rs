@@ -8057,12 +8057,13 @@ fn set_machine_client_token(
 fn create_pane(
     title: Option<String>,
     profile: Option<String>,
+    cwd: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Pane, String> {
     state.client()?.request(DaemonRequest::CreatePane {
         title,
         profile,
-        cwd: None,
+        cwd,
     })
 }
 
@@ -8256,6 +8257,114 @@ fn project_notes(name: String, state: State<'_, AppState>) -> Result<Value, Stri
         .request(DaemonRequest::ProjectNotes { name })
 }
 
+/// The review commands (docs/design/worktrees-diff-checkpoints.md) run git,
+/// which can take seconds on a large repository: `async` keeps them off the
+/// window's main thread. They take the same arguments as the served view's
+/// `frontend_command`, which does the mapping.
+fn review_request(command: &str, args: Value, state: &AppState) -> Result<Value, String> {
+    match serve_http::frontend_command(command, &args, "")? {
+        serve_http::FrontendCall::Request(request) => state.client()?.request(request),
+        _ => Err(format!("{command} is not a daemon request")),
+    }
+}
+
+#[tauri::command(async)]
+fn worktree_list(state: State<'_, AppState>) -> Result<Value, String> {
+    review_request("worktree_list", json!({}), &state)
+}
+
+#[tauri::command(async)]
+fn worktree_create(
+    name: String,
+    branch: Option<String>,
+    base: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "worktree_create",
+        json!({ "name": name, "branch": branch, "base": base }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn worktree_remove(
+    name: String,
+    force: bool,
+    delete_branch: bool,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "worktree_remove",
+        json!({ "name": name, "force": force, "deleteBranch": delete_branch }),
+        &state,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(async)]
+fn git_diff(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    scope: Option<String>,
+    path: Option<String>,
+    from_checkpoint: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "git_diff",
+        json!({
+            "paneId": pane_id,
+            "worktree": worktree,
+            "scope": scope,
+            "path": path,
+            "fromCheckpoint": from_checkpoint,
+        }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn checkpoint_list(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "checkpoint_list",
+        json!({ "paneId": pane_id, "worktree": worktree }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn checkpoint_create(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    label: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "checkpoint_create",
+        json!({ "paneId": pane_id, "worktree": worktree, "label": label }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn checkpoint_restore(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "checkpoint_restore",
+        json!({ "paneId": pane_id, "worktree": worktree, "id": id }),
+        &state,
+    )
+}
+
 #[tauri::command]
 fn resize_pane_terminal(
     pane_id: String,
@@ -8304,12 +8413,13 @@ fn create_agent_pane(
     title: Option<String>,
     backend: Option<AgentBackendKind>,
     model: Option<String>,
+    cwd: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Pane, String> {
     state
         .client()?
         .request(DaemonRequest::CreateAgentPaneWithSpec {
-            cwd: None,
+            cwd,
             title,
             backend,
             model,
@@ -8521,6 +8631,13 @@ pub fn run() {
             release_lease,
             lease_status,
             project_notes,
+            worktree_list,
+            worktree_create,
+            worktree_remove,
+            git_diff,
+            checkpoint_list,
+            checkpoint_create,
+            checkpoint_restore,
             install_update,
             ui_smoke_enabled,
             complete_ui_smoke
