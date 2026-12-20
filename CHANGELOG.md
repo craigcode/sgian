@@ -66,6 +66,15 @@ follow SemVer once the first public tag exists.
 See [the design note](docs/design/worktrees-diff-checkpoints.md). The native
 macOS and Windows clients do not show worktrees, diffs or checkpoints yet.
 
+### Fixes
+
+- On macOS, a command that wrote and exited quickly could lose all its
+  output while its exit code still arrived, for example an empty
+  `grant_output` after a clean `grant_wait`. It happened when another daemon
+  thread forked a process at the same moment. The daemon now keeps the
+  terminal open until the command has been reaped, so its output is always
+  read first.
+
 ## 0.2.0 - Unreleased
 
 Prepared on 2026-11-23; not tagged or published. Publication remains subject
