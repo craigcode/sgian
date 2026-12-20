@@ -282,6 +282,39 @@ every reviewer.
    agent then picks the skill up from that folder in a real session, and
    an install into a person's real configuration.
 
+   Installed into a person's real configuration (2026-12-20) from a
+   release build at `~/.local/bin/sgian`, for Codex, Claude Code and
+   Antigravity, then run headless in a scratch repository whose `add()`
+   subtracts. Each run asked the same question; every reviewer answered
+   correctly, the repository was unchanged, no reviewer process was left
+   and `ledger --verify` passed where it was run (the two runs with
+   Antigravity).
+
+   | Asking | Reviewer | Label | Answer in |
+   | --- | --- | --- | --- |
+   | Claude Code 2.1.281 (`claude -p`) | Codex 0.179.0 | `sandboxed` | 9 s |
+   | Antigravity 1.6.1 (`agy -p`) | Codex 0.179.0 | `sandboxed` | 8 s |
+   | Claude Code 2.1.281 (`claude -p`) | Antigravity 1.6.1 | `deny-rules` | 17 s |
+
+   What the runs showed:
+   - Claude Code picked the skill up from `~/.claude/skills` and loaded it
+     unprompted. Its questions were fuller and neutrally worded;
+     Antigravity, with no skill, found the tools from their descriptions
+     and asked a one-line question.
+   - Claude Code asks before every sgian tool. Headless, with nothing
+     allowed, it refused `sgian_agents` and `sgian_consult` and no daemon
+     started; the runs above allowed the three tools with `--allowedTools`.
+   - Antigravity runs `sgian_agents` without asking and asks before
+     `sgian_consult`; headless, it denied the consultation. The run above
+     allowed the three tools with `--settings`, which lasts one session.
+     Because the listing is not held, Antigravity can start a daemon in a
+     project folder before a person has approved anything.
+   - The Antigravity reviewer reported that shell commands were refused by
+     a permission rule, so it could not list files or read git history.
+
+   Not checked: either agent's interactive approval prompt, and skill
+   pickup in Codex's CLI (the desktop app run in step 2 covers the app).
+
    The registered command is the absolute path of the binary that ran the
    install, so moving or replacing the binary at another path needs a new
    install.
