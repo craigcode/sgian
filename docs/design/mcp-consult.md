@@ -141,7 +141,11 @@ the project's merged ledger and dossier include it.
 ## Identity and installation
 
 `sgian mcp` connects as `ctl` does: the workspace token, or
-`SGIAN_CLIENT_TOKEN` when set. `sgian mcp install <claude|codex|antigravity>`
+`SGIAN_CLIENT_TOKEN` when set. It reaches the daemon, starting one if
+none is running, on its first tool call and not when it starts: an agent
+starts every registered server in every session, and answering
+`initialize` and `tools/list` must not start a daemon in each folder an
+agent is opened in. `sgian mcp install <claude|codex|antigravity>`
 prints the registration command for that agent and runs it only with
 `--apply`. It never edits an agent's permission settings or pre-approves
 its own tools, in line with "Not copying" in `ENHANCEMENTS.md` §7. Codex and
