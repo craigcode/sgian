@@ -40,6 +40,8 @@ struct SgianMacApp: App {
                     .keyboardShortcut("f", modifiers: [.command, .shift])
                 Button("Command Palette") { model.showingCommands = true }
                     .keyboardShortcut("p", modifiers: [.command, .shift])
+                Button("Review Changes…") { model.openReview() }
+                    .keyboardShortcut("r", modifiers: [.command, .option])
                 Divider()
                 Button("Restart Pane") {
                     if let paneID = model.selectedPaneID { model.restart(paneID) }

@@ -36,9 +36,35 @@ follow SemVer once the first public tag exists.
   (`git-<hash>`, named in each response) and in the ledger of the pane they
   were made through.
 - Config keys `worktree_dir` and `auto_checkpoint`.
+- A Review panel in the web client (the served page and the Linux app) for
+  worktrees, diffs and checkpoints. A read-only served page can view them,
+  including untracked files that are not ignored; changing anything needs
+  `--allow-write`.
+- Line comments in the Review panel's diff. They are sent together to a
+  pane you pick, by default the first agent started in that worktree: a chat
+  agent gets one message (or a draft while its turn runs), and a terminal
+  gets them pasted at its prompt without Enter. A terminal that does not
+  take bracketed paste is refused, so a shell never runs the lines.
+- Commit, push and pull requests for a working tree: `sgian ctl commit`,
+  `push` and `pr status|create|log`, the `git_commit`, `git_push`,
+  `git_branch_status`, `pr_create`, `pr_status` and `pr_check_log`
+  requests, and a Branch section in the Review panel. They run your own
+  `git` and `gh`. A push never forces and leaves the remote's default
+  branch to you. A failed check's log is shown before it can be sent to an
+  agent, quoted as the build's output.
+- A Review window in the macOS app (⌥⌘R): worktrees, the diff of each,
+  checkpoints, and comments on diff lines sent together to a pane you pick.
+  A chat agent gets them as a message, or in its draft while a turn runs; a
+  terminal gets them pasted at its prompt without Enter, and one that does
+  not take bracketed paste is refused.
+- Setup scripts for new worktrees. A repository's `.worktreesetup` runs in
+  a shell pane in each new worktree, but only once you have read it and
+  approved that exact content (`sgian ctl worktree setup NAME --approve
+  SHA256`); a changed script asks again. `--no-setup` skips it. macOS and
+  Linux only for now.
 
 See [the design note](docs/design/worktrees-diff-checkpoints.md). The native
-and web clients do not show worktrees, diffs or checkpoints yet.
+macOS and Windows clients do not show worktrees, diffs or checkpoints yet.
 
 ## 0.2.0 - Unreleased
 

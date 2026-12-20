@@ -22,6 +22,7 @@ import {
 } from "./projects.js";
 import { buildPaletteCommands, filterPaletteCommands } from "./palette.js";
 import { formatMachineSubtitle, workspaceBasename } from "./machines.js";
+import { ReviewPanel } from "./review-panel.jsx";
 
 function paneLabel(pane, index) {
   return pane?.title?.trim() || `pane-${index + 1}`;
@@ -387,6 +388,17 @@ function Toolbar({ state, controller }) {
         onClick={controller.openOverview}
       >
         Overview
+      </button>
+      <button
+        id="open-review"
+        className="icon-button text-button"
+        type="button"
+        title="Review changes, worktrees and checkpoints"
+        aria-label="Review changes"
+        aria-haspopup="dialog"
+        onClick={() => void controller.review.open()}
+      >
+        Review
       </button>
       <button
         id="open-settings"
@@ -1903,6 +1915,7 @@ export function App({ controller }) {
       <SearchBar state={state} controller={controller} />
       <CommandPalette state={state} controller={controller} />
       <SessionOverview state={state} controller={controller} />
+      {state.review.open ? <ReviewPanel state={state} controller={controller} /> : null}
       <SettingsDialog state={state} controller={controller} />
       <LeaseDialog state={state} controller={controller} />
     </>

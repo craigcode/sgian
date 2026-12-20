@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Inherited variables that point git somewhere other than `-C <dir>`.
-const REDIRECTING_ENV: &[&str] = &[
+pub(crate) const REDIRECTING_ENV: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -97,7 +97,7 @@ impl<'a> Git<'a> {
             None => command
                 .output()
                 .map_err(|error| format!("could not run git: {error}"))?,
-            Some(deadline) => output_before(&mut command, deadline)?,
+            Some(deadline) => output_before(&mut command, deadline, "git")?,
         };
         Ok(GitOutput {
             ok: output.status.success(),
@@ -136,12 +136,16 @@ pub(crate) const GIT_TIMED_OUT: &str = "git did not finish in time";
 /// `Command::output` with a deadline: both streams are drained on their own
 /// threads (a full pipe would otherwise stall git and look like a timeout),
 /// and the child is killed if it outlives the deadline.
-fn output_before(command: &mut Command, deadline: Instant) -> Result<std::process::Output, String> {
+pub(crate) fn output_before(
+    command: &mut Command,
+    deadline: Instant,
+    program: &str,
+) -> Result<std::process::Output, String> {
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("could not run git: {error}"))?;
+        .map_err(|error| format!("could not run {program}: {error}"))?;
     fn drain(stream: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
@@ -159,13 +163,17 @@ fn output_before(command: &mut Command, deadline: Instant) -> Result<std::proces
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(GIT_TIMED_OUT.to_string());
+                return Err(if program == "git" {
+                    GIT_TIMED_OUT.to_string()
+                } else {
+                    format!("{program} did not finish in time")
+                });
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("could not wait for git: {error}"));
+                return Err(format!("could not wait for {program}: {error}"));
             }
         }
     };
@@ -196,7 +204,7 @@ fn git_failure(output: &GitOutput) -> String {
 }
 
 #[cfg(windows)]
-fn hide_console_window(command: &mut Command) {
+pub(crate) fn hide_console_window(command: &mut Command) {
     use std::os::windows::process::CommandExt;
     // CREATE_NO_WINDOW: the daemon has no console, and without this every
     // git call would flash one.
@@ -204,7 +212,7 @@ fn hide_console_window(command: &mut Command) {
 }
 
 #[cfg(not(windows))]
-fn hide_console_window(_command: &mut Command) {}
+pub(crate) fn hide_console_window(_command: &mut Command) {}
 
 /// `std::fs::canonicalize` without the Windows `\\?\` prefix, which git does
 /// not accept as a `-C` directory or a worktree path.
