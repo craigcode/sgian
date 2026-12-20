@@ -7,6 +7,10 @@ follow SemVer once the first public tag exists.
 
 ### Added
 
+- macOS app: notifications when an agent pane needs your input or finishes a
+  turn, except for the pane you are looking at. Clicking one opens its pane;
+  the Dock badge counts panes waiting on you. Each kind can be turned off in
+  Settings → Notifications.
 - Git worktrees for panes. `sgian ctl worktree create|list|remove` manages
   isolated checkouts outside the repository, each on its own branch, and
   `sgian ctl new --worktree NAME` starts a shell or agent pane in one
