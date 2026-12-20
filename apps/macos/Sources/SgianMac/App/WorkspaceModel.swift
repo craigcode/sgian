@@ -85,6 +85,12 @@ final class WorkspaceModel: ObservableObject {
     /// False once the daemon rejected `send_input_as` (pre-lease daemon); input
     /// then falls back to the unattributed `write_to_pane` for this connection.
     private var daemonSupportsLeases = true
+    /// Each agent pane's attention as last seen, so a notification is posted
+    /// on a change and never for state replayed on connect.
+    var seenAttention: [String: AgentAttention] = [:]
+    /// The window showing this workspace, to tell whether the person is
+    /// looking at a pane.
+    weak var hostWindow: NSWindow?
 
     /// The Review window's state (Review/ReviewModel.swift).
     lazy var review: ReviewModel = ReviewModel(host: ReviewHost(
@@ -131,6 +137,7 @@ final class WorkspaceModel: ObservableObject {
         }
         let savedFont = defaults.double(forKey: "terminalFontSize")
         terminalFontSize = savedFont == 0 ? 13 : min(30, max(9, savedFont))
+        AgentNotifier.shared.register(self)
     }
 
     deinit {
@@ -930,10 +937,14 @@ final class WorkspaceModel: ObservableObject {
             selectedPaneID = snapshot.activePaneID ?? snapshot.panes.first?.id
         }
         updateActiveMachineSummary()
+        noteAttentionChanges(notify: false)
     }
 
     private func apply(_ event: DaemonEvent) {
-        defer { updateActiveMachineSummary() }
+        defer {
+            updateActiveMachineSummary()
+            if Self.attentionEvents.contains(event.kind) { noteAttentionChanges(notify: true) }
+        }
         switch event.kind {
         case "pty_output":
             guard let paneID = event["pane_id"]?.stringValue,
@@ -1234,6 +1245,9 @@ final class WorkspaceModel: ObservableObject {
         chatDrafts.removeValue(forKey: paneID)
         layout = layout?.removing(paneID)
         if selectedPaneID == paneID { selectedPaneID = panes.first?.id }
+        if seenAttention.removeValue(forKey: paneID) == .needsInput {
+            AgentNotifier.shared.withdraw(workspace: notificationWorkspace, paneID: paneID, kind: .needsInput)
+        }
     }
 
     private func perform(
