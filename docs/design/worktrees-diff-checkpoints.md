@@ -43,6 +43,48 @@ line, `#` comments, no patterns. Only paths git ignores are copied. A listed
 path that is tracked, missing, a symbolic link, or outside the repository is
 skipped, and the response says why.
 
+## Setup script (`worktree_setup.rs`)
+
+A fresh worktree often needs work before it is usable: installing
+dependencies, generating files, building once. A repository can list that
+in `.worktreesetup` at its root, a `/bin/sh` script read from the new
+worktree, so each branch runs its own version.
+
+A setup script is code from anyone who can push to the repository, and it
+runs with the person's own permissions, so it never runs until they have
+read it and approved that exact content:
+
+- When a worktree is created, an unapproved script is returned with it
+  (`setup`: `approved: false`, the `hash` and the `content`) and nothing
+  runs. `sgian ctl worktree create` prints it, with the command that
+  approves it.
+- `worktree_setup` with `approve` set to the script's SHA-256, as shown,
+  records the approval and runs it. A different hash is refused, so a
+  script edited after it was read cannot be approved by mistake.
+- An approval is for that content in that repository. Later worktrees whose
+  script has the same content run it on creation; a script changed on any
+  branch asks again. `skip_setup` on `worktree_create` (`--no-setup`)
+  leaves it alone.
+
+An approved script runs in a new shell pane in the worktree, titled
+`setup NAME`, so its output is visible and it can ask questions. The bytes
+that were hashed are staged as a private copy in the workspace's data
+directory, named by the hash, and the copy is what runs. A wrapper prints a
+heading, runs the copy, reports success or the exit status, then becomes the
+person's configured shell; restarting that pane starts the shell alone, so
+the script never runs twice by accident. The script sees
+`SGIAN_WORKTREE_NAME`, `SGIAN_WORKTREE_PATH` and `SGIAN_REPO_ROOT` (the main
+checkout, for copying files from it). A symbolic link, a file over 64 KiB
+or one that is not UTF-8 is refused. A setup problem on creation is reported
+in `setup.error`; the worktree is created regardless.
+
+Approvals live in `worktree-setup.json` in the workspace's data directory,
+readable only by the person, keyed by repository; deleting an entry revokes
+it. A damaged file is an error, never an empty list. Each approval
+(`worktree.setup_approved`) and run (`worktree.setup_started`) is recorded
+in the repository's ledger, and the run in its pane's as well. Setup scripts
+run on macOS and Linux; on Windows they are refused for now.
+
 A pane is started in a worktree with a `cwd` on `create_pane` or
 `create_agent_pane`, persisted with the workspace. Such a pane also gets
 `SGIAN_WORKSPACE`, so `sgian ctl` run inside it reaches the daemon that owns
@@ -175,8 +217,9 @@ Every change is recorded in a ledger kept per repository, shared by all its
 worktrees. Its key is `git-` and 12 hex digits of the SHA-256 of the
 repository's common git directory; responses carry it as `ledger`, and
 `sgian ctl ledger <key>` reads it. The record types are `worktree.created`,
-`worktree.removed`, `checkpoint.created`, `checkpoint.restored`,
-`checkpoint.cleared`, `git.committed`, `git.pushed` and `pr.created`. When a pane was the target, or was closed by a forced
+`worktree.removed`, `worktree.setup_approved`, `worktree.setup_started`,
+`checkpoint.created`, `checkpoint.restored`, `checkpoint.cleared`,
+`git.committed`, `git.pushed` and `pr.created`. When a pane was the target, or was closed by a forced
 removal, the same record also goes in that pane's ledger, which is what a
 project ledger gathers. The structured daemon log events remain.
 
@@ -268,5 +311,4 @@ both clients read a diff and phrase a comment the same way.
 2. Commit, push and pull requests in the macOS client.
 3. Comments on a range of lines, and a record of sent comments in the ledger.
 4. Pull requests on hosts other than GitHub.
-5. A per-project setup script after worktree creation, approved once by
-   content hash.
+5. Setup scripts on Windows, and a client view for approving one.

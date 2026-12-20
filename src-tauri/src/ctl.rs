@@ -6263,11 +6263,18 @@ Commands (PANE is a pane id or title; defaults to the active pane):
                                   --worktree starts it in a managed git worktree,
                                   creating the worktree if it does not exist
                                   --cwd starts it in any existing directory
-  worktree create <NAME> [--branch B] [--base REF] [--repo PATH]
+  worktree create <NAME> [--branch B] [--base REF] [--repo PATH] [--no-setup]
                                 Create an isolated checkout outside the repository
                                   on a new branch (default: NAME) cut from REF
                                   (default: the remote's default branch, else HEAD).
                                   Ignored paths listed in .worktreeinclude are copied in.
+                                  An approved .worktreesetup then runs in a new
+                                  shell pane; an unapproved one is shown instead.
+  worktree setup <NAME> [--approve SHA256] [--repo PATH]
+                                Run the worktree's .worktreesetup in a new shell
+                                  pane, or show it if it is not approved yet.
+                                  --approve approves that exact content (its hash,
+                                  as shown) for every worktree of the repository.
   worktree [list] [--repo PATH] List the repository's worktrees: name, branch,
                                   clean/dirty, the panes started in each, path
   worktree remove <NAME> [--force] [--delete-branch] [--repo PATH]
