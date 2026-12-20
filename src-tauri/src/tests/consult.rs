@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::mcp::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 #[test]
 fn consult_paths_prompt_outcome_and_truncation_are_pure() {
@@ -728,6 +728,100 @@ fn mcp_roundtrip(backend: &RecordingBackend, input: &str, inside: bool) -> Vec<V
         .lines()
         .map(|line| serde_json::from_str(line).expect("each reply is one JSON line"))
         .collect()
+}
+
+fn mcp_lines(out: Vec<u8>) -> Vec<Value> {
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("each reply is one JSON line"))
+        .collect()
+}
+
+#[test]
+fn mcp_server_reaches_the_daemon_only_on_a_tool_call() {
+    const HANDSHAKE: &str = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        "\n",
+    );
+    const AGENTS: &str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sgian_agents","arguments":{}}}"#;
+
+    // An agent that starts the server, lists its tools and never calls one
+    // must not cause a daemon to be reached or started.
+    let connects = Cell::new(0);
+    let refuse = || -> Result<DaemonClient, String> {
+        connects.set(connects.get() + 1);
+        Err("no daemon here".to_string())
+    };
+    let mut out = Vec::new();
+    mcp_serve(
+        &DaemonBackend::new(&refuse),
+        HANDSHAKE.as_bytes(),
+        &mut out,
+        false,
+    )
+    .expect("serve");
+    let replies = mcp_lines(out);
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(connects.get(), 0);
+
+    // A tool call does reach for it, and a failure to is the tool's error.
+    let mut out = Vec::new();
+    mcp_serve(
+        &DaemonBackend::new(&refuse),
+        format!("{HANDSHAKE}{AGENTS}\n").as_bytes(),
+        &mut out,
+        false,
+    )
+    .expect("serve");
+    let replies = mcp_lines(out);
+    assert_eq!(connects.get(), 1);
+    assert_eq!(replies[2]["result"]["isError"], json!(true), "{replies:?}");
+    assert!(
+        replies[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("no daemon here"),
+        "{replies:?}"
+    );
+
+    // Against a real daemon it connects once, however many calls follow.
+    let daemon = TestDaemon::spawn(Config::default());
+    let connects = Cell::new(0);
+    let connect = || -> Result<DaemonClient, String> {
+        connects.set(connects.get() + 1);
+        Ok(daemon.client())
+    };
+    let mut out = Vec::new();
+    mcp_serve(
+        &DaemonBackend::new(&connect),
+        format!(
+            "{HANDSHAKE}{AGENTS}\n{}\n",
+            AGENTS.replace(r#""id":3"#, r#""id":4"#)
+        )
+        .as_bytes(),
+        &mut out,
+        false,
+    )
+    .expect("serve");
+    let replies = mcp_lines(out);
+    assert_eq!(connects.get(), 1);
+    for reply in &replies[2..] {
+        assert_ne!(reply["result"]["isError"], json!(true), "{reply}");
+        assert!(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("reviewers"),
+            "{reply}"
+        );
+    }
+    daemon.shutdown();
 }
 
 #[test]

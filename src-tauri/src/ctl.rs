@@ -790,8 +790,8 @@ pub(crate) fn run_control_cli_from_args(args: &[String]) -> Result<(), String> {
         }
         "mcp" => {
             ensure_no_extra_args("mcp", &sub_args)?;
-            let client = connect_or_spawn()?;
-            mcp::control_mcp(&client)
+            // No daemon yet: the server starts one on its first tool call.
+            mcp::control_mcp(&connect_or_spawn)
         }
         "new" => {
             let client = connect_or_spawn()?;
