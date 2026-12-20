@@ -46,6 +46,11 @@ follow SemVer once the first public tag exists.
   A chat agent gets them as a message, or in its draft while a turn runs; a
   terminal gets them pasted at its prompt without Enter, and one that does
   not take bracketed paste is refused.
+- Setup scripts for new worktrees. A repository's `.worktreesetup` runs in
+  a shell pane in each new worktree, but only once you have read it and
+  approved that exact content (`sgian ctl worktree setup NAME --approve
+  SHA256`); a changed script asks again. `--no-setup` skips it. macOS and
+  Linux only for now.
 
 See [the design note](docs/design/worktrees-diff-checkpoints.md). The native
 macOS and Windows clients do not show worktrees, diffs or checkpoints yet.

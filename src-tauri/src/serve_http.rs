@@ -213,6 +213,7 @@ pub(crate) fn frontend_command(
             name: text(args, "name")?,
             branch: opt_text(args, "branch"),
             base: opt_text(args, "base"),
+            skip_setup: args["skipSetup"].as_bool().unwrap_or(false),
         },
         "worktree_remove" => DaemonRequest::WorktreeRemove {
             repo: None,

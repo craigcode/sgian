@@ -77,6 +77,12 @@ pub(crate) enum WorktreeCommand {
         branch: Option<String>,
         base: Option<String>,
         repo: Option<String>,
+        skip_setup: bool,
+    },
+    Setup {
+        name: String,
+        approve: Option<String>,
+        repo: Option<String>,
     },
     List {
         repo: Option<String>,
@@ -98,6 +104,8 @@ pub(crate) fn parse_worktree_args(args: &[String]) -> Result<WorktreeCommand, St
     let mut repo = None;
     let mut force = false;
     let mut delete_branch = false;
+    let mut skip_setup = false;
+    let mut approve = None;
     let mut index = 0;
     while index < rest.len() {
         match rest[index].as_str() {
@@ -111,6 +119,14 @@ pub(crate) fn parse_worktree_args(args: &[String]) -> Result<WorktreeCommand, St
             }
             "--base" if verb == "create" => {
                 base = Some(flag_value(rest, index, "a branch or commit")?.clone());
+                index += 2;
+            }
+            "--no-setup" if matches!(verb, "create" | "add") => {
+                skip_setup = true;
+                index += 1;
+            }
+            "--approve" if verb == "setup" => {
+                approve = Some(flag_value(rest, index, "the script's hash")?.clone());
                 index += 2;
             }
             "--force" if matches!(verb, "remove" | "rm") => {
@@ -138,6 +154,12 @@ pub(crate) fn parse_worktree_args(args: &[String]) -> Result<WorktreeCommand, St
             branch,
             base,
             repo,
+            skip_setup,
+        }),
+        "setup" => Ok(WorktreeCommand::Setup {
+            name: name.ok_or("worktree setup requires a name")?,
+            approve,
+            repo,
         }),
         "list" | "ls" => {
             if name.is_some() {
@@ -152,9 +174,34 @@ pub(crate) fn parse_worktree_args(args: &[String]) -> Result<WorktreeCommand, St
             repo,
         }),
         other => Err(format!(
-            "unknown worktree command '{other}': expected create, list or remove"
+            "unknown worktree command '{other}': expected create, list, remove or setup"
         )),
     }
+}
+
+/// What happened to a worktree's setup script, for people: the pane it runs
+/// in, or the script itself with the command that approves it.
+fn write_setup(out: &mut impl Write, name: &str, setup: &Value) -> Result<(), String> {
+    let wrote = |result: std::io::Result<()>| {
+        result.map_err(|error| format!("failed to write stdout: {error}"))
+    };
+    if setup.is_null() {
+        return Ok(());
+    }
+    if let Some(error) = setup["error"].as_str() {
+        return wrote(writeln!(out, "setup	not run	{error}"));
+    }
+    let file = setup["file"].as_str().unwrap_or(".worktreesetup");
+    let hash = setup["hash"].as_str().unwrap_or("");
+    if let Some(pane) = setup["pane_id"].as_str() {
+        return wrote(writeln!(out, "setup	running	{pane}	{file}"));
+    }
+    wrote(writeln!(
+        out,
+        "setup	needs approval	{file}	sha256 {hash}\n\n{}\n\nThis runs with your permissions in every new worktree of this repository. \
+         Read it, then approve this content and run it:\n  sgian ctl worktree setup {name} --approve {hash}",
+        setup["content"].as_str().unwrap_or("").trim_end()
+    ))
 }
 
 /// `repo` for a worktree request: the flag, else (run locally) the current
@@ -191,12 +238,14 @@ pub(crate) fn control_worktree(
             branch,
             base,
             repo,
+            skip_setup,
         } => {
             let created: Value = client.request(DaemonRequest::WorktreeCreate {
                 repo: repo_or_cwd(repo, default_to_cwd),
-                name,
+                name: name.clone(),
                 branch,
                 base,
+                skip_setup,
             })?;
             if json_output {
                 return write_json_stdout(&created);
@@ -219,7 +268,22 @@ pub(crate) fn control_worktree(
                     skip["reason"].as_str().unwrap_or("")
                 ))?;
             }
-            Ok(())
+            write_setup(&mut stdout, &name, &created["setup"])
+        }
+        WorktreeCommand::Setup {
+            name,
+            approve,
+            repo,
+        } => {
+            let setup: Value = client.request(DaemonRequest::WorktreeSetup {
+                repo: repo_or_cwd(repo, default_to_cwd),
+                name: name.clone(),
+                approve,
+            })?;
+            if json_output {
+                return write_json_stdout(&setup);
+            }
+            write_setup(&mut stdout, &name, &setup)
         }
         WorktreeCommand::List { repo } => {
             let listed: Value = client.request(DaemonRequest::WorktreeList {
@@ -617,7 +681,11 @@ pub(crate) fn ensure_worktree_for_pane(
         name: name.to_string(),
         branch,
         base,
+        skip_setup: false,
     })?;
+    // Said on stderr: stdout is the new pane, which scripts read.
+    let mut stderr = std::io::stderr();
+    let _ = write_setup(&mut stderr, name, &created["setup"]);
     created["path"]
         .as_str()
         .map(str::to_string)
