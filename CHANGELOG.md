@@ -57,6 +57,11 @@ follow SemVer once the first public tag exists.
   A chat agent gets them as a message, or in its draft while a turn runs; a
   terminal gets them pasted at its prompt without Enter, and one that does
   not take bracketed paste is refused.
+- Commit, push and pull requests in the macOS Review window: a Branch
+  section commits all changes, pushes, and opens a pull request filled in
+  from the branch's commits, then shows its checks. A failed check's log
+  opens in place of the diff, to be read before it is sent to an agent,
+  quoted as the build's output.
 - Setup scripts for new worktrees. A repository's `.worktreesetup` runs in
   a shell pane in each new worktree, but only once you have read it and
   approved that exact content (`sgian ctl worktree setup NAME --approve
@@ -64,7 +69,7 @@ follow SemVer once the first public tag exists.
   Linux only for now.
 
 See [the design note](docs/design/worktrees-diff-checkpoints.md). The native
-macOS and Windows clients do not show worktrees, diffs or checkpoints yet.
+Windows client does not show worktrees, diffs or checkpoints yet.
 
 ### Fixes
 

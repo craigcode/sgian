@@ -2,8 +2,8 @@
 
 Status: built in the daemon, `sgian ctl` and the web client (2026-12),
 including review comments sent to an agent and the pull request loop, and a
-Review window in the native macOS client with line comments. The native
-Windows client does not have them yet; what is left is listed at the end.
+Review window in the native macOS client with line comments and the same
+pull request loop. The native Windows client does not have them yet; what is left is listed at the end.
 
 ## Why
 
@@ -299,8 +299,20 @@ gets it as a bracketed paste, unsubmitted; a terminal not in bracketed-paste
 mode is refused, because each line would reach the program as its own Enter.
 The sheet then closes on that pane.
 
+A Branch section under the files says where the branch stands against its
+remote. With uncommitted changes it offers a commit of all of them (the
+message box commits with ⌘↩); with commits the remote lacks, a push; on a
+branch with no pull request, a form to open one, filled in from the commits
+(one commit's subject, else the branch name and a list), into the base the
+worktree was cut from, pushing first when needed. An open pull request shows
+its state, a link to open or copy, and its checks. A failed GitHub Actions
+check has a Log button: its log replaces the diff, to be read first, and can
+then be sent to a pane in the same words the web client uses, fenced as the
+build's output and not instructions. Nothing is sent without that step.
+
 Review requests run off the client's serial request queue, each on its own
-connection with a 60-second wait, so a slow diff never holds up terminal
+connection. Most wait 60 seconds; a commit or push waits six minutes (the
+daemon allows five) and a `gh` request two, so a slow diff never holds up terminal
 input. `ReviewModel` drops an answer meant for a worktree or scope no longer
 shown. Parsing and wording follow the web client's `ui/src/review.js`, so
 both clients read a diff and phrase a comment the same way.
@@ -308,7 +320,6 @@ both clients read a diff and phrase a comment the same way.
 ## Not built yet
 
 1. A diff pane and worktree controls in the native Windows client.
-2. Commit, push and pull requests in the macOS client.
-3. Comments on a range of lines, and a record of sent comments in the ledger.
-4. Pull requests on hosts other than GitHub.
-5. Setup scripts on Windows, and a client view for approving one.
+2. Comments on a range of lines, and a record of sent comments in the ledger.
+3. Pull requests on hosts other than GitHub.
+4. Setup scripts on Windows, and a client view for approving one.
