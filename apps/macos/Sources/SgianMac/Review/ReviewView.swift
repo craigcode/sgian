@@ -17,6 +17,7 @@ struct ReviewView: View {
                     VStack(alignment: .leading, spacing: 18) {
                         WorktreeSection(review: review)
                         FilesSection(review: review)
+                        BranchSection(review: review)
                         CommentsSection(model: model, review: review)
                         CheckpointSection(review: review)
                     }
@@ -24,8 +25,15 @@ struct ReviewView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(minWidth: 280, idealWidth: 320, maxWidth: 420)
-                FileDiffView(review: review)
-                    .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+                Group {
+                    if let log = review.checkLog {
+                        CheckLogPane(model: model, review: review, log: log)
+                    } else {
+                        FileDiffView(review: review)
+                    }
+                }
+                .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .textBackgroundColor))
             }
         }
         .frame(minWidth: 980, idealWidth: 1120, minHeight: 620, idealHeight: 760)

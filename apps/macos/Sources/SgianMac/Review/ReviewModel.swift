@@ -51,11 +51,20 @@ final class ReviewModel: ObservableObject {
     /// Comments not yet sent. They outlive the window, so closing it to look
     /// at something loses nothing.
     @Published private(set) var comments: [ReviewComment] = []
+    /// Where the worktree's branch stands; nil until read, or when it cannot be.
+    @Published private(set) var branch: BranchStatus?
+    @Published private(set) var pullRequest: PullRequestState = .unknown
+    @Published private(set) var pullRequestLoading = false
+    @Published private(set) var pullRequestError = ""
+    /// A failed check's log, shown in place of the diff.
+    @Published private(set) var checkLog: CheckLogEntry?
 
     private let host: ReviewHost
     /// Bumped whenever what is being looked at changes, so an answer for the
     /// previous worktree or scope cannot land on the current one.
     private var generation = 0
+    /// The same for pull request answers, which come from `gh` and are slow.
+    private var pullRequestGeneration = 0
 
     init(host: ReviewHost) {
         self.host = host
@@ -114,8 +123,12 @@ final class ReviewModel: ObservableObject {
     private func loadChanges(_ current: Int) async throws {
         async let listed = call("checkpoint_list", targetFields, as: CheckpointListing.self)
         async let changes = call("git_diff", diffFields(), as: DiffResult.self)
+        // Only the branch controls need it; the diff stands without it.
+        async let standing = try? call("git_branch_status", targetFields, as: BranchStatus.self)
         let (checkpointList, newDiff) = try await (listed, changes)
+        let newBranch = await standing
         guard current == generation else { return }
+        branch = newBranch
         checkpoints = checkpointList.checkpoints
         diff = newDiff
         patches = ReviewPatch.byPath(newDiff)
@@ -183,13 +196,17 @@ final class ReviewModel: ObservableObject {
         patches = [:]
         checkpoints = []
         busy = nil
+        clearShip()
         await refresh(chooseTarget: true)
+        await loadPullRequest()
     }
 
     /// The window closed: drop answers still on their way.
     func closed() {
         generation += 1
+        pullRequestGeneration += 1
         loading = false
+        pullRequestLoading = false
     }
 
     /// A different workspace: nothing here applies to it.
@@ -207,6 +224,16 @@ final class ReviewModel: ObservableObject {
         error = ""
         notice = ""
         comments = []
+        clearShip()
+    }
+
+    private func clearShip() {
+        pullRequestGeneration += 1
+        branch = nil
+        pullRequest = .unknown
+        pullRequestLoading = false
+        pullRequestError = ""
+        checkLog = nil
     }
 
     func setTarget(_ name: String?) async {
@@ -218,7 +245,9 @@ final class ReviewModel: ObservableObject {
         patches = [:]
         checkpoints = []
         selectedPath = nil
+        clearShip()
         await refresh()
+        await loadPullRequest()
     }
 
     func setScope(_ scope: ReviewScope) async {
@@ -231,6 +260,7 @@ final class ReviewModel: ObservableObject {
 
     func selectFile(_ path: String) async {
         selectedPath = path
+        checkLog = nil
         await loadPatch(path)
     }
 
@@ -375,6 +405,125 @@ final class ReviewModel: ObservableObject {
         }
         let sent = Set(sending.map(\.id))
         comments.removeAll { sent.contains($0.id) }
+        host.dismiss()
+        host.focusPane(paneID)
+        return true
+    }
+
+    // MARK: Commit, push and pull requests
+
+    /// Read the branch's pull request and its checks through `gh`.
+    func loadPullRequest() async {
+        pullRequestGeneration += 1
+        let current = pullRequestGeneration
+        let target = target
+        guard branch?.branch != nil else {
+            pullRequest = .unknown
+            pullRequestLoading = false
+            return
+        }
+        pullRequestLoading = true
+        pullRequestError = ""
+        defer { if current == pullRequestGeneration { pullRequestLoading = false } }
+        do {
+            let answer = try await call("pr_status", targetFields, as: PullRequestStatus.self)
+            guard current == pullRequestGeneration, self.target == target else { return }
+            pullRequest = answer.pullRequest.map { .open($0) } ?? PullRequestState.none
+            if let newer = answer.branch { branch = newer }
+        } catch {
+            guard current == pullRequestGeneration, self.target == target else { return }
+            pullRequest = .unknown
+            pullRequestError = error.localizedDescription
+        }
+    }
+
+    /// Commit every change in the worktree (untracked in, ignored out),
+    /// with the repository's own hooks.
+    @discardableResult
+    func commit(message: String) async -> Bool {
+        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        return await act("commit") {
+            var fields = targetFields
+            fields["message"] = .string(message)
+            let committed = try await call("git_commit", fields, as: Committed.self)
+            let files = "\(committed.files) file\(committed.files == 1 ? "" : "s")"
+            return "Committed \(committed.commit.prefix(7)) to \(committed.branch ?? "a detached HEAD"): \(committed.subject) (\(files))."
+        }
+    }
+
+    /// Push the branch to the same name on its remote. Never forced.
+    @discardableResult
+    func push() async -> Bool {
+        let pushed = await act("push") {
+            let result = try await call("git_push", targetFields, as: Pushed.self)
+            return "Pushed \(result.branch) to \(result.remote)."
+        }
+        if pushed { await loadPullRequest() }
+        return pushed
+    }
+
+    /// Push what the remote lacks, then open a pull request.
+    @discardableResult
+    func openPullRequest(title: String, body: String, base: String, draft: Bool) async -> Bool {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return false }
+        let opened = await act("pr") {
+            if branch?.needsPush ?? true {
+                _ = try await call("git_push", targetFields, as: Pushed.self)
+            }
+            var fields = targetFields
+            fields["title"] = .string(title)
+            fields["body"] = .string(body)
+            fields["draft"] = .bool(draft)
+            if !base.isEmpty { fields["base"] = .string(base) }
+            let created = try await call("pr_create", fields, as: PullRequestCreated.self)
+            return "Opened \(created.url)"
+        }
+        if opened { await loadPullRequest() }
+        return opened
+    }
+
+    /// Read a failed check's log and show it in place of the diff, for the
+    /// person to read before any of it goes to an agent.
+    func showCheckLog(_ check: PullRequestCheck) async {
+        guard let jobID = check.jobID else { return }
+        let target = target
+        let entry = CheckLogEntry(check: check)
+        checkLog = entry
+        var fields = targetFields
+        fields["job_id"] = .number(Double(jobID))
+        do {
+            let log = try await call("pr_check_log", fields, as: CheckLogAnswer.self)
+            guard checkLog == entry, self.target == target else { return }
+            checkLog = CheckLogEntry(check: check, text: log.text, truncated: log.truncated, loading: false)
+        } catch {
+            guard checkLog == entry, self.target == target else { return }
+            checkLog = CheckLogEntry(check: check, loading: false, error: error.localizedDescription)
+        }
+    }
+
+    func closeCheckLog() {
+        checkLog = nil
+    }
+
+    /// Send the shown log to `paneID`, quoted as the build's output, then
+    /// close the window on that pane. The log stays on show if it fails.
+    @discardableResult
+    func sendCheckLog(to paneID: String) -> Bool {
+        guard let log = checkLog, !log.text.isEmpty else { return false }
+        var open: PullRequest?
+        if case let .open(pr) = pullRequest { open = pr }
+        let text = ShipText.checkFailure(log, pullRequest: open, branch: branch?.branch)
+        error = ""
+        notice = ""
+        do {
+            _ = try host.deliver(text, paneID)
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
+        checkLog = nil
         host.dismiss()
         host.focusPane(paneID)
         return true

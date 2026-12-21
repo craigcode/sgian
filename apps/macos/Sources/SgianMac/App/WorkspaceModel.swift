@@ -96,7 +96,8 @@ final class WorkspaceModel: ObservableObject {
     lazy var review: ReviewModel = ReviewModel(host: ReviewHost(
         call: { [weak self] fields in
             guard let self, let client = self.client else { throw DaemonClientError.backendUnavailable }
-            return try await client.slowRequest(fields, as: JSONValue.self, timeout: 60)
+            let timeout = ShipText.timeout(for: fields["command"]?.stringValue ?? "")
+            return try await client.slowRequest(fields, as: JSONValue.self, timeout: timeout)
         },
         panes: { [weak self] in self?.panes ?? [] },
         activePaneID: { [weak self] in self?.selectedPaneID },
