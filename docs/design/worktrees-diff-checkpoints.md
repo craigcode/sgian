@@ -57,7 +57,8 @@ read it and approved that exact content:
 - When a worktree is created, an unapproved script is returned with it
   (`setup`: `approved: false`, the `hash` and the `content`) and nothing
   runs. `sgian ctl worktree create` prints it, with the command that
-  approves it.
+  approves it; the macOS Review window shows it in place of the diff, with
+  its hash, and approves exactly that hash.
 - `worktree_setup` with `approve` set to the script's SHA-256, as shown,
   records the approval and runs it. A different hash is refused, so a
   script edited after it was read cannot be approved by mistake.
@@ -310,6 +311,14 @@ check has a Log button: its log replaces the diff, to be read first, and can
 then be sent to a pane in the same words the web client uses, fenced as the
 build's output and not instructions. Nothing is sent without that step.
 
+A worktree created with an unapproved `.worktreesetup` shows the script in
+place of the diff, with its SHA-256, and runs nothing. Approve sends exactly
+that hash, so a script edited after it was shown is refused and can be read
+again; Skip leaves it unapproved. A pane asked for with the new worktree
+(agent or shell) starts only after that choice, so an agent does not begin
+in a worktree whose setup has not run. Run setup on a managed worktree runs
+an approved script in its own pane, or shows one that changed.
+
 Review requests run off the client's serial request queue, each on its own
 connection. Most wait 60 seconds; a commit or push waits six minutes (the
 daemon allows five) and a `gh` request two, so a slow diff never holds up terminal
@@ -322,4 +331,4 @@ both clients read a diff and phrase a comment the same way.
 1. A diff pane and worktree controls in the native Windows client.
 2. Comments on a range of lines, and a record of sent comments in the ledger.
 3. Pull requests on hosts other than GitHub.
-4. Setup scripts on Windows, and a client view for approving one.
+4. Setup scripts on Windows, and approving one from the web client.

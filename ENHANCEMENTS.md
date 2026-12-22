@@ -414,10 +414,11 @@ access were already level; the gaps are below, in build order.
   to an agent after you have read it.
 - Shipped in the macOS app: a Review window with worktrees, diffs,
   checkpoints, line comments sent to an agent pane, and commit, push and pull
-  requests with a failed check's log sent to an agent after you have read it.
+  requests with a failed check's log sent to an agent after you have read it,
+  and a setup script shown in full for approval before it runs.
 - Open: the same panel in the native Windows client; pull requests on hosts
-  other than GitHub; setup scripts on Windows and a client view for approving
-  one.
+  other than GitHub; setup scripts on Windows, and approving one from the web
+  client.
 
 **Phase 2: notifications and status.** Native macOS and Windows
 notifications on needs-input and done. Read the OSC 7501 program status

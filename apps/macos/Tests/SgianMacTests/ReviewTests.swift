@@ -485,3 +485,93 @@ private func branchStatus(_ json: String = branchJSON) -> BranchStatus {
     #expect(daemon.dismissed == 1)
     #expect(daemon.focused == ["pane-2"])
 }
+
+// MARK: Setup scripts
+
+private let createdWithSetup = """
+{"name":"next","path":"/w/.sgian/worktrees/next","branch":"next","head":"c","main":false,"managed":true,
+ "dirty":false,"locked":false,"prunable":false,"branch_created":true,"copied":[],"skipped":[],
+ "setup":{"file":".worktreesetup","hash":"abc123","approved":false,"content":"npm install\\n"}}
+"""
+
+@MainActor
+@Test func anUnapprovedSetupScriptHoldsTheAgentUntilItIsApproved() async {
+    let daemon = FakeDaemon()
+    daemon.replies["worktree_create"] = { _ in createdWithSetup }
+    let review = ReviewModel(host: daemon.host)
+    await review.open()
+    #expect(await review.createWorktree(name: "next", start: .agent))
+    // Nothing runs and no pane starts until the script is read.
+    #expect(review.pendingSetup?.content == "npm install\n")
+    #expect(review.pendingSetup?.then == .agent)
+    #expect(review.notice.contains("needs your approval before it runs"))
+    #expect(daemon.started.isEmpty)
+    #expect(daemon.dismissed == 0)
+    #expect(daemon.sent("worktree_setup").isEmpty)
+
+    daemon.replies["worktree_setup"] = { _ in #"{"file":".worktreesetup","hash":"abc123","approved":true,"pane_id":"pane-9"}"# }
+    await review.approveSetup()
+    let approval = daemon.sent("worktree_setup").last
+    #expect(approval?["name"] == .string("next"))
+    #expect(approval?["approve"] == .string("abc123"))
+    #expect(review.pendingSetup == nil)
+    #expect(daemon.started.first?.0 == "/w/.sgian/worktrees/next")
+    #expect(daemon.started.first?.1 == .agent)
+    #expect(daemon.dismissed == 1)
+}
+
+@MainActor
+@Test func skippingASetupScriptStartsThePaneWithoutApprovingIt() async {
+    let daemon = FakeDaemon()
+    daemon.replies["worktree_create"] = { _ in createdWithSetup }
+    let review = ReviewModel(host: daemon.host)
+    await review.open()
+    await review.createWorktree(name: "next", start: .shell)
+    await review.skipSetup()
+    #expect(daemon.sent("worktree_setup").isEmpty)
+    #expect(daemon.started.first?.1 == .shell)
+    #expect(daemon.dismissed == 1)
+    #expect(review.pendingSetup == nil)
+}
+
+@MainActor
+@Test func aChangedSetupScriptIsRefusedAndStaysOnShow() async {
+    let daemon = FakeDaemon()
+    daemon.replies["worktree_setup"] = { fields in
+        if fields["approve"] != nil {
+            throw ReviewError(".worktreesetup changed since it was read, so it was not approved; read it again")
+        }
+        return #"{"file":".worktreesetup","hash":"abc123","approved":false,"content":"make\n"}"#
+    }
+    let review = ReviewModel(host: daemon.host)
+    await review.open()
+    await review.runSetup(in: review.selectedWorktree!)
+    #expect(review.pendingSetup?.worktree == "fix")
+    #expect(review.pendingSetup?.then == nil)
+    await review.approveSetup()
+    #expect(review.error.contains("changed since it was read"))
+    #expect(review.pendingSetup != nil)
+    #expect(daemon.started.isEmpty)
+
+    // Another worktree's view drops it; the script stays unapproved.
+    await review.setTarget(nil)
+    #expect(review.pendingSetup == nil)
+}
+
+@MainActor
+@Test func anApprovedSetupScriptJustRuns() async {
+    let daemon = FakeDaemon()
+    daemon.replies["worktree_setup"] = { _ in #"{"file":".worktreesetup","hash":"abc123","approved":true,"pane_id":"pane-9"}"# }
+    daemon.replies["worktree_create"] = { _ in
+        createdWithSetup.replacingOccurrences(of: #""approved":false,"content":"npm install\n""#, with: #""approved":true,"pane_id":"pane-9""#)
+    }
+    let review = ReviewModel(host: daemon.host)
+    await review.open()
+    await review.runSetup(in: review.selectedWorktree!)
+    #expect(review.pendingSetup == nil)
+    #expect(review.notice == "Its .worktreesetup is running in the pane setup fix.")
+
+    #expect(await review.createWorktree(name: "next"))
+    #expect(review.pendingSetup == nil)
+    #expect(review.notice == "Created next on branch next. Its .worktreesetup is running in the pane setup next.")
+}
