@@ -26,7 +26,9 @@ struct ReviewView: View {
                 }
                 .frame(minWidth: 280, idealWidth: 320, maxWidth: 420)
                 Group {
-                    if let log = review.checkLog {
+                    if let setup = review.pendingSetup {
+                        SetupApprovalPane(review: review, setup: setup)
+                    } else if let log = review.checkLog {
                         CheckLogPane(model: model, review: review, log: log)
                     } else {
                         FileDiffView(review: review)
@@ -172,6 +174,8 @@ private struct WorktreeSection: View {
             Button("New agent here") { Task { await review.startPane(in: entry, kind: .agent) } }
             Button("New shell here") { Task { await review.startPane(in: entry, kind: .shell) } }
             if entry.managed {
+                Button("Run setup") { Task { await review.runSetup(in: entry) } }
+                    .help("Run this worktree's .worktreesetup, or show it for approval first")
                 Button("Remove…") { removing = entry }
             }
         }

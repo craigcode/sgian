@@ -37,6 +37,37 @@ struct WorktreeCreated: Decodable, Sendable {
     var path: String
     var branch: String?
     var skipped: [IncludeSkip]?
+    /// nil without a `.worktreesetup`.
+    var setup: SetupAnswer?
+}
+
+/// A worktree's `.worktreesetup`, as `worktree_create` and `worktree_setup`
+/// return it: started (`paneID`), waiting for approval (`content`), or a
+/// problem reading it (`error`).
+struct SetupAnswer: Decodable, Equatable, Sendable {
+    var file: String?
+    var hash: String?
+    var approved: Bool?
+    var content: String?
+    var paneID: String?
+    var error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case file, hash, approved, content, error
+        case paneID = "pane_id"
+    }
+}
+
+/// A setup script on show for the person to read and approve.
+struct SetupApproval: Equatable, Sendable {
+    /// The managed worktree it belongs to.
+    var worktree: String
+    var path: String
+    var file: String
+    var hash: String
+    var content: String
+    /// The pane to start in the worktree once the script is dealt with.
+    var then: PaneKind?
 }
 
 struct WorktreeRemoved: Decodable, Sendable {
