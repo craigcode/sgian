@@ -174,6 +174,8 @@ struct NativeCommandPalette: View {
             ("New Antigravity agent", { model.createAgent(backend: .antigravity) }),
             ("Zoom / Show all panes", { model.toggleZoom() }),
             ("Find in terminal", { model.showingSearch = true }),
+            // After the palette's own sheet has gone: a window shows one at a time.
+            ("Review changes…", { DispatchQueue.main.async { model.openReview() } }),
             ("Open workspace…", { model.chooseWorkspace() }),
             ("Reconnect", { model.reconnect() }),
             ("Take keyboard for active pane", { model.takeLease() }),

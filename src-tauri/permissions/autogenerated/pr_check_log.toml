@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pr-check-log"
+description = "Enables the pr_check_log command without any pre-configured scope."
+commands.allow = ["pr_check_log"]
+
+[[permission]]
+identifier = "deny-pr-check-log"
+description = "Denies the pr_check_log command without any pre-configured scope."
+commands.deny = ["pr_check_log"]
