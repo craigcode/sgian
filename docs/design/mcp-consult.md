@@ -180,11 +180,19 @@ the project's merged ledger and dossier include it.
 ## Identity and installation
 
 `sgian mcp` connects as `ctl` does: the workspace token, or
-`SGIAN_CLIENT_TOKEN` when set. It reaches the daemon, starting one if
-none is running, on its first tool call and not when it starts: an agent
-starts every registered server in every session, and answering
-`initialize` and `tools/list` must not start a daemon in each folder an
-agent is opened in. `sgian mcp install <claude|codex|antigravity>`
+`SGIAN_CLIENT_TOKEN` when set. It starts a daemon only for a
+consultation. An agent starts every registered server in every session,
+so answering `initialize` and `tools/list` must not start a daemon in
+each folder an agent is opened in. Nor must `sgian_agents`: Antigravity
+calls it without asking the person, where it holds `sgian_consult` for
+approval, so a listing that started a daemon would start one before
+anyone had agreed to anything. `sgian_agents` asks a daemon that is
+already running; with none, `sgian mcp` builds the same listing itself
+from the two configuration files a daemon would read and from which
+reviewer CLIs are installed, in the environment the asking agent gave it.
+A configuration a daemon would refuse to start with is reported as the
+tool's error. For a remote workspace (`--machine`) the listing is always
+the remote daemon's. `sgian mcp install <claude|codex|antigravity>`
 prints the registration command for that agent and runs it only with
 `--apply`. It never edits an agent's permission settings or pre-approves
 its own tools, in line with "Not copying" in `ENHANCEMENTS.md` §7. Codex and
@@ -305,8 +313,10 @@ every reviewer.
    - Antigravity runs `sgian_agents` without asking and asks before
      `sgian_consult`; headless, it denied the consultation. The run above
      allowed the three tools with `--settings`, which lasts one session.
-     Because the listing is not held, Antigravity can start a daemon in a
-     project folder before a person has approved anything.
+     Because the listing is not held, Antigravity started a daemon in the
+     project folder before a person had approved anything. Fixed in
+     step 1: the listing no longer starts a daemon ("Identity and
+     installation").
    - The Antigravity reviewer reported that shell commands were refused by
      a permission rule, so it could not list files or read git history.
 

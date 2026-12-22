@@ -1,9 +1,10 @@
 //! `sgian mcp`: a Model Context Protocol server over stdio, as a third front
 //! end beside the GUI clients and `ctl` (`docs/design/mcp-consult.md`).
 //!
-//! It keeps no state and decides nothing. Each tool is one daemon request
-//! under this process's credential, so scopes, the ledger and the limits
-//! apply exactly as they do to `ctl`.
+//! It keeps no state and decides nothing. A consultation is one daemon
+//! request under this process's credential, so scopes, the ledger and the
+//! limits apply exactly as they do to `ctl`. Listing the reviewers is the
+//! one call answered without a daemon when none is running.
 
 use super::*;
 
@@ -37,19 +38,31 @@ pub(crate) struct ConsultArgs {
     pub(crate) model: Option<String>,
 }
 
-/// Reaches the daemon on the first tool call, not when the server starts.
-/// An agent starts every registered MCP server in every session, so
-/// connecting at startup would start a daemon for each folder an agent is
-/// opened in, whether or not anyone there ever consults.
+/// Starts a daemon only for a consultation, never when the server starts
+/// or when the reviewers are listed. An agent starts every registered MCP
+/// server in every session, and some agents call a listing tool without
+/// asking the person first, so either would start a daemon in a folder
+/// where nobody has agreed to a consultation.
 pub(crate) struct DaemonBackend<'a> {
+    /// Reaches the daemon, starting one if none is running.
     connect: &'a dyn Fn() -> Result<DaemonClient, String>,
+    /// Reaches a daemon only if one is already running.
+    existing: &'a dyn Fn() -> Result<DaemonClient, String>,
+    /// The reviewer listing when no daemon is running.
+    listing: &'a dyn Fn() -> Result<Value, String>,
     client: std::cell::OnceCell<DaemonClient>,
 }
 
 impl<'a> DaemonBackend<'a> {
-    pub(crate) fn new(connect: &'a dyn Fn() -> Result<DaemonClient, String>) -> Self {
+    pub(crate) fn new(
+        connect: &'a dyn Fn() -> Result<DaemonClient, String>,
+        existing: &'a dyn Fn() -> Result<DaemonClient, String>,
+        listing: &'a dyn Fn() -> Result<Value, String>,
+    ) -> Self {
         Self {
             connect,
+            existing,
+            listing,
             client: std::cell::OnceCell::new(),
         }
     }
@@ -65,7 +78,16 @@ impl<'a> DaemonBackend<'a> {
 
 impl McpBackend for DaemonBackend<'_> {
     fn agents(&self) -> Result<Value, String> {
-        self.client()?.request(DaemonRequest::ConsultAgents)
+        // A running daemon is the authority: it holds the configuration in
+        // force. The client found here is not kept, since it would not
+        // start a daemon for a later consultation.
+        if let Some(client) = self.client.get() {
+            return client.request(DaemonRequest::ConsultAgents);
+        }
+        match (self.existing)() {
+            Ok(client) => client.request(DaemonRequest::ConsultAgents),
+            Err(_) => (self.listing)(),
+        }
     }
 
     fn consult(&self, args: ConsultArgs) -> Result<Value, String> {
@@ -362,11 +384,13 @@ pub(crate) fn mcp_serve(
 
 pub(crate) fn control_mcp(
     connect: &dyn Fn() -> Result<DaemonClient, String>,
+    existing: &dyn Fn() -> Result<DaemonClient, String>,
+    listing: &dyn Fn() -> Result<Value, String>,
 ) -> Result<(), String> {
     let inside_consultation = std::env::var_os(CONSULT_DEPTH_ENV).is_some();
     let stdin = std::io::stdin();
     mcp_serve(
-        &DaemonBackend::new(connect),
+        &DaemonBackend::new(connect, existing, listing),
         stdin.lock(),
         std::io::stdout().lock(),
         inside_consultation,

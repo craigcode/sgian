@@ -205,7 +205,9 @@ after a daemon restart `consult_result` no longer knows an earlier id, and
 the pane, its conversation and its ledger remain. Config gains
 `consult_timeout_ms` (default 600000) and `consult_max_running` (default 3).
 `sgian mcp` (also `sgian ctl mcp`) serves these as the MCP tools
-`sgian_agents`, `sgian_consult` and `sgian_consult_result` over stdio.
+`sgian_agents`, `sgian_consult` and `sgian_consult_result` over stdio. It
+starts a daemon only for `sgian_consult`; with none running it answers
+`sgian_agents` itself, with the same fields `consult_agents` returns.
 `consult_agents` also returns `workspace`, the directory the daemon serves,
 so an agent can tell which workspace it is consulting in.
 An agent backend, wherever one is named (`agent_backend` on a profile, the
