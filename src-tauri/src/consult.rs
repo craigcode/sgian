@@ -304,6 +304,88 @@ fn new_consult_id() -> Result<String, String> {
     Ok(format!("c-{}", hex_encode(&bytes)))
 }
 
+/// What `sgian_agents` answers: each reviewer, whether its CLI is installed
+/// and how it is kept read-only, and the limits. It needs a configuration
+/// and a folder, not a running daemon, so `sgian mcp` can answer it for a
+/// folder that has none.
+pub(crate) fn consult_agents_listing(config: &Config, cwd: &Path) -> Value {
+    let agent_config = config.agent_config();
+    let reviewers: Vec<Value> = [
+        AgentBackendKind::Codex,
+        AgentBackendKind::Claude,
+        AgentBackendKind::Gemini,
+        AgentBackendKind::Droid,
+    ]
+    .into_iter()
+    .map(|backend| {
+        let mut entry = json!({ "reviewer": backend.as_str() });
+        match consult_reviewer_enforcement(backend) {
+            Ok(enforcement) => {
+                let installed = consult_reviewer_installed(&agent_config, backend, cwd);
+                entry["available"] = json!(installed.is_ok());
+                entry["enforcement"] = json!(enforcement);
+                if let Err(reason) = installed {
+                    entry["reason"] = json!(reason);
+                }
+            }
+            Err(reason) => {
+                entry["available"] = json!(false);
+                entry["reason"] = json!(reason);
+            }
+        }
+        entry
+    })
+    .collect();
+    json!({
+        "reviewers": reviewers,
+        "timeout_ms": config.consult_timeout().as_millis() as u64,
+        "max_running": config.consult_max_running(),
+        "answer_max_bytes": CONSULT_ANSWER_MAX_BYTES,
+    })
+}
+
+/// The listing for a workspace with no daemon running, from the same two
+/// configuration files a daemon started there would read. It starts
+/// nothing and creates nothing. A configuration a daemon would refuse to
+/// start with is an error here too, not a listing built on defaults.
+pub(crate) fn consult_agents_listing_from_disk(cwd: &Path) -> Result<Value, String> {
+    let data_dir = workspace_data_dir_for(cwd, &workspace_key(cwd));
+    let (config, warnings) = load_config(&data_dir);
+    if !warnings.is_empty() {
+        return Err(format!("invalid configuration: {}", warnings.join("; ")));
+    }
+    Ok(consult_agents_listing(&config, cwd))
+}
+
+#[cfg(any(unix, windows))]
+fn consult_reviewer_installed(
+    agent_config: &AgentSpawnConfig,
+    backend: AgentBackendKind,
+    cwd: &Path,
+) -> Result<(), String> {
+    let plan = AgentSpawnPlan {
+        backend,
+        bin: resolve_provider_bin(agent_config, backend),
+        args: Vec::new(),
+        env: HashMap::new(),
+        scrub_env: Vec::new(),
+        cwd: cwd.to_path_buf(),
+        command_str: String::new(),
+        cwd_str: String::new(),
+        initial_input: None,
+    };
+    verify_agent_bin_exists(&plan)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn consult_reviewer_installed(
+    _agent_config: &AgentSpawnConfig,
+    _backend: AgentBackendKind,
+    _cwd: &Path,
+) -> Result<(), String> {
+    Err(AGENT_UNSUPPORTED.to_string())
+}
+
 impl DaemonServer {
     fn lock_consults(&self) -> Result<MutexGuard<'_, ConsultStore>, String> {
         self.consults
@@ -312,69 +394,7 @@ impl DaemonServer {
     }
 
     pub(crate) fn handle_consult_agents(&self) -> Result<Value, String> {
-        let config = self.effective_config();
-        let agent_config = config.agent_config();
-        let reviewers: Vec<Value> = [
-            AgentBackendKind::Codex,
-            AgentBackendKind::Claude,
-            AgentBackendKind::Gemini,
-            AgentBackendKind::Droid,
-        ]
-        .into_iter()
-        .map(|backend| {
-            let mut entry = json!({ "reviewer": backend.as_str() });
-            match consult_reviewer_enforcement(backend) {
-                Ok(enforcement) => {
-                    let installed = self.consult_reviewer_installed(&agent_config, backend);
-                    entry["available"] = json!(installed.is_ok());
-                    entry["enforcement"] = json!(enforcement);
-                    if let Err(reason) = installed {
-                        entry["reason"] = json!(reason);
-                    }
-                }
-                Err(reason) => {
-                    entry["available"] = json!(false);
-                    entry["reason"] = json!(reason);
-                }
-            }
-            entry
-        })
-        .collect();
-        Ok(json!({
-            "reviewers": reviewers,
-            "timeout_ms": config.consult_timeout().as_millis() as u64,
-            "max_running": config.consult_max_running(),
-            "answer_max_bytes": CONSULT_ANSWER_MAX_BYTES,
-        }))
-    }
-
-    #[cfg(any(unix, windows))]
-    fn consult_reviewer_installed(
-        &self,
-        agent_config: &AgentSpawnConfig,
-        backend: AgentBackendKind,
-    ) -> Result<(), String> {
-        let plan = AgentSpawnPlan {
-            backend,
-            bin: resolve_provider_bin(agent_config, backend),
-            args: Vec::new(),
-            env: HashMap::new(),
-            scrub_env: Vec::new(),
-            cwd: self.cwd.clone(),
-            command_str: String::new(),
-            cwd_str: String::new(),
-            initial_input: None,
-        };
-        verify_agent_bin_exists(&plan)
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    fn consult_reviewer_installed(
-        &self,
-        _agent_config: &AgentSpawnConfig,
-        _backend: AgentBackendKind,
-    ) -> Result<(), String> {
-        Err(AGENT_UNSUPPORTED.to_string())
+        Ok(consult_agents_listing(&self.effective_config(), &self.cwd))
     }
 
     pub(crate) fn handle_consult_start(

@@ -94,7 +94,9 @@ Windows client does not show worktrees, diffs or checkpoints yet.
   `consult.started` and `consult.finished`; a reviewer is stopped after
   `consult_timeout_ms` (default ten minutes) and at most
   `consult_max_running` (default three) run at once. Claude Code and
-  Antigravity reviewers are later steps.
+  Antigravity reviewers are later steps. `sgian mcp` starts a daemon only
+  for a consultation: listing the reviewers with `sgian_agents` uses a
+  running daemon or, with none, answers from the configuration files.
 
 ## 0.2.0 - Unreleased
 
