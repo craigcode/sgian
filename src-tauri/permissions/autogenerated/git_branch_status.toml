@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-git-branch-status"
+description = "Enables the git_branch_status command without any pre-configured scope."
+commands.allow = ["git_branch_status"]
+
+[[permission]]
+identifier = "deny-git-branch-status"
+description = "Denies the git_branch_status command without any pre-configured scope."
+commands.deny = ["git_branch_status"]

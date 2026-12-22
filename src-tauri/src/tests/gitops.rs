@@ -678,6 +678,7 @@ fn ctl_worktree_diff_and_checkpoint_parsers() {
             branch: Some("fix/login".into()),
             base: Some("main".into()),
             repo: Some("api".into()),
+            skip_setup: false,
         })
     );
     assert_eq!(
@@ -905,7 +906,7 @@ fn git_requests_have_the_right_scopes_and_wire_names() {
 }
 
 #[cfg(unix)]
-fn wait_for_file(path: &Path) -> String {
+pub(crate) fn wait_for_file(path: &Path) -> String {
     for _ in 0..200 {
         if let Ok(text) = fs::read_to_string(path) {
             if !text.is_empty() {
@@ -943,6 +944,7 @@ fn daemon_runs_a_pane_in_a_worktree_and_reviews_its_changes() {
             name: "fix-login".into(),
             branch: None,
             base: None,
+            skip_setup: false,
         })
         .expect("create worktree");
     let path = PathBuf::from(created["path"].as_str().unwrap());
@@ -1186,6 +1188,7 @@ fn agent_messages_checkpoint_worktree_panes_automatically() {
             name: "agent".into(),
             branch: None,
             base: None,
+            skip_setup: false,
         })
         .expect("create worktree");
     let path = PathBuf::from(created["path"].as_str().unwrap());
@@ -1326,6 +1329,7 @@ fn prompt_submit_hooks_checkpoint_shell_panes_in_worktrees() {
             name: "tui".into(),
             branch: None,
             base: None,
+            skip_setup: false,
         })
         .expect("create worktree");
     let path = PathBuf::from(created["path"].as_str().unwrap());
@@ -1464,6 +1468,7 @@ fn forced_worktree_removal_never_loses_panes_to_a_refusal() {
             name: "only".into(),
             branch: None,
             base: None,
+            skip_setup: false,
         })
         .expect("create worktree");
     let path = created["path"].as_str().unwrap().to_string();

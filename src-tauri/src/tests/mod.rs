@@ -252,3 +252,5 @@ mod consult;
 mod gitops;
 #[allow(unused_imports)]
 pub(crate) use gitops::*;
+mod ship;
+mod worktree_setup;
