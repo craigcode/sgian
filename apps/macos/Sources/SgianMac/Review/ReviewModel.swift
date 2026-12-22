@@ -58,6 +58,8 @@ final class ReviewModel: ObservableObject {
     @Published private(set) var pullRequestError = ""
     /// A failed check's log, shown in place of the diff.
     @Published private(set) var checkLog: CheckLogEntry?
+    /// A setup script waiting to be read and approved, shown in place of the diff.
+    @Published private(set) var pendingSetup: SetupApproval?
 
     private let host: ReviewHost
     /// Bumped whenever what is being looked at changes, so an answer for the
@@ -196,6 +198,7 @@ final class ReviewModel: ObservableObject {
         patches = [:]
         checkpoints = []
         busy = nil
+        pendingSetup = nil
         clearShip()
         await refresh(chooseTarget: true)
         await loadPullRequest()
@@ -224,6 +227,7 @@ final class ReviewModel: ObservableObject {
         error = ""
         notice = ""
         comments = []
+        pendingSetup = nil
         clearShip()
     }
 
@@ -245,6 +249,7 @@ final class ReviewModel: ObservableObject {
         patches = [:]
         checkpoints = []
         selectedPath = nil
+        if pendingSetup?.worktree != name { pendingSetup = nil }
         clearShip()
         await refresh()
         await loadPullRequest()
@@ -299,15 +304,27 @@ final class ReviewModel: ObservableObject {
             let createdName = created.name ?? name
             target = createdName
             scope = .uncommitted
+            pendingSetup = nil
+            let skipped = created.skipped?.count ?? 0
+            var message = "Created \(createdName) on branch \(created.branch ?? createdName)."
+            if skipped > 0 {
+                message += " \(skipped) file\(skipped == 1 ? "" : "s") in .worktreeinclude could not be copied."
+            }
+            if let setup = created.setup {
+                if let waiting = Self.approval(setup, worktree: createdName, path: created.path, then: start) {
+                    // Nothing runs, and no pane starts, until the person has
+                    // read the script and decided.
+                    pendingSetup = waiting
+                    return message + " Its \(waiting.file) needs your approval before it runs."
+                }
+                message += " " + Self.setupNote(setup, worktree: createdName)
+            }
             if let start {
                 try await host.startPane(created.path, start, createdName)
                 dismissAfter = true
                 return ""
             }
-            let skipped = created.skipped?.count ?? 0
-            let note = skipped == 0 ? "" :
-                " \(skipped) file\(skipped == 1 ? "" : "s") in .worktreeinclude could not be copied."
-            return "Created \(createdName) on branch \(created.branch ?? createdName).\(note)"
+            return message
         }
         if dismissAfter { host.dismiss() }
         return ok
@@ -364,6 +381,85 @@ final class ReviewModel: ObservableObject {
             scope = .uncommitted
             return "Restored checkpoint \(id). To undo this, restore checkpoint \(restored.undo.id)."
         }
+    }
+
+    // MARK: Setup scripts
+
+    /// The approval to show for `setup`, when it is waiting for one.
+    private static func approval(_ setup: SetupAnswer, worktree: String, path: String, then: PaneKind?) -> SetupApproval? {
+        guard setup.approved == false, let hash = setup.hash, let content = setup.content else { return nil }
+        return SetupApproval(worktree: worktree, path: path, file: setup.file ?? ".worktreesetup",
+                             hash: hash, content: content, then: then)
+    }
+
+    /// A started script or a setup problem, in words.
+    private static func setupNote(_ setup: SetupAnswer, worktree: String) -> String {
+        if let error = setup.error { return "Setup did not run: \(error)" }
+        if setup.paneID != nil { return "Its \(setup.file ?? ".worktreesetup") is running in the pane setup \(worktree)." }
+        return ""
+    }
+
+    /// Run `worktree`'s setup script if its content is approved, else show
+    /// it for approval.
+    func runSetup(in worktree: WorktreeEntry) async {
+        guard let name = worktree.name else { return }
+        await runSetup(name: name, path: worktree.path)
+    }
+
+    /// Read the script on show again, after it changed.
+    func rereadSetup() async {
+        guard let waiting = pendingSetup else { return }
+        await runSetup(name: waiting.worktree, path: waiting.path, then: waiting.then)
+    }
+
+    private func runSetup(name: String, path: String, then: PaneKind? = nil) async {
+        await act("setup") {
+            let setup = try await call("worktree_setup", ["name": .string(name)], as: SetupAnswer.self)
+            if let waiting = Self.approval(setup, worktree: name, path: path, then: then) {
+                pendingSetup = waiting
+                return "Read \(waiting.file) before approving it."
+            }
+            pendingSetup = nil
+            return Self.setupNote(setup, worktree: name)
+        }
+    }
+
+    /// Approve the script on show, exactly as read, and run it; then start
+    /// the pane that was waiting for it.
+    func approveSetup() async {
+        guard let waiting = pendingSetup else { return }
+        var dismissAfter = false
+        await act("setup") {
+            let setup = try await call("worktree_setup", [
+                "name": .string(waiting.worktree),
+                "approve": .string(waiting.hash),
+            ], as: SetupAnswer.self)
+            pendingSetup = nil
+            let note = Self.setupNote(setup, worktree: waiting.worktree)
+            if let then = waiting.then {
+                try await host.startPane(waiting.path, then, waiting.worktree)
+                dismissAfter = true
+            }
+            return note
+        }
+        if dismissAfter { host.dismiss() }
+    }
+
+    /// Leave the script unapproved; start the pane that was waiting for it.
+    func skipSetup() async {
+        guard let waiting = pendingSetup else { return }
+        pendingSetup = nil
+        guard let then = waiting.then else {
+            notice = "\(waiting.file) was not run. Run setup from the worktree when you want it."
+            return
+        }
+        var dismissAfter = false
+        await act("start") {
+            try await host.startPane(waiting.path, then, waiting.worktree)
+            dismissAfter = true
+            return ""
+        }
+        if dismissAfter { host.dismiss() }
     }
 
     // MARK: Comments
