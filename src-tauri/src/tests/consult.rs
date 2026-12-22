@@ -739,7 +739,7 @@ fn mcp_lines(out: Vec<u8>) -> Vec<Value> {
 }
 
 #[test]
-fn mcp_server_reaches_the_daemon_only_on_a_tool_call() {
+fn mcp_server_starts_a_daemon_only_for_a_consultation() {
     const HANDSHAKE: &str = concat!(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
         "\n",
@@ -750,16 +750,27 @@ fn mcp_server_reaches_the_daemon_only_on_a_tool_call() {
     );
     const AGENTS: &str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sgian_agents","arguments":{}}}"#;
 
+    const CONSULT: &str = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sgian_consult","arguments":{"reviewer":"codex","question":"Is it right?"}}}"#;
+
     // An agent that starts the server, lists its tools and never calls one
     // must not cause a daemon to be reached or started.
-    let connects = Cell::new(0);
+    let spawns = Cell::new(0);
     let refuse = || -> Result<DaemonClient, String> {
-        connects.set(connects.get() + 1);
+        spawns.set(spawns.get() + 1);
         Err("no daemon here".to_string())
+    };
+    let looks = Cell::new(0);
+    let none_running = || -> Result<DaemonClient, String> {
+        looks.set(looks.get() + 1);
+        Err("no daemon running".to_string())
+    };
+    let folder = tempfile::tempdir().expect("folder");
+    let local = || -> Result<Value, String> {
+        Ok(consult_agents_listing(&Config::default(), folder.path()))
     };
     let mut out = Vec::new();
     mcp_serve(
-        &DaemonBackend::new(&refuse),
+        &DaemonBackend::new(&refuse, &none_running, &local),
         HANDSHAKE.as_bytes(),
         &mut out,
         false,
@@ -768,38 +779,56 @@ fn mcp_server_reaches_the_daemon_only_on_a_tool_call() {
     let replies = mcp_lines(out);
     assert_eq!(replies.len(), 2, "{replies:?}");
     assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 3);
-    assert_eq!(connects.get(), 0);
+    assert_eq!((spawns.get(), looks.get()), (0, 0));
 
-    // A tool call does reach for it, and a failure to is the tool's error.
+    // Listing the reviewers looks for a running daemon and, finding none,
+    // answers from the configuration without starting one: some agents
+    // call the listing before a person has agreed to anything. Only the
+    // consultation that follows starts a daemon, and a failure to is the
+    // tool's error.
     let mut out = Vec::new();
     mcp_serve(
-        &DaemonBackend::new(&refuse),
-        format!("{HANDSHAKE}{AGENTS}\n").as_bytes(),
+        &DaemonBackend::new(&refuse, &none_running, &local),
+        format!("{HANDSHAKE}{AGENTS}\n{CONSULT}\n").as_bytes(),
         &mut out,
         false,
     )
     .expect("serve");
     let replies = mcp_lines(out);
-    assert_eq!(connects.get(), 1);
-    assert_eq!(replies[2]["result"]["isError"], json!(true), "{replies:?}");
-    assert!(
+    assert_eq!((spawns.get(), looks.get()), (1, 1));
+    assert_ne!(replies[2]["result"]["isError"], json!(true), "{replies:?}");
+    let listed: Value = serde_json::from_str(
         replies[2]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("listing text"),
+    )
+    .expect("listing json");
+    assert_eq!(
+        listed,
+        consult_agents_listing(&Config::default(), folder.path())
+    );
+    assert_eq!(replies[3]["result"]["isError"], json!(true), "{replies:?}");
+    assert!(
+        replies[3]["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("no daemon here"),
         "{replies:?}"
     );
 
-    // Against a real daemon it connects once, however many calls follow.
+    // With a daemon already running the listing is the daemon's, the
+    // local one is not used, and still nothing is started.
     let daemon = TestDaemon::spawn(Config::default());
-    let connects = Cell::new(0);
-    let connect = || -> Result<DaemonClient, String> {
-        connects.set(connects.get() + 1);
-        Ok(daemon.client())
+    let spawns = Cell::new(0);
+    let refuse = || -> Result<DaemonClient, String> {
+        spawns.set(spawns.get() + 1);
+        Err("no daemon here".to_string())
     };
+    let running = || -> Result<DaemonClient, String> { Ok(daemon.client()) };
+    let unused = || -> Result<Value, String> { Err("the local listing was used".to_string()) };
     let mut out = Vec::new();
     mcp_serve(
-        &DaemonBackend::new(&connect),
+        &DaemonBackend::new(&refuse, &running, &unused),
         format!(
             "{HANDSHAKE}{AGENTS}\n{}\n",
             AGENTS.replace(r#""id":3"#, r#""id":4"#)
@@ -810,17 +839,51 @@ fn mcp_server_reaches_the_daemon_only_on_a_tool_call() {
     )
     .expect("serve");
     let replies = mcp_lines(out);
-    assert_eq!(connects.get(), 1);
+    assert_eq!(spawns.get(), 0);
     for reply in &replies[2..] {
         assert_ne!(reply["result"]["isError"], json!(true), "{reply}");
+        let listed: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())
+                .expect("listing json");
+        // The daemon and the server without one give the same answer.
+        assert_eq!(
+            listed,
+            consult_agents_listing(&Config::default(), &daemon.cwd)
+        );
+    }
+
+    // A consultation still connects once, however many calls follow. The
+    // reviewer is one the daemon refuses, so no real agent CLI is started.
+    let refused = CONSULT.replace("codex", "nobody");
+    let connects = Cell::new(0);
+    let connect = || -> Result<DaemonClient, String> {
+        connects.set(connects.get() + 1);
+        Ok(daemon.client())
+    };
+    let mut out = Vec::new();
+    mcp_serve(
+        &DaemonBackend::new(&connect, &running, &unused),
+        format!(
+            "{HANDSHAKE}{refused}\n{}\n{AGENTS}\n",
+            refused.replace(r#""id":4"#, r#""id":5"#)
+        )
+        .as_bytes(),
+        &mut out,
+        false,
+    )
+    .expect("serve");
+    let replies = mcp_lines(out);
+    assert_eq!(replies.len(), 5);
+    for reply in &replies[2..4] {
         assert!(
             reply["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("reviewers"),
+                .contains("unknown reviewer"),
             "{reply}"
         );
     }
+    assert_eq!(connects.get(), 1);
     daemon.shutdown();
 }
 

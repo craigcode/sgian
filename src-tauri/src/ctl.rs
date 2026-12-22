@@ -790,8 +790,16 @@ pub(crate) fn run_control_cli_from_args(args: &[String]) -> Result<(), String> {
         }
         "mcp" => {
             ensure_no_extra_args("mcp", &sub_args)?;
-            // No daemon yet: the server starts one on its first tool call.
-            mcp::control_mcp(&connect_or_spawn)
+            // No daemon yet: the server starts one for a consultation, and
+            // lists reviewers without one. A remote workspace's listing is
+            // its own daemon's to give, never this machine's configuration.
+            let listing = || -> Result<Value, String> {
+                match effective_machine.as_deref() {
+                    Some(_) => connect_existing()?.request(DaemonRequest::ConsultAgents),
+                    None => consult_agents_listing_from_disk(&options.workspace),
+                }
+            };
+            mcp::control_mcp(&connect_or_spawn, &connect_existing, &listing)
         }
         "new" => {
             let client = connect_or_spawn()?;
