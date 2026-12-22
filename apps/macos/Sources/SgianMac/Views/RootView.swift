@@ -15,6 +15,7 @@ struct RootView: View {
         .toolbar { toolbar }
         .task { model.start() }
         .sheet(isPresented: $model.showingCommands) { NativeCommandPalette(model: model) }
+        .sheet(isPresented: $model.showingReview) { ReviewView(model: model, review: model.review) }
         .sheet(item: $model.leaseDialog) { dialog in LeaseDialogView(model: model, dialog: dialog) }
         .confirmationDialog("Close pane?", isPresented: Binding(
             get: { model.panePendingClose != nil },
@@ -61,6 +62,11 @@ struct RootView: View {
                 Label(model.zoomed ? "Show All Panes" : "Zoom Pane", systemImage: "arrow.up.left.and.arrow.down.right")
             }
             Button { model.showingCommands = true } label: { Label("Commands", systemImage: "command") }
+            Button { model.openReview() } label: {
+                Label("Review Changes", systemImage: "doc.text.magnifyingglass")
+            }
+            .help("Review changes, worktrees and checkpoints (⌥⌘R)")
+            .disabled(model.status != .connected)
             Menu {
                 Button("Claude") { model.createAgent(backend: .claude) }
                 Button("Factory Droid") { model.createAgent(backend: .droid) }

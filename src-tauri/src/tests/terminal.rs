@@ -4903,3 +4903,43 @@ fn unix_default_shell_uses_a_portable_linux_fallback() {
         "/custom/fish"
     );
 }
+
+/// A fast-exiting child must not lose its output while other threads fork.
+/// Without the daemon's slave hold, a child forked concurrently could make
+/// the slave's last close, and macOS then dropped the unread output (about 1
+/// spawn in 80 here, and the flaky empty `grant_output` on CI). Ignored by
+/// default because it needs hundreds of spawns to catch a regression; run it
+/// after touching the PTY spawn or reader path:
+/// `cargo test --lib -- --ignored fast_exit_output_survives_concurrent_forks`
+#[cfg(unix)]
+#[test]
+#[ignore = "slow stress test: run by hand after PTY spawn changes"]
+fn fast_exit_output_survives_concurrent_forks() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let forker = {
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = std::process::Command::new("/usr/bin/true").status();
+            }
+        })
+    };
+    let mut lost = Vec::new();
+    for i in 0..300 {
+        let mut store = sh_terminal_store("/tmp");
+        store.shell.shell = "/bin/echo".into();
+        store.shell.args = vec![format!("marker-{i}-end")];
+        let pane = format!("pane-{i}");
+        let plan = store.plan_spawn(&pane);
+        let prepared = execute_spawn(&plan).expect("spawn should succeed");
+        let _ = store.commit_spawn(&pane, plan.size, prepared);
+        assert!(wait_until_pane_ended(&store, &pane), "pane {i} should end");
+        let text = read_scrollback(&store.router.scrollback_dir, &pane).unwrap_or_default();
+        if !text.contains(&format!("marker-{i}-end")) {
+            lost.push(i);
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = forker.join();
+    assert!(lost.is_empty(), "spawns that lost their output: {lost:?}");
+}
