@@ -67,6 +67,10 @@ follow SemVer once the first public tag exists.
   approved that exact content (`sgian ctl worktree setup NAME --approve
   SHA256`); a changed script asks again. `--no-setup` skips it. macOS and
   Linux only for now.
+- The macOS Review window shows a new worktree's unapproved `.worktreesetup`
+  in place of the diff, to read and approve or skip. An agent or shell asked
+  for with the worktree waits for that choice. Run setup on a worktree runs
+  an approved script, or shows a changed one for approval.
 
 See [the design note](docs/design/worktrees-diff-checkpoints.md). The native
 Windows client does not show worktrees, diffs or checkpoints yet.
