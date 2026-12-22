@@ -1306,6 +1306,21 @@ pub struct GitTarget {
     pub repo: Option<String>,
 }
 
+/// How long a client waits for a request's answer. Most answer at once; a
+/// commit runs the repository's hooks, a push talks to the remote, and `gh`
+/// talks to GitHub, so those get as long as the daemon gives them.
+pub(crate) fn client_timeout(request: &DaemonRequest) -> Duration {
+    const MARGIN: Duration = Duration::from_secs(30);
+    match request {
+        DaemonRequest::GitCommit { .. } => ship::COMMIT_TIMEOUT + MARGIN,
+        DaemonRequest::GitPush { .. } => ship::PUSH_TIMEOUT + MARGIN,
+        DaemonRequest::PrStatus { .. }
+        | DaemonRequest::PrCreate { .. }
+        | DaemonRequest::PrCheckLog { .. } => ship::GH_TIMEOUT + MARGIN,
+        _ => daemon_client::CLIENT_READ_TIMEOUT,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum DaemonRequest {
@@ -1492,6 +1507,19 @@ enum DaemonRequest {
         branch: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base: Option<String>,
+        /// Leave the repository's setup script alone, even an approved one.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        skip_setup: bool,
+    },
+    /// Run a managed worktree's setup script (`.worktreesetup`) in a new
+    /// shell pane. An unapproved script is returned, not run; `approve`
+    /// approves it when it is the SHA-256 of the script as it is now.
+    WorktreeSetup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approve: Option<String>,
     },
     WorktreeList {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1549,6 +1577,55 @@ enum DaemonRequest {
     CheckpointClear {
         #[serde(default)]
         target: GitTarget,
+    },
+    /// Where a working tree's branch stands against its remote (`ship.rs`):
+    /// upstream, ahead/behind, the base a pull request would go into, the
+    /// commits since that base, and why a push would be refused.
+    GitBranchStatus {
+        #[serde(default)]
+        target: GitTarget,
+    },
+    /// Commit a working tree with the user's git and hooks: every change
+    /// (untracked in, ignored out), or only what is staged with `staged_only`.
+    GitCommit {
+        #[serde(default)]
+        target: GitTarget,
+        message: String,
+        #[serde(default)]
+        staged_only: bool,
+    },
+    /// Push the checked-out branch to the same name on its remote, setting
+    /// the upstream on a first push. Never forced; never the remote's
+    /// default branch.
+    GitPush {
+        #[serde(default)]
+        target: GitTarget,
+    },
+    /// The checked-out branch's pull request and its checks, through the
+    /// user's `gh`. `pull_request` is null when the branch has none.
+    PrStatus {
+        #[serde(default)]
+        target: GitTarget,
+    },
+    /// Open a pull request from the pushed branch. `base` defaults to the
+    /// branch the worktree was cut from.
+    PrCreate {
+        #[serde(default)]
+        target: GitTarget,
+        title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        #[serde(default)]
+        draft: bool,
+    },
+    /// The end of a failed GitHub Actions job's log, for a person to read
+    /// before any of it goes to an agent.
+    PrCheckLog {
+        #[serde(default)]
+        target: GitTarget,
+        job_id: u64,
     },
     /// (M6) Issue a per-client credential: the token is returned once.
     IdentityIssue {
@@ -2519,7 +2596,9 @@ mod git;
 mod gitdiff;
 mod notes;
 mod probe;
+mod ship;
 mod worktree;
+mod worktree_setup;
 use probe::*;
 /// The v2 length-prefixed framed wire envelope (architecture.md §5.1):
 /// `MAGIC b"SGN2" | u16-BE wire version | u32-BE payload length | JSON payload`.
@@ -3578,6 +3657,86 @@ impl DaemonServer {
     /// workspace; it must exist. `None` keeps the workspace default. This is
     /// not a confinement boundary (a pane's shell can `cd` anywhere); it only
     /// refuses a directory the spawn would fail on.
+    /// Create a shell pane, spawn its terminal, persist it and announce it.
+    /// `shell_override` replaces the configured shell; with `keep_shell` it
+    /// is kept for restarts too (a profile), without it only this first
+    /// spawn uses it (the worktree setup runner).
+    fn create_shell_pane(
+        &self,
+        title: Option<String>,
+        shell_override: Option<ShellConfig>,
+        pane_cwd: Option<PathBuf>,
+        keep_shell: bool,
+    ) -> Result<Pane, String> {
+        let (pane, previous_active) = {
+            let mut registry = self.lock_registry()?;
+            // (M4) Cap the pane count: every pane costs a shell, a PTY,
+            // two threads, and a vt100 model, so an unbounded CreatePane
+            // loop exhausts PIDs/fds. A persisted workspace over the cap
+            // still LOADS — only new creation is refused.
+            if registry.panes.len() >= MAX_PANES {
+                return Err(format!(
+                    "pane limit reached ({MAX_PANES}); close a pane before creating another"
+                ));
+            }
+            let previous_active = registry.active_pane_id.clone();
+            (registry.create_pane(title), previous_active)
+        };
+        tracing::info!(
+            workspace_key = %self.workspace_key,
+            pane_id = %pane.id,
+            event = "pane_create",
+            "pane created"
+        );
+        let one_off_shell = shell_override.is_some() && !keep_shell;
+        if let Some(shell) = shell_override {
+            self.lock_terminals()?
+                .pane_shells
+                .insert(pane.id.clone(), shell);
+        }
+        if let Some(pane_cwd) = pane_cwd {
+            self.lock_terminals()?
+                .pane_cwds
+                .insert(pane.id.clone(), pane_cwd);
+        }
+        // Spawn → persist → announce: a failure reported to the client
+        // must leave NOTHING committed behind (previously the pane was
+        // broadcast and persisted before the error, so a client retry
+        // duplicated it). On failure the create is rolled back — no
+        // event was ever broadcast, so subscribers have nothing to
+        // un-learn. The one accepted race: the fresh shell's first
+        // output can now reach subscribers just before PaneCreated
+        // (clients tolerate output for a not-yet-known pane).
+        let spawned = self.ensure_terminal(&pane.id);
+        if let Err(error) = spawned {
+            tracing::warn!(
+                workspace_key = %self.workspace_key,
+                pane_id = %pane.id,
+                event = "pane_end",
+                error = %error,
+                "pane shell spawn failed"
+            );
+            self.rollback_created_pane(&pane.id, previous_active);
+            return Err(error);
+        }
+        if one_off_shell {
+            // Spawned with it; a restart gets the ordinary shell.
+            self.lock_terminals()?.pane_shells.remove(&pane.id);
+        }
+        if let Err(error) = self.persist() {
+            self.rollback_created_pane(&pane.id, previous_active);
+            return Err(format!("failed to persist new pane: {error}"));
+        }
+        // A concurrent ClosePane during the fork/exec window already removed
+        // the pane (the spawn commit discarded its session): skip the
+        // announcement rather than emit PaneCreated AFTER PaneClosed.
+        if self.lock_registry()?.contains_pane(&pane.id) {
+            self.router
+                .broadcast(&DaemonEvent::PaneCreated { pane: pane.clone() });
+        }
+        Ok(pane)
+    }
+
     fn resolve_pane_cwd(&self, cwd: Option<&str>) -> Result<Option<PathBuf>, String> {
         let Some(cwd) = cwd.map(str::trim).filter(|cwd| !cwd.is_empty()) else {
             return Ok(None);
@@ -3659,6 +3818,7 @@ impl DaemonServer {
         name: &str,
         branch: Option<&str>,
         base: Option<&str>,
+        skip_setup: bool,
     ) -> Result<Value, String> {
         let repo = self.resolve_repo_dir(repo)?;
         let created = worktree::create(&self.worktree_root()?, &repo, name, branch, base)?;
@@ -3681,9 +3841,162 @@ impl DaemonServer {
                 "branch_created": created.branch_created,
             }),
         );
+        let setup = if skip_setup {
+            Value::Null
+        } else {
+            // The worktree exists either way: a setup problem is reported
+            // with it, not instead of it.
+            let path = PathBuf::from(&created.worktree.path);
+            let name = created.worktree.name.clone().unwrap_or_default();
+            self.worktree_setup_in(&repo, &name, &path, None)
+                .unwrap_or_else(|error| json!({ "error": error }))
+        };
         let mut created = json!(created);
         created["ledger"] = json!(ledger);
+        created["setup"] = setup;
         Ok(created)
+    }
+
+    /// The daemon's own data directory (the workspace's).
+    fn data_dir(&self) -> PathBuf {
+        self.persist_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    }
+
+    fn handle_worktree_setup(
+        &self,
+        repo: Option<&str>,
+        name: &str,
+        approve: Option<&str>,
+    ) -> Result<Value, String> {
+        let repo = self.resolve_repo_dir(repo)?;
+        let found = worktree::find(&self.worktree_root()?, &repo, name)?;
+        let path = PathBuf::from(&found.path);
+        let setup = self.worktree_setup_in(&repo, name, &path, approve)?;
+        if setup.is_null() {
+            return Err(format!(
+                "worktree '{name}' has no {}",
+                worktree_setup::SETUP_FILE
+            ));
+        }
+        Ok(setup)
+    }
+
+    /// Run `worktree`'s setup script when its content is approved, first
+    /// approving it when `approve` names that content. Null when there is
+    /// no script. Otherwise the script's `hash` and `approved`; with
+    /// `pane_id` when it was started, and its `content` when it was not.
+    fn worktree_setup_in(
+        &self,
+        repo: &Path,
+        name: &str,
+        worktree: &Path,
+        approve: Option<&str>,
+    ) -> Result<Value, String> {
+        let Some(script) = worktree_setup::read(worktree)? else {
+            return Ok(Value::Null);
+        };
+        let repo_key = Self::git_ledger_key(repo)
+            .ok_or_else(|| "could not identify the repository".to_string())?;
+        let data_dir = self.data_dir();
+        let mut approvals = worktree_setup::Approvals::load(&data_dir)?;
+        if let Some(approve) = approve {
+            if approve.trim() != script.hash {
+                return Err(format!(
+                    "{} changed since it was read, so it was not approved; read it again",
+                    worktree_setup::SETUP_FILE
+                ));
+            }
+            if approvals.approve(&repo_key, &script.hash) {
+                approvals.save(&data_dir)?;
+                self.ledger_git(
+                    repo,
+                    None,
+                    "worktree.setup_approved",
+                    json!({ "file": worktree_setup::SETUP_FILE, "hash": script.hash }),
+                );
+            }
+        }
+        if !approvals.is_approved(&repo_key, &script.hash) {
+            return Ok(json!({
+                "file": worktree_setup::SETUP_FILE,
+                "hash": script.hash,
+                "approved": false,
+                "content": script.content,
+            }));
+        }
+        let pane_id = self.start_setup_pane(repo, name, worktree, &script)?;
+        tracing::info!(
+            workspace_key = %self.workspace_key,
+            event = "worktree_setup",
+            pane_id = %pane_id,
+            hash = %script.hash,
+            "worktree setup started"
+        );
+        self.ledger_git(
+            repo,
+            Some(&pane_id),
+            "worktree.setup_started",
+            json!({ "name": name, "path": worktree, "hash": script.hash }),
+        );
+        Ok(json!({
+            "file": worktree_setup::SETUP_FILE,
+            "hash": script.hash,
+            "approved": true,
+            "pane_id": pane_id,
+        }))
+    }
+
+    /// Open a shell pane in `worktree` that runs the staged script, then
+    /// becomes the person's ordinary shell.
+    #[cfg(unix)]
+    fn start_setup_pane(
+        &self,
+        repo: &Path,
+        name: &str,
+        worktree: &Path,
+        script: &worktree_setup::SetupScript,
+    ) -> Result<String, String> {
+        let staged = worktree_setup::stage(&self.data_dir(), script)?;
+        let mut shell = self.effective_config().shell_config();
+        let args = worktree_setup::runner_args(&staged, &shell.shell, &shell.args);
+        shell.shell = "/bin/sh".to_string();
+        shell.args = args;
+        let main = worktree::main_checkout(repo).unwrap_or_else(|_| repo.to_path_buf());
+        for (key, value) in [
+            ("SGIAN_SETUP_FILE", worktree_setup::SETUP_FILE.to_string()),
+            ("SGIAN_WORKTREE_NAME", name.to_string()),
+            (
+                "SGIAN_WORKTREE_PATH",
+                worktree.to_string_lossy().to_string(),
+            ),
+            ("SGIAN_REPO_ROOT", main.to_string_lossy().to_string()),
+        ] {
+            shell.env.insert(key.to_string(), value);
+        }
+        let pane = self.create_shell_pane(
+            Some(format!("setup {name}")),
+            Some(shell),
+            Some(worktree.to_path_buf()),
+            false,
+        )?;
+        Ok(pane.id)
+    }
+
+    #[cfg(not(unix))]
+    fn start_setup_pane(
+        &self,
+        _repo: &Path,
+        _name: &str,
+        _worktree: &Path,
+        _script: &worktree_setup::SetupScript,
+    ) -> Result<String, String> {
+        Err(format!(
+            "{} runs only on macOS and Linux for now",
+            worktree_setup::SETUP_FILE
+        ))
     }
 
     fn handle_worktree_list(&self, repo: Option<&str>) -> Result<Value, String> {
@@ -3872,6 +4185,98 @@ impl DaemonServer {
         };
         let options = gitdiff::DiffOptions { path, stat_only };
         Ok(json!(gitdiff::run(&dir, &plan, &options)?))
+    }
+
+    fn handle_git_commit(
+        &self,
+        target: &GitTarget,
+        message: &str,
+        staged_only: bool,
+    ) -> Result<Value, String> {
+        let dir = self.resolve_git_target(target)?;
+        let committed = ship::commit(&dir, message, !staged_only)?;
+        tracing::info!(
+            workspace_key = %self.workspace_key,
+            event = "git_commit",
+            root = %committed.root,
+            commit = %committed.commit,
+            "working tree committed"
+        );
+        let ledger = self.ledger_git(
+            &dir,
+            target.pane_id.as_deref(),
+            "git.committed",
+            json!({
+                "root": committed.root,
+                "commit": committed.commit,
+                "branch": committed.branch,
+                "subject": committed.subject,
+                "files": committed.files,
+            }),
+        );
+        let mut committed = json!(committed);
+        committed["ledger"] = json!(ledger);
+        Ok(committed)
+    }
+
+    fn handle_git_push(&self, target: &GitTarget) -> Result<Value, String> {
+        let dir = self.resolve_git_target(target)?;
+        let pushed = ship::push(&dir)?;
+        tracing::info!(
+            workspace_key = %self.workspace_key,
+            event = "git_push",
+            root = %pushed.root,
+            branch = %pushed.branch,
+            remote = %pushed.remote,
+            "branch pushed"
+        );
+        let ledger = self.ledger_git(
+            &dir,
+            target.pane_id.as_deref(),
+            "git.pushed",
+            json!({
+                "root": pushed.root,
+                "branch": pushed.branch,
+                "remote": pushed.remote,
+                "commit": pushed.commit,
+                "set_upstream": pushed.set_upstream,
+            }),
+        );
+        let mut pushed = json!(pushed);
+        pushed["ledger"] = json!(ledger);
+        Ok(pushed)
+    }
+
+    fn handle_pr_create(
+        &self,
+        target: &GitTarget,
+        title: &str,
+        body: &str,
+        base: Option<&str>,
+        draft: bool,
+    ) -> Result<Value, String> {
+        let dir = self.resolve_git_target(target)?;
+        let (status, url) = ship::create_pull_request(&dir, title, body, base, draft)?;
+        tracing::info!(
+            workspace_key = %self.workspace_key,
+            event = "pr_create",
+            root = %status.root,
+            url = %url,
+            "pull request opened"
+        );
+        let ledger = self.ledger_git(
+            &dir,
+            target.pane_id.as_deref(),
+            "pr.created",
+            json!({
+                "root": status.root,
+                "branch": status.branch,
+                "base": base.map(str::to_string).or(status.pr_base.clone()),
+                "url": url,
+                "draft": draft,
+            }),
+        );
+        Ok(json!({ "url": url, "branch": status.branch, "ledger": ledger }))
     }
 
     /// Checkpoint an agent pane's working tree before a message is sent to
@@ -4651,67 +5056,7 @@ impl DaemonServer {
                 } else {
                     None
                 };
-                let (pane, previous_active) = {
-                    let mut registry = self.lock_registry()?;
-                    // (M4) Cap the pane count: every pane costs a shell, a PTY,
-                    // two threads, and a vt100 model, so an unbounded CreatePane
-                    // loop exhausts PIDs/fds. A persisted workspace over the cap
-                    // still LOADS — only new creation is refused.
-                    if registry.panes.len() >= MAX_PANES {
-                        return Err(format!(
-                            "pane limit reached ({MAX_PANES}); close a pane before creating another"
-                        ));
-                    }
-                    let previous_active = registry.active_pane_id.clone();
-                    (registry.create_pane(title), previous_active)
-                };
-                tracing::info!(
-                    workspace_key = %self.workspace_key,
-                    pane_id = %pane.id,
-                    event = "pane_create",
-                    "pane created"
-                );
-                if let Some(shell) = shell_override {
-                    self.lock_terminals()?
-                        .pane_shells
-                        .insert(pane.id.clone(), shell);
-                }
-                if let Some(pane_cwd) = pane_cwd {
-                    self.lock_terminals()?
-                        .pane_cwds
-                        .insert(pane.id.clone(), pane_cwd);
-                }
-                // Spawn → persist → announce: a failure reported to the client
-                // must leave NOTHING committed behind (previously the pane was
-                // broadcast and persisted before the error, so a client retry
-                // duplicated it). On failure the create is rolled back — no
-                // event was ever broadcast, so subscribers have nothing to
-                // un-learn. The one accepted race: the fresh shell's first
-                // output can now reach subscribers just before PaneCreated
-                // (clients tolerate output for a not-yet-known pane).
-                let spawned = self.ensure_terminal(&pane.id);
-                if let Err(error) = spawned {
-                    tracing::warn!(
-                        workspace_key = %self.workspace_key,
-                        pane_id = %pane.id,
-                        event = "pane_end",
-                        error = %error,
-                        "pane shell spawn failed"
-                    );
-                    self.rollback_created_pane(&pane.id, previous_active);
-                    return Err(error);
-                }
-                if let Err(error) = self.persist() {
-                    self.rollback_created_pane(&pane.id, previous_active);
-                    return Err(format!("failed to persist new pane: {error}"));
-                }
-                // A concurrent ClosePane during the fork/exec window already removed
-                // the pane (the spawn commit discarded its session): skip the
-                // announcement rather than emit PaneCreated AFTER PaneClosed.
-                if self.lock_registry()?.contains_pane(&pane.id) {
-                    self.router
-                        .broadcast(&DaemonEvent::PaneCreated { pane: pane.clone() });
-                }
+                let pane = self.create_shell_pane(title, shell_override, pane_cwd, true)?;
                 Ok(json!(pane))
             }
             DaemonRequest::ClosePane { pane_id } => {
@@ -4835,12 +5180,19 @@ impl DaemonServer {
                 name,
                 branch,
                 base,
+                skip_setup,
             } => self.handle_worktree_create(
                 repo.as_deref(),
                 &name,
                 branch.as_deref(),
                 base.as_deref(),
+                skip_setup,
             ),
+            DaemonRequest::WorktreeSetup {
+                repo,
+                name,
+                approve,
+            } => self.handle_worktree_setup(repo.as_deref(), &name, approve.as_deref()),
             DaemonRequest::WorktreeList { repo } => self.handle_worktree_list(repo.as_deref()),
             DaemonRequest::WorktreeRemove {
                 repo,
@@ -4934,6 +5286,31 @@ impl DaemonServer {
                     ),
                 };
                 Ok(json!({ "cleared": cleared, "ledger": ledger }))
+            }
+            DaemonRequest::GitBranchStatus { target } => {
+                Ok(json!(ship::status(&self.resolve_git_target(&target)?)?))
+            }
+            DaemonRequest::GitCommit {
+                target,
+                message,
+                staged_only,
+            } => self.handle_git_commit(&target, &message, staged_only),
+            DaemonRequest::GitPush { target } => self.handle_git_push(&target),
+            DaemonRequest::PrStatus { target } => {
+                let (status, pull_request) =
+                    ship::pull_request(&self.resolve_git_target(&target)?)?;
+                Ok(json!({ "branch": status, "pull_request": pull_request }))
+            }
+            DaemonRequest::PrCreate {
+                target,
+                title,
+                body,
+                base,
+                draft,
+            } => self.handle_pr_create(&target, &title, &body, base.as_deref(), draft),
+            DaemonRequest::PrCheckLog { target, job_id } => {
+                let (_, log) = ship::check_log(&self.resolve_git_target(&target)?, job_id)?;
+                Ok(json!(log))
             }
             DaemonRequest::AgentStatus { pid, payload } => {
                 Ok(self.handle_agent_status(pid, &payload, None))
@@ -7969,12 +8346,13 @@ fn set_machine_client_token(
 fn create_pane(
     title: Option<String>,
     profile: Option<String>,
+    cwd: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Pane, String> {
     state.client()?.request(DaemonRequest::CreatePane {
         title,
         profile,
-        cwd: None,
+        cwd,
     })
 }
 
@@ -8168,6 +8546,215 @@ fn project_notes(name: String, state: State<'_, AppState>) -> Result<Value, Stri
         .request(DaemonRequest::ProjectNotes { name })
 }
 
+/// The review commands (docs/design/worktrees-diff-checkpoints.md) run git,
+/// which can take seconds on a large repository: `async` keeps them off the
+/// window's main thread. They take the same arguments as the served view's
+/// `frontend_command`, which does the mapping.
+fn review_request(command: &str, args: Value, state: &AppState) -> Result<Value, String> {
+    match serve_http::frontend_command(command, &args, "")? {
+        serve_http::FrontendCall::Request(request) => {
+            let timeout = client_timeout(&request);
+            state.client()?.request_with_timeout(request, Some(timeout))
+        }
+        _ => Err(format!("{command} is not a daemon request")),
+    }
+}
+
+#[tauri::command(async)]
+fn worktree_list(state: State<'_, AppState>) -> Result<Value, String> {
+    review_request("worktree_list", json!({}), &state)
+}
+
+#[tauri::command(async)]
+fn worktree_create(
+    name: String,
+    branch: Option<String>,
+    base: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "worktree_create",
+        json!({ "name": name, "branch": branch, "base": base }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn worktree_remove(
+    name: String,
+    force: bool,
+    delete_branch: bool,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "worktree_remove",
+        json!({ "name": name, "force": force, "deleteBranch": delete_branch }),
+        &state,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(async)]
+fn git_diff(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    scope: Option<String>,
+    path: Option<String>,
+    from_checkpoint: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "git_diff",
+        json!({
+            "paneId": pane_id,
+            "worktree": worktree,
+            "scope": scope,
+            "path": path,
+            "fromCheckpoint": from_checkpoint,
+        }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn checkpoint_list(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "checkpoint_list",
+        json!({ "paneId": pane_id, "worktree": worktree }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn checkpoint_create(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    label: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "checkpoint_create",
+        json!({ "paneId": pane_id, "worktree": worktree, "label": label }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn checkpoint_restore(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "checkpoint_restore",
+        json!({ "paneId": pane_id, "worktree": worktree, "id": id }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn git_branch_status(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "git_branch_status",
+        json!({ "paneId": pane_id, "worktree": worktree }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn git_commit(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    message: String,
+    staged_only: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "git_commit",
+        json!({
+            "paneId": pane_id,
+            "worktree": worktree,
+            "message": message,
+            "stagedOnly": staged_only.unwrap_or(false),
+        }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn git_push(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "git_push",
+        json!({ "paneId": pane_id, "worktree": worktree }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn pr_status(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "pr_status",
+        json!({ "paneId": pane_id, "worktree": worktree }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+fn pr_create(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    title: String,
+    body: Option<String>,
+    base: Option<String>,
+    draft: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "pr_create",
+        json!({
+            "paneId": pane_id,
+            "worktree": worktree,
+            "title": title,
+            "body": body,
+            "base": base,
+            "draft": draft.unwrap_or(false),
+        }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn pr_check_log(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    job_id: u64,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "pr_check_log",
+        json!({ "paneId": pane_id, "worktree": worktree, "jobId": job_id }),
+        &state,
+    )
+}
+
 #[tauri::command]
 fn resize_pane_terminal(
     pane_id: String,
@@ -8216,12 +8803,13 @@ fn create_agent_pane(
     title: Option<String>,
     backend: Option<AgentBackendKind>,
     model: Option<String>,
+    cwd: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Pane, String> {
     state
         .client()?
         .request(DaemonRequest::CreateAgentPaneWithSpec {
-            cwd: None,
+            cwd,
             title,
             backend,
             model,
@@ -8441,6 +9029,19 @@ pub fn run() {
             release_lease,
             lease_status,
             project_notes,
+            worktree_list,
+            worktree_create,
+            worktree_remove,
+            git_diff,
+            checkpoint_list,
+            checkpoint_create,
+            checkpoint_restore,
+            git_branch_status,
+            git_commit,
+            git_push,
+            pr_status,
+            pr_create,
+            pr_check_log,
             install_update,
             ui_smoke_enabled,
             complete_ui_smoke

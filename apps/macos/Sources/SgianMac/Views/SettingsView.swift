@@ -4,6 +4,8 @@ struct SettingsView: View {
     @ObservedObject var model: WorkspaceModel
     @AppStorage("defaultAgentBackend") private var defaultAgentBackend = "claude"
     @AppStorage("defaultAgentModel") private var defaultAgentModel = ""
+    @AppStorage(AgentNotifier.needsInputKey) private var notifyNeedsInput = true
+    @AppStorage(AgentNotifier.finishedKey) private var notifyFinished = true
     @State private var config: [String: JSONValue] = [:]
     @State private var shell = ""
     @State private var shellArguments = ""
@@ -52,6 +54,12 @@ struct SettingsView: View {
                     }
                     TextField("Model (provider default when empty)", text: $defaultAgentModel)
                     Text("Agents use the provider CLI’s existing installation and login on this Mac.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("Notifications") {
+                    Toggle("When an agent needs your input", isOn: $notifyNeedsInput)
+                    Toggle("When an agent finishes a turn", isOn: $notifyFinished)
+                    Text("Not shown for the pane you are looking at. Clicking one opens its pane. macOS asks once whether Sgian may notify you.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section(model.activeMachine.map { "Remote Workspace: \($0.name)" } ?? "Workspace: \(model.workspaceURL.lastPathComponent)") {
