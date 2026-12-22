@@ -241,13 +241,12 @@ struct CheckLogPane: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                ScrollView([.vertical, .horizontal]) {
+                TopLeadingScroll {
                     Text(log.text)
                         .font(.system(size: 11, design: .monospaced))
                         .textSelection(.enabled)
                         .fixedSize()
                         .padding(14)
-                        .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
                 .accessibilityLabel("Check log")
                 Divider()
