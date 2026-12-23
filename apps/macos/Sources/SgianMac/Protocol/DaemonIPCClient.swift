@@ -30,6 +30,12 @@ final class DaemonIPCClient: @unchecked Sendable {
     /// A subscription blocks in readLine for the life of the app, so it cannot
     /// share the serial request queue.
     private let subscriptionQueue = DispatchQueue(label: "dev.sgian.native.ipc.subscription", qos: .userInitiated)
+    /// Requests that can take a while (git work for the Review window) run
+    /// here, each on its own connection, so they never hold up terminal input
+    /// queued behind them on the serial request queue.
+    private let slowRequestQueue = DispatchQueue(
+        label: "dev.sgian.native.ipc.slow", qos: .userInitiated, attributes: .concurrent
+    )
     private let fileManager: FileManager
 
     init(locator: WorkspaceLocator, fileManager: FileManager = .default) {
@@ -62,6 +68,25 @@ final class DaemonIPCClient: @unchecked Sendable {
             requestQueue.async { [locator] in
                 do {
                     let result = try Self.performRequest(locator: locator, fields: fields, as: type)
+                    continuation.resume(returning: result)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// A request off the serial queue, waiting up to `timeout` seconds for
+    /// its answer instead of the usual 20.
+    func slowRequest<T: Decodable & Sendable>(
+        _ fields: [String: JSONValue],
+        as type: T.Type,
+        timeout: Int
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            slowRequestQueue.async { [locator] in
+                do {
+                    let result = try Self.performRequest(locator: locator, fields: fields, as: type, readTimeout: timeout)
                     continuation.resume(returning: result)
                 } catch {
                     continuation.resume(throwing: error)
@@ -108,10 +133,12 @@ final class DaemonIPCClient: @unchecked Sendable {
     private static func performRequest<T: Decodable & Sendable>(
         locator: WorkspaceLocator,
         fields: [String: JSONValue],
-        as type: T.Type
+        as type: T.Type,
+        readTimeout: Int? = nil
     ) throws -> T {
         let socket = try authenticatedSocket(locator: locator).socket
         defer { socket.close() }
+        if let readTimeout { try socket.setReadTimeout(seconds: readTimeout) }
         try socket.writeLine(JSONEncoder.ipc.encode(JSONValue.object(fields)))
         let response = try JSONDecoder.ipc.decode(IPCResponse.self, from: socket.readLine())
         guard response.ok else {
