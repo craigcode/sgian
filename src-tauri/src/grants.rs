@@ -610,12 +610,14 @@ pub(crate) fn execute_grant_spawn(
         }
     };
 
+    let slave_hold = SlaveHold::new(pair.slave);
     Ok(PreparedSpawn {
         master: pair.master,
         child,
         killer,
         writer,
         reader,
+        slave_hold,
         command_str: argv.join(" "),
         cwd_str: cwd_canon.to_string_lossy().to_string(),
     })

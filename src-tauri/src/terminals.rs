@@ -11,6 +11,10 @@ pub(crate) struct TerminalStore {
     /// Per-pane shell overrides from named profiles (frozen at create time;
     /// persisted across daemon restarts and preserved across in-process restart).
     pub(crate) pane_shells: HashMap<String, ShellConfig>,
+    /// Per-pane working directories (a git worktree, usually). A pane without
+    /// an entry starts in the workspace `cwd`. Frozen at create time,
+    /// persisted across daemon restarts and preserved across in-process restart.
+    pub(crate) pane_cwds: HashMap<String, PathBuf>,
     /// Panes whose spawn (openpty + fork/exec) is currently running WITHOUT the
     /// store lock held (M7). Checked/inserted/removed only under the lock;
     /// paired with DaemonServer::spawn_cvar so a concurrent ensure for the same
@@ -86,8 +90,41 @@ pub(crate) struct PreparedSpawn {
     pub(crate) killer: Box<dyn ChildKiller + Send + Sync>,
     pub(crate) writer: Box<dyn Write + Send>,
     pub(crate) reader: Box<dyn Read + Send>,
+    pub(crate) slave_hold: Option<SlaveHold>,
     pub(crate) command_str: String,
     pub(crate) cwd_str: String,
+}
+
+/// The daemon's own slave fd for a session, held until the child is reaped.
+///
+/// macOS can drop output still queued on a PTY when the slave's last fd is
+/// closed by a process that does not wait for the drain. Without this hold,
+/// the daemon dropped its slave fd right after spawning, so the last close
+/// could be a child forked at the same moment by another daemon thread (a
+/// shell, `git`), which inherits the slave fd until exec closes it. A child
+/// that wrote and exited fast then lost all its output while its exit code
+/// still arrived: an empty `grant_output` after a clean `grant_wait`. Holding
+/// the slave until the reaper has reaped the child makes the daemon's own
+/// release the last close, after the exiting child waited for its output to
+/// drain. On Windows (ConPTY) nothing is held: the slave drops at spawn as
+/// before.
+pub(crate) struct SlaveHold {
+    #[cfg(unix)]
+    _slave: Box<dyn portable_pty::SlavePty + Send>,
+}
+
+impl SlaveHold {
+    pub(crate) fn new(slave: Box<dyn portable_pty::SlavePty + Send>) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            Some(Self { _slave: slave })
+        }
+        #[cfg(not(unix))]
+        {
+            drop(slave);
+            None
+        }
+    }
 }
 
 /// The expensive half of a spawn — openpty + fork/exec + reader/writer setup —
@@ -180,12 +217,14 @@ pub(crate) fn execute_spawn(plan: &SpawnPlan) -> Result<PreparedSpawn, String> {
         }
     };
 
+    let slave_hold = SlaveHold::new(pair.slave);
     Ok(PreparedSpawn {
         master: pair.master,
         child,
         killer,
         writer,
         reader,
+        slave_hold,
         command_str: plan.command_str.clone(),
         cwd_str: plan.cwd_str.clone(),
     })
@@ -244,6 +283,7 @@ impl TerminalStore {
             router,
             shell,
             pane_shells: HashMap::new(),
+            pane_cwds: HashMap::new(),
             spawning: HashSet::new(),
             #[cfg(any(unix, windows))]
             agent_sessions: HashMap::new(),
@@ -346,12 +386,38 @@ impl TerminalStore {
                 .unwrap_or_else(default_pty_size),
             shell,
             args: cfg.args.clone(),
-            env: cfg.env.clone(),
+            env: self.pane_env(pane_id, &cfg.env),
             scrub_env: cfg.scrub_env.clone(),
-            cwd: self.cwd.clone(),
+            cwd: self.pane_start_dir(pane_id).to_path_buf(),
             command_str,
-            cwd_str: self.cwd.to_string_lossy().to_string(),
+            cwd_str: self.pane_start_dir(pane_id).to_string_lossy().to_string(),
         }
+    }
+
+    /// Where a pane's process starts: its own directory when it has one (a
+    /// worktree pane), the workspace otherwise.
+    pub(crate) fn pane_start_dir(&self, pane_id: &str) -> &Path {
+        self.pane_cwds
+            .get(pane_id)
+            .map(PathBuf::as_path)
+            .unwrap_or(&self.cwd)
+    }
+
+    /// A pane's explicit environment. A pane started outside the workspace
+    /// (a worktree pane) also gets `SGIAN_WORKSPACE`, so `sgian ctl` run
+    /// inside it reaches this daemon rather than treating the worktree as a
+    /// workspace of its own. A configured value wins.
+    pub(crate) fn pane_env(
+        &self,
+        pane_id: &str,
+        configured: &HashMap<String, String>,
+    ) -> HashMap<String, String> {
+        let mut env = configured.clone();
+        if self.pane_cwds.contains_key(pane_id) {
+            env.entry("SGIAN_WORKSPACE".to_string())
+                .or_insert_with(|| self.cwd.to_string_lossy().to_string());
+        }
+        env
     }
 
     /// Single-caller path (unit tests): plan → execute → commit, all under
@@ -383,6 +449,7 @@ impl TerminalStore {
             killer,
             writer,
             mut reader,
+            slave_hold,
             command_str,
             cwd_str,
         } = prepared;
@@ -414,10 +481,19 @@ impl TerminalStore {
         let output_router = self.router.clone();
         let liveness = Arc::clone(&self.liveness);
         let grant_store = self.grant_store.clone();
-        thread::spawn(move || {
-            // Take ownership of the child so this reader can reap it (`child.wait()`)
-            // at EOF to capture the authoritative exit status.
+        // The reaper owns the child: it reaps it (`child.wait()`, the
+        // authoritative exit status), then releases the slave hold, which is
+        // what lets the reader below reach EOF.
+        let reaper = thread::spawn(move || {
             let mut child = child;
+            let outcome = match child.wait() {
+                Ok(status) => reaped_exit_outcome(&status),
+                Err(_) => (None, None),
+            };
+            drop(slave_hold);
+            outcome
+        });
+        thread::spawn(move || {
             // Activate structured logging for this reader thread (best-effort:
             // no-op if no subscriber was configured, e.g. in unit tests).
             let _log_guard = output_router.log_guard();
@@ -446,10 +522,8 @@ impl TerminalStore {
                     Err(_) => break,
                 };
                 if !owns_session() {
-                    // Superseded (restart/close killed our child): still reap it.
-                    // Returning without wait() left a zombie for the daemon's
-                    // lifetime (M5); the child is already killed, so this is prompt.
-                    let _ = child.wait();
+                    // Superseded (restart/close killed our child): the reaper
+                    // thread still reaps it, so no zombie is left (M5).
                     return;
                 }
 
@@ -470,16 +544,14 @@ impl TerminalStore {
                 output_router.emit(&output_pane_id, data);
             }
 
-            // Reap the child to obtain the authoritative exit status. EOF means the
-            // slave closed (the process has exited or is exiting), so this returns
-            // promptly. Running the reaper on THIS reader thread, at the natural reap
-            // point, means the captured code and the single PaneEnded emission can
-            // never race a second emitter (Invariant 1); `wait()` is authoritative,
-            // and an errored wait falls back to a `None` code without double-emitting.
-            let (exit_code, exit_signal) = match child.wait() {
-                Ok(status) => reaped_exit_outcome(&status),
-                Err(_) => (None, None),
-            };
+            // Take the authoritative exit status from the reaper. EOF comes only
+            // after the reaper released the slave hold, i.e. after the child was
+            // reaped, so this join returns promptly. Claiming the exit HERE, after
+            // every output chunk was emitted, means the captured code and the
+            // single PaneEnded emission can never race a second emitter
+            // (Invariant 1), and output always lands before the exit is reported;
+            // an errored wait falls back to a `None` code without double-emitting.
+            let (exit_code, exit_signal) = reaper.join().unwrap_or((None, None));
 
             // Only report the pane ended if this reader still owns the live session;
             // a newer session (restart) or a ClosePane will have superseded us, in
@@ -532,6 +604,7 @@ impl TerminalStore {
     pub(crate) fn close_pane(&mut self, pane_id: &str) {
         self.sessions.remove(pane_id);
         self.pane_shells.remove(pane_id);
+        self.pane_cwds.remove(pane_id);
         // (T2) Dropping the AgentSession denies its pending approvals (waking
         // a blocked reader) and kills the CLI (SIGTERM→SIGKILL on unix,
         // TerminateProcess on Windows).
@@ -674,12 +747,16 @@ impl TerminalStore {
     pub(crate) fn restart_pane(&mut self, pane_id: &str) -> Result<(), String> {
         let size = self.sizes.get(pane_id).copied();
         let shell = self.pane_shells.get(pane_id).cloned();
+        let pane_cwd = self.pane_cwds.get(pane_id).cloned();
         self.close_pane(pane_id);
         if let Some(size) = size {
             self.sizes.insert(pane_id.to_string(), size);
         }
         if let Some(shell) = shell {
             self.pane_shells.insert(pane_id.to_string(), shell);
+        }
+        if let Some(pane_cwd) = pane_cwd {
+            self.pane_cwds.insert(pane_id.to_string(), pane_cwd);
         }
         self.spawn_pane(pane_id)
     }

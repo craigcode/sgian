@@ -68,6 +68,7 @@ pub(crate) fn collect_pane_ended_codes(input: &str) -> Vec<Option<i32>> {
 
     let pane: Pane = client
         .request(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -842,6 +843,7 @@ fn restored_daemon_reports_ended_pane_with_scrollback() {
         created_at_ms: now_millis(),
     };
     let persisted = PersistedWorkspace {
+        pane_cwds: HashMap::new(),
         panes: vec![pane],
         active_pane_id: Some("pane-1".to_string()),
         cwd: "/tmp/sgian-restored".to_string(),
@@ -1180,6 +1182,7 @@ fn is_valid_pane_id_accepts_canonical_ids_only() {
 #[test]
 fn from_persisted_drops_panes_with_unsafe_ids() {
     let persisted = PersistedWorkspace {
+        pane_cwds: HashMap::new(),
         panes: vec![
             Pane {
                 id: "pane-1".to_string(),
@@ -1227,6 +1230,7 @@ fn from_persisted_dedupes_ids_and_saturates_next_id() {
         created_at_ms: 0,
     };
     let persisted = PersistedWorkspace {
+        pane_cwds: HashMap::new(),
         panes: vec![
             pane("pane-1".to_string(), "first"),
             pane("pane-1".to_string(), "second"),
@@ -1452,6 +1456,7 @@ fn framed_envelope_round_trips_request() {
     let requests = vec![
         DaemonRequest::Ping,
         DaemonRequest::CreatePane {
+            cwd: None,
             title: Some("editor".to_string()),
             profile: None,
         },
@@ -2677,6 +2682,7 @@ fn payload_json_schema_is_stable() {
     );
     assert_eq!(
         serde_json::to_value(DaemonRequest::CreatePane {
+            cwd: None,
             title: Some("t".to_string()),
             profile: None,
         })
@@ -2945,6 +2951,7 @@ pub(crate) fn create_wait_pane(server: &Arc<DaemonServer>) -> String {
     let pane: Pane = serde_json::from_value(
         server
             .handle(DaemonRequest::CreatePane {
+                cwd: None,
                 title: None,
                 profile: None,
             })
@@ -3414,6 +3421,7 @@ fn create_pane_beyond_limit_is_refused() {
 
     let err = server
         .handle(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -3440,6 +3448,7 @@ fn persisted_workspace_over_pane_limit_still_loads() {
         })
         .collect();
     let persisted = PersistedWorkspace {
+        pane_cwds: HashMap::new(),
         panes,
         active_pane_id: Some("pane-1".to_string()),
         cwd: dir.path().display().to_string(),
@@ -3473,6 +3482,7 @@ fn persisted_workspace_over_pane_limit_still_loads() {
 
     let err = server
         .handle(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -3500,6 +3510,7 @@ fn create_pane_spawn_failure_rolls_back_the_pane() {
 
     let err = server
         .handle(DaemonRequest::CreatePane {
+            cwd: None,
             title: None,
             profile: None,
         })
@@ -3533,6 +3544,7 @@ fn create_pane_persist_failure_rolls_back_the_pane() {
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555))
         .expect("chmod data dir read-only");
     let result = server.handle(DaemonRequest::CreatePane {
+        cwd: None,
         title: None,
         profile: None,
     });
@@ -4890,4 +4902,44 @@ fn unix_default_shell_uses_a_portable_linux_fallback() {
         default_unix_shell(Some("/custom/fish".to_string()), false),
         "/custom/fish"
     );
+}
+
+/// A fast-exiting child must not lose its output while other threads fork.
+/// Without the daemon's slave hold, a child forked concurrently could make
+/// the slave's last close, and macOS then dropped the unread output (about 1
+/// spawn in 80 here, and the flaky empty `grant_output` on CI). Ignored by
+/// default because it needs hundreds of spawns to catch a regression; run it
+/// after touching the PTY spawn or reader path:
+/// `cargo test --lib -- --ignored fast_exit_output_survives_concurrent_forks`
+#[cfg(unix)]
+#[test]
+#[ignore = "slow stress test: run by hand after PTY spawn changes"]
+fn fast_exit_output_survives_concurrent_forks() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let forker = {
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = std::process::Command::new("/usr/bin/true").status();
+            }
+        })
+    };
+    let mut lost = Vec::new();
+    for i in 0..300 {
+        let mut store = sh_terminal_store("/tmp");
+        store.shell.shell = "/bin/echo".into();
+        store.shell.args = vec![format!("marker-{i}-end")];
+        let pane = format!("pane-{i}");
+        let plan = store.plan_spawn(&pane);
+        let prepared = execute_spawn(&plan).expect("spawn should succeed");
+        let _ = store.commit_spawn(&pane, plan.size, prepared);
+        assert!(wait_until_pane_ended(&store, &pane), "pane {i} should end");
+        let text = read_scrollback(&store.router.scrollback_dir, &pane).unwrap_or_default();
+        if !text.contains(&format!("marker-{i}-end")) {
+            lost.push(i);
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = forker.join();
+    assert!(lost.is_empty(), "spawns that lost their output: {lost:?}");
 }

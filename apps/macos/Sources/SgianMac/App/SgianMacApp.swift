@@ -40,6 +40,8 @@ struct SgianMacApp: App {
                     .keyboardShortcut("f", modifiers: [.command, .shift])
                 Button("Command Palette") { model.showingCommands = true }
                     .keyboardShortcut("p", modifiers: [.command, .shift])
+                Button("Review Changes…") { model.openReview() }
+                    .keyboardShortcut("r", modifiers: [.command, .option])
                 Divider()
                 Button("Restart Pane") {
                     if let paneID = model.selectedPaneID { model.restart(paneID) }
@@ -106,6 +108,7 @@ final class NativeApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AgentNotifier.shared.install()
         // An older development build may have saved an obsolete SwiftUI scene
         // identifier. Let normal restoration finish, then recover an empty app.
         DispatchQueue.main.async { [weak self] in
@@ -131,7 +134,8 @@ private struct WorkspaceWindow: View {
 
     var body: some View {
         RootView(model: model)
-            .background(WindowFocusObserver { windows.activeModel = model }.frame(width: 0, height: 0))
+            .background(WindowFocusObserver(focused: { windows.activeModel = model },
+                                            moved: { model.hostWindow = $0 }).frame(width: 0, height: 0))
             .onAppear { windows.activeModel = model }
     }
 }
@@ -139,17 +143,22 @@ private struct WorkspaceWindow: View {
 // Each window owns its NSViews. Commands and Settings follow the key window.
 private struct WindowFocusObserver: NSViewRepresentable {
     let focused: () -> Void
-    func makeNSView(context: Context) -> ObserverView { ObserverView(focused: focused) }
-    func updateNSView(_ nsView: ObserverView, context: Context) { nsView.focused = focused }
+    var moved: (NSWindow?) -> Void = { _ in }
+    func makeNSView(context: Context) -> ObserverView { ObserverView(focused: focused, moved: moved) }
+    func updateNSView(_ nsView: ObserverView, context: Context) { nsView.focused = focused; nsView.moved = moved }
 
     final class ObserverView: NSView {
         var focused: () -> Void
+        var moved: (NSWindow?) -> Void
         private var observer: NSObjectProtocol?
-        init(focused: @escaping () -> Void) { self.focused = focused; super.init(frame: .zero) }
+        init(focused: @escaping () -> Void, moved: @escaping (NSWindow?) -> Void) {
+            self.focused = focused; self.moved = moved; super.init(frame: .zero)
+        }
         required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             if let observer { NotificationCenter.default.removeObserver(observer) }
+            moved(window)
             guard let window else { observer = nil; return }
             observer = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification,
                 object: window, queue: .main) { [weak self] _ in

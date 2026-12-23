@@ -148,6 +148,9 @@ const SUBSCRIPTION_HEALTHY_MIN: Duration = Duration::from_secs(5);
 const DAEMON_LOCK_WAIT: Duration = Duration::from_millis(2500);
 /// Poll interval for the bounded lock-wait loop (re-try the acquire + connect
 /// check at this cadence).
+/// How long an automatic checkpoint may hold up the message or hook that
+/// triggered it before the turn goes ahead without one.
+const AUTO_CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_LOCK_POLL: Duration = Duration::from_millis(25);
 const MAX_FRAME_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_LAYOUT_BYTES: usize = 256 * 1024;
@@ -587,6 +590,10 @@ struct PersistedWorkspace {
     /// (ENHANCEMENTS §4). Additive: pre-feature workspace files omit it.
     #[serde(default)]
     pane_shells: HashMap<String, ShellConfig>,
+    /// Per-pane working directories (worktree panes). Additive: a pane
+    /// without an entry starts in the workspace `cwd`.
+    #[serde(default)]
+    pane_cwds: HashMap<String, String>,
     /// Held keyboard leases (pane_id → holder and counters), so a daemon
     /// restart does not silently forget who was in control. Additive.
     #[serde(default)]
@@ -660,6 +667,17 @@ struct Config {
     /// and then `kranz` on PATH.
     #[serde(default)]
     kranz_bin: Option<String>,
+    /// Where managed git worktrees are created (`worktree.rs`): an absolute
+    /// path, or one relative to the workspace. Unset = the app-support
+    /// `worktrees` directory, outside every repository.
+    #[serde(default)]
+    worktree_dir: Option<String>,
+    /// When an agent pane's working tree is checkpointed before each message
+    /// sent to it (`checkpoint.rs`): `worktrees` (default; only panes started
+    /// in their own directory), `all`, or `off`. An unrecognized value is
+    /// rejected by `validate`.
+    #[serde(default)]
+    auto_checkpoint: Option<String>,
     /// (M6) Client identity policy (docs/design/client-identity.md). `open`
     /// (default): the workspace token is a full credential, as before.
     /// `required`: the workspace token can read and administer identities but
@@ -774,6 +792,8 @@ impl Config {
                 .agent_probe_interval_ms
                 .or(self.agent_probe_interval_ms),
             kranz_bin: other.kranz_bin.or(self.kranz_bin),
+            worktree_dir: other.worktree_dir.or(self.worktree_dir),
+            auto_checkpoint: other.auto_checkpoint.or(self.auto_checkpoint),
             identity: other.identity.or(self.identity),
             agent_permission_mode: other.agent_permission_mode.or(self.agent_permission_mode),
             agent_claude_bin: other.agent_claude_bin.or(self.agent_claude_bin),
@@ -840,6 +860,13 @@ impl Config {
             .as_deref()
             .and_then(IdentityPolicy::parse)
             .unwrap_or(IdentityPolicy::Open)
+    }
+
+    fn auto_checkpoint_effective(&self) -> AutoCheckpoint {
+        self.auto_checkpoint
+            .as_deref()
+            .and_then(AutoCheckpoint::parse)
+            .unwrap_or(AutoCheckpoint::Worktrees)
     }
 
     /// (M4) The `kranz` binary: config, then `SGIAN_KRANZ_BIN`, then PATH.
@@ -911,6 +938,13 @@ impl Config {
             if LeasePolicy::parse(policy).is_none() {
                 return Err(format!(
                     "invalid lease_policy '{policy}': must be 'open' or 'required'"
+                ));
+            }
+        }
+        if let Some(ref mode) = self.auto_checkpoint {
+            if AutoCheckpoint::parse(mode).is_none() {
+                return Err(format!(
+                    "invalid auto_checkpoint '{mode}': must be 'worktrees', 'all' or 'off'"
                 ));
             }
         }
@@ -999,6 +1033,8 @@ impl Config {
             "lease_policy": self.lease_policy,
             "agent_probe_interval_ms": self.agent_probe_interval_ms,
             "kranz_bin": self.kranz_bin,
+            "worktree_dir": self.worktree_dir,
+            "auto_checkpoint": self.auto_checkpoint,
             "identity": self.identity,
             "agent_permission_mode": self.agent_permission_mode_effective(),
             "agent_claude_bin": self.agent_claude_bin,
@@ -1202,6 +1238,56 @@ fn compute_spawn_env(
     env
 }
 
+/// Which panes get an automatic checkpoint before each agent message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoCheckpoint {
+    /// Only panes created with their own working directory.
+    Worktrees,
+    All,
+    Off,
+}
+
+impl AutoCheckpoint {
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "worktrees" => Some(Self::Worktrees),
+            "all" => Some(Self::All),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// The working tree a diff or checkpoint request acts on. The first of
+/// `pane_id` (that pane's directory), `worktree` (a managed worktree by
+/// name) and `repo` (a path, relative to the workspace) that is set wins;
+/// with none set it is the workspace itself. `repo` also says which
+/// repository `worktree` is looked up in.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+}
+
+/// How long a client waits for a request's answer. Most answer at once; a
+/// commit runs the repository's hooks, a push talks to the remote, and `gh`
+/// talks to GitHub, so those get as long as the daemon gives them.
+pub(crate) fn client_timeout(request: &DaemonRequest) -> Duration {
+    const MARGIN: Duration = Duration::from_secs(30);
+    match request {
+        DaemonRequest::GitCommit { .. } => ship::COMMIT_TIMEOUT + MARGIN,
+        DaemonRequest::GitPush { .. } => ship::PUSH_TIMEOUT + MARGIN,
+        DaemonRequest::PrStatus { .. }
+        | DaemonRequest::PrCreate { .. }
+        | DaemonRequest::PrCheckLog { .. } => ship::GH_TIMEOUT + MARGIN,
+        _ => daemon_client::CLIENT_READ_TIMEOUT,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum DaemonRequest {
@@ -1217,6 +1303,10 @@ enum DaemonRequest {
         /// agent profiles — those go through CreateAgentPane.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<String>,
+        /// Optional working directory (a worktree, usually): absolute, or
+        /// relative to the workspace. Absent means the workspace itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
     },
     ClosePane {
         pane_id: String,
@@ -1372,6 +1462,137 @@ enum DaemonRequest {
         name: String,
         file: String,
         holder: String,
+    },
+    /// Create a managed git worktree (`worktree.rs`) of the repository at
+    /// `repo` (relative to the workspace; the workspace itself when absent).
+    /// `branch` defaults to `name`; a new branch is cut from `base`.
+    WorktreeCreate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        /// Leave the repository's setup script alone, even an approved one.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        skip_setup: bool,
+    },
+    /// Run a managed worktree's setup script (`.worktreesetup`) in a new
+    /// shell pane. An unapproved script is returned, not run; `approve`
+    /// approves it when it is the SHA-256 of the script as it is now.
+    WorktreeSetup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approve: Option<String>,
+    },
+    WorktreeList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+    },
+    /// Remove a managed worktree. Refused while it has uncommitted work or a
+    /// pane started in it, unless `force`. `delete_branch` only ever deletes
+    /// a merged branch.
+    WorktreeRemove {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        name: String,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        delete_branch: bool,
+    },
+    /// A diff for review (`gitdiff.rs`). With `from_checkpoint` it compares
+    /// that checkpoint with `to_checkpoint`, or with the working tree when
+    /// that is absent; otherwise `scope` picks the comparison.
+    GitDiff {
+        #[serde(default)]
+        target: GitTarget,
+        #[serde(default)]
+        scope: gitdiff::DiffScope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default)]
+        stat_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_checkpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_checkpoint: Option<String>,
+    },
+    /// Snapshot a working tree to a hidden ref (`checkpoint.rs`).
+    CheckpointCreate {
+        #[serde(default)]
+        target: GitTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    CheckpointList {
+        #[serde(default)]
+        target: GitTarget,
+    },
+    /// Put a working tree back to checkpoint `id` (a number, or `latest`).
+    /// The state before the restore is saved as a checkpoint first.
+    CheckpointRestore {
+        #[serde(default)]
+        target: GitTarget,
+        id: String,
+    },
+    CheckpointClear {
+        #[serde(default)]
+        target: GitTarget,
+    },
+    /// Where a working tree's branch stands against its remote (`ship.rs`):
+    /// upstream, ahead/behind, the base a pull request would go into, the
+    /// commits since that base, and why a push would be refused.
+    GitBranchStatus {
+        #[serde(default)]
+        target: GitTarget,
+    },
+    /// Commit a working tree with the user's git and hooks: every change
+    /// (untracked in, ignored out), or only what is staged with `staged_only`.
+    GitCommit {
+        #[serde(default)]
+        target: GitTarget,
+        message: String,
+        #[serde(default)]
+        staged_only: bool,
+    },
+    /// Push the checked-out branch to the same name on its remote, setting
+    /// the upstream on a first push. Never forced; never the remote's
+    /// default branch.
+    GitPush {
+        #[serde(default)]
+        target: GitTarget,
+    },
+    /// The checked-out branch's pull request and its checks, through the
+    /// user's `gh`. `pull_request` is null when the branch has none.
+    PrStatus {
+        #[serde(default)]
+        target: GitTarget,
+    },
+    /// Open a pull request from the pushed branch. `base` defaults to the
+    /// branch the worktree was cut from.
+    PrCreate {
+        #[serde(default)]
+        target: GitTarget,
+        title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        #[serde(default)]
+        draft: bool,
+    },
+    /// The end of a failed GitHub Actions job's log, for a person to read
+    /// before any of it goes to an agent.
+    PrCheckLog {
+        #[serde(default)]
+        target: GitTarget,
+        job_id: u64,
     },
     /// (M6) Issue a per-client credential: the token is returned once.
     IdentityIssue {
@@ -1531,6 +1752,9 @@ enum DaemonRequest {
         backend: Option<AgentBackendKind>,
         #[serde(default)]
         model: Option<String>,
+        /// Optional working directory, as for `CreatePane`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
     },
     /// (T2) Post one user message to an agent pane's conversation: written as a
     /// single stream-json line on the CLI's stdin. One in-flight turn per pane
@@ -2308,8 +2532,14 @@ mod output_guard;
 use output_guard::*;
 mod ledger;
 use ledger::*;
+mod checkpoint;
+mod git;
+mod gitdiff;
 mod notes;
 mod probe;
+mod ship;
+mod worktree;
+mod worktree_setup;
 use probe::*;
 /// The v2 length-prefixed framed wire envelope (architecture.md §5.1):
 /// `MAGIC b"SGN2" | u16-BE wire version | u32-BE payload length | JSON payload`.
@@ -2491,6 +2721,7 @@ impl DaemonServer {
             agents_v2,
             agent_specs,
             pane_shells,
+            pane_cwds,
             leases,
             projects,
             was_corrupt,
@@ -2504,6 +2735,7 @@ impl DaemonServer {
             loaded.agents_v2,
             loaded.agent_specs,
             loaded.pane_shells,
+            loaded.pane_cwds,
             loaded.leases,
             loaded.projects,
             loaded.was_corrupt,
@@ -2578,6 +2810,11 @@ impl DaemonServer {
         terminals.pane_shells = pane_shells
             .into_iter()
             .filter(|(pane_id, _)| live_pane_ids.contains(pane_id))
+            .collect();
+        terminals.pane_cwds = pane_cwds
+            .into_iter()
+            .filter(|(pane_id, _)| live_pane_ids.contains(pane_id))
+            .map(|(pane_id, cwd)| (pane_id, PathBuf::from(cwd)))
             .collect();
         for pane in &registry.panes {
             if pane.kind == PaneKind::Agent {
@@ -3214,6 +3451,13 @@ impl DaemonServer {
             HOOK_ATTENTION_TTL,
             "hook",
         );
+        // An agent in a shell pane is about to start a turn: the same moment
+        // a chat-style pane is checkpointed at. The hook waits on this reply,
+        // so the capture is bounded. A read-only credential never gets here
+        // (hook reports need `write`).
+        if event.trim() == "UserPromptSubmit" {
+            self.auto_checkpoint_pane(&pane_id, &format!("{pane_id} before prompt"), "hook");
+        }
         if attention == AgentAttention::NeedsInput {
             // Everything ledgered from a hook payload is bounded: the ledger
             // is append-only and a hook is any process's stdin.
@@ -3335,6 +3579,752 @@ impl DaemonServer {
             .ok_or_else(|| format!("unknown project '{name}'"))?;
         let root = self.notes_root(project.repo.as_deref())?;
         Ok(notes::notes_dir(&root, name))
+    }
+
+    /// A new pane's working directory: absolute, or relative to the
+    /// workspace; it must exist. `None` keeps the workspace default. This is
+    /// not a confinement boundary (a pane's shell can `cd` anywhere); it only
+    /// refuses a directory the spawn would fail on.
+    /// Create a shell pane, spawn its terminal, persist it and announce it.
+    /// `shell_override` replaces the configured shell; with `keep_shell` it
+    /// is kept for restarts too (a profile), without it only this first
+    /// spawn uses it (the worktree setup runner).
+    fn create_shell_pane(
+        &self,
+        title: Option<String>,
+        shell_override: Option<ShellConfig>,
+        pane_cwd: Option<PathBuf>,
+        keep_shell: bool,
+    ) -> Result<Pane, String> {
+        let (pane, previous_active) = {
+            let mut registry = self.lock_registry()?;
+            // (M4) Cap the pane count: every pane costs a shell, a PTY,
+            // two threads, and a vt100 model, so an unbounded CreatePane
+            // loop exhausts PIDs/fds. A persisted workspace over the cap
+            // still LOADS — only new creation is refused.
+            if registry.panes.len() >= MAX_PANES {
+                return Err(format!(
+                    "pane limit reached ({MAX_PANES}); close a pane before creating another"
+                ));
+            }
+            let previous_active = registry.active_pane_id.clone();
+            (registry.create_pane(title), previous_active)
+        };
+        tracing::info!(
+            workspace_key = %self.workspace_key,
+            pane_id = %pane.id,
+            event = "pane_create",
+            "pane created"
+        );
+        let one_off_shell = shell_override.is_some() && !keep_shell;
+        if let Some(shell) = shell_override {
+            self.lock_terminals()?
+                .pane_shells
+                .insert(pane.id.clone(), shell);
+        }
+        if let Some(pane_cwd) = pane_cwd {
+            self.lock_terminals()?
+                .pane_cwds
+                .insert(pane.id.clone(), pane_cwd);
+        }
+        // Spawn → persist → announce: a failure reported to the client
+        // must leave NOTHING committed behind (previously the pane was
+        // broadcast and persisted before the error, so a client retry
+        // duplicated it). On failure the create is rolled back — no
+        // event was ever broadcast, so subscribers have nothing to
+        // un-learn. The one accepted race: the fresh shell's first
+        // output can now reach subscribers just before PaneCreated
+        // (clients tolerate output for a not-yet-known pane).
+        let spawned = self.ensure_terminal(&pane.id);
+        if let Err(error) = spawned {
+            tracing::warn!(
+                workspace_key = %self.workspace_key,
+                pane_id = %pane.id,
+                event = "pane_end",
+                error = %error,
+                "pane shell spawn failed"
+            );
+            self.rollback_created_pane(&pane.id, previous_active);
+            return Err(error);
+        }
+        if one_off_shell {
+            // Spawned with it; a restart gets the ordinary shell.
+            self.lock_terminals()?.pane_shells.remove(&pane.id);
+        }
+        if let Err(error) = self.persist() {
+            self.rollback_created_pane(&pane.id, previous_active);
+            return Err(format!("failed to persist new pane: {error}"));
+        }
+        // A concurrent ClosePane during the fork/exec window already removed
+        // the pane (the spawn commit discarded its session): skip the
+        // announcement rather than emit PaneCreated AFTER PaneClosed.
+        if self.lock_registry()?.contains_pane(&pane.id) {
+            self.router
+                .broadcast(&DaemonEvent::PaneCreated { pane: pane.clone() });
+        }
+        Ok(pane)
+    }
+
+    fn resolve_pane_cwd(&self, cwd: Option<&str>) -> Result<Option<PathBuf>, String> {
+        let Some(cwd) = cwd.map(str::trim).filter(|cwd| !cwd.is_empty()) else {
+            return Ok(None);
+        };
+        let candidate = self.cwd.join(cwd);
+        let resolved = candidate
+            .canonicalize()
+            .map_err(|error| format!("pane cwd {}: {error}", candidate.display()))?;
+        if !resolved.is_dir() {
+            return Err(format!(
+                "pane cwd {} is not a directory",
+                resolved.display()
+            ));
+        }
+        Ok(Some(resolved))
+    }
+
+    // ----- Worktrees, diffs and checkpoints -----
+
+    /// The directory managed worktrees are created under: `worktree_dir`
+    /// from config, the app-support `worktrees` directory otherwise.
+    fn worktree_root(&self) -> Result<PathBuf, String> {
+        let configured = self
+            .effective_config()
+            .worktree_dir
+            .filter(|dir| !dir.trim().is_empty());
+        let root = match configured {
+            Some(dir) => self.cwd.join(dir.trim()),
+            None => app_support_dir().join("worktrees"),
+        };
+        fs::create_dir_all(&root)
+            .map_err(|error| format!("worktree directory {}: {error}", root.display()))?;
+        git::plain_canonical(&root)
+    }
+
+    /// A request's `repo`: a directory relative to the workspace (or
+    /// absolute); the workspace itself when absent.
+    fn resolve_repo_dir(&self, repo: Option<&str>) -> Result<PathBuf, String> {
+        let dir = match repo.map(str::trim).filter(|repo| !repo.is_empty()) {
+            Some(repo) => self.cwd.join(repo),
+            None => self.cwd.clone(),
+        };
+        let dir = git::plain_canonical(&dir)?;
+        if !dir.is_dir() {
+            return Err(format!("{} is not a directory", dir.display()));
+        }
+        Ok(dir)
+    }
+
+    /// The directory a pane is working in: where its shell is now when the
+    /// daemon knows, where it was started otherwise.
+    fn pane_git_dir(&self, pane_id: &str) -> Result<PathBuf, String> {
+        self.ensure_pane_exists(pane_id)?;
+        let terminals = self.lock_terminals()?;
+        let dir = terminals
+            .pane_cwd(pane_id)
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_dir())
+            .unwrap_or_else(|| terminals.pane_start_dir(pane_id).to_path_buf());
+        Ok(dir)
+    }
+
+    fn resolve_git_target(&self, target: &GitTarget) -> Result<PathBuf, String> {
+        if let Some(pane_id) = target.pane_id.as_deref() {
+            return self.pane_git_dir(pane_id);
+        }
+        let repo = self.resolve_repo_dir(target.repo.as_deref())?;
+        match target.worktree.as_deref() {
+            Some(name) => Ok(PathBuf::from(
+                worktree::find(&self.worktree_root()?, &repo, name)?.path,
+            )),
+            None => Ok(repo),
+        }
+    }
+
+    fn handle_worktree_create(
+        &self,
+        repo: Option<&str>,
+        name: &str,
+        branch: Option<&str>,
+        base: Option<&str>,
+        skip_setup: bool,
+    ) -> Result<Value, String> {
+        let repo = self.resolve_repo_dir(repo)?;
+        let created = worktree::create(&self.worktree_root()?, &repo, name, branch, base)?;
+        tracing::info!(
+            workspace_key = %self.workspace_key,
+            event = "worktree_create",
+            path = %created.worktree.path,
+            branch = created.worktree.branch.as_deref().unwrap_or(""),
+            "worktree created"
+        );
+        let ledger = self.ledger_git(
+            &repo,
+            None,
+            "worktree.created",
+            json!({
+                "name": created.worktree.name,
+                "path": created.worktree.path,
+                "branch": created.worktree.branch,
+                "base": created.worktree.base,
+                "branch_created": created.branch_created,
+            }),
+        );
+        let setup = if skip_setup {
+            Value::Null
+        } else {
+            // The worktree exists either way: a setup problem is reported
+            // with it, not instead of it.
+            let path = PathBuf::from(&created.worktree.path);
+            let name = created.worktree.name.clone().unwrap_or_default();
+            self.worktree_setup_in(&repo, &name, &path, None)
+                .unwrap_or_else(|error| json!({ "error": error }))
+        };
+        let mut created = json!(created);
+        created["ledger"] = json!(ledger);
+        created["setup"] = setup;
+        Ok(created)
+    }
+
+    /// The daemon's own data directory (the workspace's).
+    fn data_dir(&self) -> PathBuf {
+        self.persist_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    }
+
+    fn handle_worktree_setup(
+        &self,
+        repo: Option<&str>,
+        name: &str,
+        approve: Option<&str>,
+    ) -> Result<Value, String> {
+        let repo = self.resolve_repo_dir(repo)?;
+        let found = worktree::find(&self.worktree_root()?, &repo, name)?;
+        let path = PathBuf::from(&found.path);
+        let setup = self.worktree_setup_in(&repo, name, &path, approve)?;
+        if setup.is_null() {
+            return Err(format!(
+                "worktree '{name}' has no {}",
+                worktree_setup::SETUP_FILE
+            ));
+        }
+        Ok(setup)
+    }
+
+    /// Run `worktree`'s setup script when its content is approved, first
+    /// approving it when `approve` names that content. Null when there is
+    /// no script. Otherwise the script's `hash` and `approved`; with
+    /// `pane_id` when it was started, and its `content` when it was not.
+    fn worktree_setup_in(
+        &self,
+        repo: &Path,
+        name: &str,
+        worktree: &Path,
+        approve: Option<&str>,
+    ) -> Result<Value, String> {
+        let Some(script) = worktree_setup::read(worktree)? else {
+            return Ok(Value::Null);
+        };
+        let repo_key = Self::git_ledger_key(repo)
+            .ok_or_else(|| "could not identify the repository".to_string())?;
+        let data_dir = self.data_dir();
+        let mut approvals = worktree_setup::Approvals::load(&data_dir)?;
+        if let Some(approve) = approve {
+            if approve.trim() != script.hash {
+                return Err(format!(
+                    "{} changed since it was read, so it was not approved; read it again",
+                    worktree_setup::SETUP_FILE
+                ));
+            }
+            if approvals.approve(&repo_key, &script.hash) {
+                approvals.save(&data_dir)?;
+                self.ledger_git(
+                    repo,
+                    None,
+                    "worktree.setup_approved",
+                    json!({ "file": worktree_setup::SETUP_FILE, "hash": script.hash }),
+                );
+            }
+        }
+        if !approvals.is_approved(&repo_key, &script.hash) {
+            return Ok(json!({
+                "file": worktree_setup::SETUP_FILE,
+                "hash": script.hash,
+                "approved": false,
+                "content": script.content,
+            }));
+        }
+        let pane_id = self.start_setup_pane(repo, name, worktree, &script)?;
+        tracing::info!(
+            workspace_key = %self.workspace_key,
+            event = "worktree_setup",
+            pane_id = %pane_id,
+            hash = %script.hash,
+            "worktree setup started"
+        );
+        self.ledger_git(
+            repo,
+            Some(&pane_id),
+            "worktree.setup_started",
+            json!({ "name": name, "path": worktree, "hash": script.hash }),
+        );
+        Ok(json!({
+            "file": worktree_setup::SETUP_FILE,
+            "hash": script.hash,
+            "approved": true,
+            "pane_id": pane_id,
+        }))
+    }
+
+    /// Open a shell pane in `worktree` that runs the staged script, then
+    /// becomes the person's ordinary shell.
+    #[cfg(unix)]
+    fn start_setup_pane(
+        &self,
+        repo: &Path,
+        name: &str,
+        worktree: &Path,
+        script: &worktree_setup::SetupScript,
+    ) -> Result<String, String> {
+        let staged = worktree_setup::stage(&self.data_dir(), script)?;
+        let mut shell = self.effective_config().shell_config();
+        let args = worktree_setup::runner_args(&staged, &shell.shell, &shell.args);
+        shell.shell = "/bin/sh".to_string();
+        shell.args = args;
+        let main = worktree::main_checkout(repo).unwrap_or_else(|_| repo.to_path_buf());
+        for (key, value) in [
+            ("SGIAN_SETUP_FILE", worktree_setup::SETUP_FILE.to_string()),
+            ("SGIAN_WORKTREE_NAME", name.to_string()),
+            (
+                "SGIAN_WORKTREE_PATH",
+                worktree.to_string_lossy().to_string(),
+            ),
+            ("SGIAN_REPO_ROOT", main.to_string_lossy().to_string()),
+        ] {
+            shell.env.insert(key.to_string(), value);
+        }
+        let pane = self.create_shell_pane(
+            Some(format!("setup {name}")),
+            Some(shell),
+            Some(worktree.to_path_buf()),
+            false,
+        )?;
+        Ok(pane.id)
+    }
+
+    #[cfg(not(unix))]
+    fn start_setup_pane(
+        &self,
+        _repo: &Path,
+        _name: &str,
+        _worktree: &Path,
+        _script: &worktree_setup::SetupScript,
+    ) -> Result<String, String> {
+        Err(format!(
+            "{} runs only on macOS and Linux for now",
+            worktree_setup::SETUP_FILE
+        ))
+    }
+
+    fn handle_worktree_list(&self, repo: Option<&str>) -> Result<Value, String> {
+        let repo = self.resolve_repo_dir(repo)?;
+        let root = self.worktree_root()?;
+        let mut listed = json!(worktree::list(&root, &repo)?);
+        // Which panes were started in each worktree, so a client can show
+        // them together and warn before removing one in use.
+        let starts: Vec<(String, PathBuf)> = self
+            .lock_terminals()?
+            .pane_cwds
+            .iter()
+            .map(|(pane_id, dir)| (pane_id.clone(), dir.clone()))
+            .collect();
+        if let Some(entries) = listed.as_array_mut() {
+            for entry in entries {
+                let path = PathBuf::from(entry["path"].as_str().unwrap_or_default());
+                let mut panes: Vec<&str> = starts
+                    .iter()
+                    .filter(|(_, dir)| dir.starts_with(&path))
+                    .map(|(pane_id, _)| pane_id.as_str())
+                    .collect();
+                panes.sort_unstable();
+                entry["panes"] = json!(panes);
+            }
+        }
+        Ok(json!({ "worktrees": listed, "ledger": Self::git_ledger_key(&repo) }))
+    }
+
+    /// Close a pane and everything that dies with it, and tell subscribers.
+    fn close_pane_now(&self, pane_id: &str) -> Result<(), String> {
+        {
+            let mut registry = self.lock_registry()?;
+            registry.close_pane(pane_id)?;
+        }
+        tracing::info!(
+            workspace_key = %self.workspace_key,
+            pane_id = %pane_id,
+            event = "pane_close",
+            "pane closed"
+        );
+        // Mark closed before teardown so a still-draining reader cannot
+        // recreate the scrollback file we are about to delete.
+        self.router.mark_closed(pane_id);
+        self.router.remove_model(pane_id);
+        // (T1) The pane's agent state (including a manual mark) dies
+        // with it; pane ids are never reused.
+        self.router.remove_agent(pane_id);
+        // So does its keyboard lease (ledgered as revoked; the ledger
+        // file itself is kept).
+        self.revoke_lease_on_close(pane_id);
+        let project_changed = self.forget_pane_in_projects(pane_id);
+        self.router.remove_output_guard(pane_id);
+        if let Ok(mut usage) = self.agent_usage.lock() {
+            usage.remove(pane_id);
+        }
+        self.lock_terminals()?.close_pane(pane_id);
+        self.router.invalidate_append_handle(pane_id);
+        let _ = fs::remove_file(scrollback_path(&self.scrollback_dir, pane_id));
+        // (T2) M3: the conversation log dies with the pane (scrollback
+        // parity — a closed pane can never resume: its agents_v2 and
+        // resume seeds are dropped with it).
+        let _ = fs::remove_file(agent_log_path(&self.agents_dir, pane_id));
+        self.persist()?;
+        self.router.broadcast(&DaemonEvent::PaneClosed {
+            pane_id: pane_id.to_string(),
+        });
+        if project_changed {
+            self.broadcast_projects();
+        }
+        Ok(())
+    }
+
+    fn handle_worktree_remove(
+        &self,
+        repo: Option<&str>,
+        name: &str,
+        force: bool,
+        delete_branch: bool,
+    ) -> Result<Value, String> {
+        let repo = self.resolve_repo_dir(repo)?;
+        let root = self.worktree_root()?;
+        let target = worktree::find(&root, &repo, name)?;
+        let path = PathBuf::from(&target.path);
+        let mut panes: Vec<String> = self
+            .lock_terminals()?
+            .pane_cwds
+            .iter()
+            .filter(|(_, dir)| dir.starts_with(&path))
+            .map(|(pane_id, _)| pane_id.clone())
+            .collect();
+        panes.sort_unstable();
+        if !panes.is_empty() && !force {
+            return Err(format!(
+                "worktree '{name}' is in use by {}; close it first, or pass --force",
+                panes.join(", ")
+            ));
+        }
+        // Refuse before closing anything: a pane must not be lost to a
+        // removal that then fails.
+        if !force && target.dirty {
+            return Err(format!(
+                "worktree '{name}' has uncommitted changes; commit them, or pass --force to discard them"
+            ));
+        }
+        if target.locked {
+            return Err(format!(
+                "worktree '{name}' is locked; run `git worktree unlock` on it first"
+            ));
+        }
+        if !panes.is_empty() && panes.len() >= self.lock_registry()?.snapshot().panes.len() {
+            return Err(format!(
+                "every open pane is in worktree '{name}', and one pane must stay open; open a pane elsewhere first"
+            ));
+        }
+        // A pane left running in a deleted directory can do nothing useful,
+        // and on Windows its open handle would block the removal. Each one's
+        // ledger keeps why it went.
+        for pane_id in &panes {
+            let _ = self.ledger_record(
+                pane_id,
+                "worktree.removed",
+                json!({ "name": name, "path": target.path, "forced": true, "pane_closed": true }),
+            );
+            self.close_pane_now(pane_id)?;
+        }
+        // The checkpoints go with the worktree: their refs would otherwise
+        // keep its snapshots alive in the repository for good.
+        let checkpoints_cleared = checkpoint::clear(&path).unwrap_or(0);
+        let removed = worktree::remove(&root, &repo, name, force, delete_branch)?;
+        tracing::info!(
+            workspace_key = %self.workspace_key,
+            event = "worktree_remove",
+            path = %removed.path,
+            forced = removed.forced,
+            branch_deleted = removed.branch_deleted,
+            closed_panes = panes.len(),
+            "worktree removed"
+        );
+        let ledger = self.ledger_git(
+            &repo,
+            None,
+            "worktree.removed",
+            json!({
+                "name": removed.name,
+                "path": removed.path,
+                "branch": removed.branch,
+                "forced": removed.forced,
+                "branch_deleted": removed.branch_deleted,
+                "closed_panes": panes,
+                "checkpoints_cleared": checkpoints_cleared,
+            }),
+        );
+        let mut removed = json!(removed);
+        removed["closed_panes"] = json!(panes);
+        removed["ledger"] = json!(ledger);
+        Ok(removed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_git_diff(
+        &self,
+        target: &GitTarget,
+        scope: gitdiff::DiffScope,
+        base: Option<&str>,
+        path: Option<&str>,
+        stat_only: bool,
+        from_checkpoint: Option<&str>,
+        to_checkpoint: Option<&str>,
+    ) -> Result<Value, String> {
+        let dir = self.resolve_git_target(target)?;
+        let plan = match (from_checkpoint, to_checkpoint) {
+            (Some(from), to) => gitdiff::DiffPlan {
+                scope: "range".to_string(),
+                base: None,
+                from: Some(checkpoint::resolve(&dir, from)?.commit),
+                to: match to {
+                    Some(to) => gitdiff::DiffEnd::Commit(checkpoint::resolve(&dir, to)?.commit),
+                    None => gitdiff::DiffEnd::WorkingTree,
+                },
+            },
+            (None, Some(_)) => {
+                return Err("to_checkpoint needs from_checkpoint".to_string());
+            }
+            (None, None) => gitdiff::plan_scope(&dir, scope, base)?,
+        };
+        let options = gitdiff::DiffOptions { path, stat_only };
+        Ok(json!(gitdiff::run(&dir, &plan, &options)?))
+    }
+
+    fn handle_git_commit(
+        &self,
+        target: &GitTarget,
+        message: &str,
+        staged_only: bool,
+    ) -> Result<Value, String> {
+        let dir = self.resolve_git_target(target)?;
+        let committed = ship::commit(&dir, message, !staged_only)?;
+        tracing::info!(
+            workspace_key = %self.workspace_key,
+            event = "git_commit",
+            root = %committed.root,
+            commit = %committed.commit,
+            "working tree committed"
+        );
+        let ledger = self.ledger_git(
+            &dir,
+            target.pane_id.as_deref(),
+            "git.committed",
+            json!({
+                "root": committed.root,
+                "commit": committed.commit,
+                "branch": committed.branch,
+                "subject": committed.subject,
+                "files": committed.files,
+            }),
+        );
+        let mut committed = json!(committed);
+        committed["ledger"] = json!(ledger);
+        Ok(committed)
+    }
+
+    fn handle_git_push(&self, target: &GitTarget) -> Result<Value, String> {
+        let dir = self.resolve_git_target(target)?;
+        let pushed = ship::push(&dir)?;
+        tracing::info!(
+            workspace_key = %self.workspace_key,
+            event = "git_push",
+            root = %pushed.root,
+            branch = %pushed.branch,
+            remote = %pushed.remote,
+            "branch pushed"
+        );
+        let ledger = self.ledger_git(
+            &dir,
+            target.pane_id.as_deref(),
+            "git.pushed",
+            json!({
+                "root": pushed.root,
+                "branch": pushed.branch,
+                "remote": pushed.remote,
+                "commit": pushed.commit,
+                "set_upstream": pushed.set_upstream,
+            }),
+        );
+        let mut pushed = json!(pushed);
+        pushed["ledger"] = json!(ledger);
+        Ok(pushed)
+    }
+
+    fn handle_pr_create(
+        &self,
+        target: &GitTarget,
+        title: &str,
+        body: &str,
+        base: Option<&str>,
+        draft: bool,
+    ) -> Result<Value, String> {
+        let dir = self.resolve_git_target(target)?;
+        let (status, url) = ship::create_pull_request(&dir, title, body, base, draft)?;
+        tracing::info!(
+            workspace_key = %self.workspace_key,
+            event = "pr_create",
+            root = %status.root,
+            url = %url,
+            "pull request opened"
+        );
+        let ledger = self.ledger_git(
+            &dir,
+            target.pane_id.as_deref(),
+            "pr.created",
+            json!({
+                "root": status.root,
+                "branch": status.branch,
+                "base": base.map(str::to_string).or(status.pr_base.clone()),
+                "url": url,
+                "draft": draft,
+            }),
+        );
+        Ok(json!({ "url": url, "branch": status.branch, "ledger": ledger }))
+    }
+
+    /// Checkpoint an agent pane's working tree before a message is sent to
+    /// it, when `auto_checkpoint` covers the pane. Best effort: a pane
+    /// outside a git repository, or a failed capture, never blocks the send.
+    fn auto_checkpoint_before_message(&self, pane_id: &str, text: &str) {
+        let first_line = text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("");
+        self.auto_checkpoint_pane(
+            pane_id,
+            &format!("{pane_id} before: {first_line}"),
+            "message",
+        );
+    }
+
+    /// The automatic checkpoint behind both triggers: a message sent to a
+    /// chat-style agent pane, and an agent in a shell pane reporting
+    /// `UserPromptSubmit` through its hook. Bounded by
+    /// [`AUTO_CHECKPOINT_TIMEOUT`], because in both cases someone is waiting.
+    fn auto_checkpoint_pane(&self, pane_id: &str, label: &str, trigger: &str) {
+        let mode = self.effective_config().auto_checkpoint_effective();
+        if mode == AutoCheckpoint::Off {
+            return;
+        }
+        let dir = {
+            let Ok(terminals) = self.lock_terminals() else {
+                return;
+            };
+            let own_dir = terminals.pane_cwds.get(pane_id).cloned();
+            if mode == AutoCheckpoint::Worktrees && own_dir.is_none() {
+                return;
+            }
+            // A shell may have moved since it started. Follow it, except out
+            // of the worktree the pane was given: `worktrees` mode promises
+            // to touch nothing else.
+            let live = terminals.pane_cwd(pane_id).map(PathBuf::from);
+            match (live, own_dir) {
+                (Some(live), Some(own)) if live.starts_with(&own) => live,
+                (_, Some(own)) => own,
+                (Some(live), None) => live,
+                (None, None) => terminals.pane_start_dir(pane_id).to_path_buf(),
+            }
+        };
+        if git::toplevel(&dir).is_err() {
+            return;
+        }
+        match checkpoint::create_within(&dir, label, Some(AUTO_CHECKPOINT_TIMEOUT)) {
+            Ok(created) if !created.unchanged => {
+                tracing::info!(
+                    workspace_key = %self.workspace_key,
+                    pane_id = %pane_id,
+                    event = "checkpoint_create",
+                    checkpoint = created.checkpoint.id,
+                    trigger,
+                    "working tree checkpointed automatically"
+                );
+                self.ledger_git(
+                    &dir,
+                    Some(pane_id),
+                    "checkpoint.created",
+                    json!({
+                        "root": created.root,
+                        "id": created.checkpoint.id,
+                        "commit": created.checkpoint.commit,
+                        "label": created.checkpoint.label,
+                        "trigger": trigger,
+                    }),
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    workspace_key = %self.workspace_key,
+                    pane_id = %pane_id,
+                    event = "checkpoint_create",
+                    trigger,
+                    error = %error,
+                    "automatic checkpoint failed"
+                );
+                // The turn goes ahead without a snapshot to return to; the
+                // pane's record should say so.
+                let _ = self.ledger_record(
+                    pane_id,
+                    "checkpoint.skipped",
+                    json!({ "trigger": trigger, "reason": error }),
+                );
+            }
+        }
+    }
+
+    /// The ledger a repository's worktree and checkpoint changes are kept
+    /// in: one per repository (all its worktrees share it), read with
+    /// `sgian ctl ledger <key>`.
+    fn git_ledger_key(dir: &Path) -> Option<String> {
+        let common = git::common_dir(dir).ok()?;
+        Some(format!(
+            "git-{}",
+            &git::sha256_hex(common.to_string_lossy().as_bytes())[..12]
+        ))
+    }
+
+    /// Record a worktree or checkpoint change in its repository's ledger
+    /// and, when a pane was the target, in that pane's as well (which is
+    /// what a project ledger gathers). Returns the repository ledger's key.
+    fn ledger_git(
+        &self,
+        dir: &Path,
+        pane_id: Option<&str>,
+        kind: &str,
+        mut payload: Value,
+    ) -> Option<String> {
+        if let Some(pane_id) = pane_id {
+            let _ = self.ledger_record(pane_id, kind, payload.clone());
+            payload["pane_id"] = json!(pane_id);
+        }
+        let key = Self::git_ledger_key(dir)?;
+        let _ = self.ledger_record(&key, kind, payload);
+        Some(key)
     }
 
     /// The root a project's notes live under, with the rules above applied.
@@ -3974,7 +4964,12 @@ impl DaemonServer {
             }
             DaemonRequest::ListPanes => Ok(json!(self.pane_list()?)),
             DaemonRequest::PaneStatus { pane_id } => Ok(json!(self.pane_status(&pane_id)?)),
-            DaemonRequest::CreatePane { title, profile } => {
+            DaemonRequest::CreatePane {
+                title,
+                profile,
+                cwd,
+            } => {
+                let pane_cwd = self.resolve_pane_cwd(cwd.as_deref())?;
                 let shell_override = if let Some(profile_name) = profile.as_deref() {
                     let config = self.effective_config();
                     let profile = config
@@ -3989,104 +4984,11 @@ impl DaemonServer {
                 } else {
                     None
                 };
-                let (pane, previous_active) = {
-                    let mut registry = self.lock_registry()?;
-                    // (M4) Cap the pane count: every pane costs a shell, a PTY,
-                    // two threads, and a vt100 model, so an unbounded CreatePane
-                    // loop exhausts PIDs/fds. A persisted workspace over the cap
-                    // still LOADS — only new creation is refused.
-                    if registry.panes.len() >= MAX_PANES {
-                        return Err(format!(
-                            "pane limit reached ({MAX_PANES}); close a pane before creating another"
-                        ));
-                    }
-                    let previous_active = registry.active_pane_id.clone();
-                    (registry.create_pane(title), previous_active)
-                };
-                tracing::info!(
-                    workspace_key = %self.workspace_key,
-                    pane_id = %pane.id,
-                    event = "pane_create",
-                    "pane created"
-                );
-                if let Some(shell) = shell_override {
-                    self.lock_terminals()?
-                        .pane_shells
-                        .insert(pane.id.clone(), shell);
-                }
-                // Spawn → persist → announce: a failure reported to the client
-                // must leave NOTHING committed behind (previously the pane was
-                // broadcast and persisted before the error, so a client retry
-                // duplicated it). On failure the create is rolled back — no
-                // event was ever broadcast, so subscribers have nothing to
-                // un-learn. The one accepted race: the fresh shell's first
-                // output can now reach subscribers just before PaneCreated
-                // (clients tolerate output for a not-yet-known pane).
-                let spawned = self.ensure_terminal(&pane.id);
-                if let Err(error) = spawned {
-                    tracing::warn!(
-                        workspace_key = %self.workspace_key,
-                        pane_id = %pane.id,
-                        event = "pane_end",
-                        error = %error,
-                        "pane shell spawn failed"
-                    );
-                    self.rollback_created_pane(&pane.id, previous_active);
-                    return Err(error);
-                }
-                if let Err(error) = self.persist() {
-                    self.rollback_created_pane(&pane.id, previous_active);
-                    return Err(format!("failed to persist new pane: {error}"));
-                }
-                // A concurrent ClosePane during the fork/exec window already removed
-                // the pane (the spawn commit discarded its session): skip the
-                // announcement rather than emit PaneCreated AFTER PaneClosed.
-                if self.lock_registry()?.contains_pane(&pane.id) {
-                    self.router
-                        .broadcast(&DaemonEvent::PaneCreated { pane: pane.clone() });
-                }
+                let pane = self.create_shell_pane(title, shell_override, pane_cwd, true)?;
                 Ok(json!(pane))
             }
             DaemonRequest::ClosePane { pane_id } => {
-                {
-                    let mut registry = self.lock_registry()?;
-                    registry.close_pane(&pane_id)?;
-                }
-                tracing::info!(
-                    workspace_key = %self.workspace_key,
-                    pane_id = %pane_id,
-                    event = "pane_close",
-                    "pane closed"
-                );
-                // Mark closed before teardown so a still-draining reader cannot
-                // recreate the scrollback file we are about to delete.
-                self.router.mark_closed(&pane_id);
-                self.router.remove_model(&pane_id);
-                // (T1) The pane's agent state (including a manual mark) dies
-                // with it; pane ids are never reused.
-                self.router.remove_agent(&pane_id);
-                // So does its keyboard lease (ledgered as revoked; the ledger
-                // file itself is kept).
-                self.revoke_lease_on_close(&pane_id);
-                let project_changed = self.forget_pane_in_projects(&pane_id);
-                self.router.remove_output_guard(&pane_id);
-                if let Ok(mut usage) = self.agent_usage.lock() {
-                    usage.remove(&pane_id);
-                }
-                self.lock_terminals()?.close_pane(&pane_id);
-                self.router.invalidate_append_handle(&pane_id);
-                let _ = fs::remove_file(scrollback_path(&self.scrollback_dir, &pane_id));
-                // (T2) M3: the conversation log dies with the pane (scrollback
-                // parity — a closed pane can never resume: its agents_v2 and
-                // resume seeds are dropped with it).
-                let _ = fs::remove_file(agent_log_path(&self.agents_dir, &pane_id));
-                self.persist()?;
-                self.router.broadcast(&DaemonEvent::PaneClosed {
-                    pane_id: pane_id.clone(),
-                });
-                if project_changed {
-                    self.broadcast_projects();
-                }
+                self.close_pane_now(&pane_id)?;
                 // Return the daemon-enriched snapshot (runtime + provider
                 // identity), not PaneRegistry's structural-only snapshot.
                 // Otherwise closing any pane makes surviving Droid panes look
@@ -4200,6 +5102,143 @@ impl DaemonServer {
             DaemonRequest::ProjectNotes { name } => self.handle_project_notes(&name),
             DaemonRequest::ProjectNoteRemove { name, file, holder } => {
                 self.handle_project_note_remove(&name, &file, &holder)
+            }
+            DaemonRequest::WorktreeCreate {
+                repo,
+                name,
+                branch,
+                base,
+                skip_setup,
+            } => self.handle_worktree_create(
+                repo.as_deref(),
+                &name,
+                branch.as_deref(),
+                base.as_deref(),
+                skip_setup,
+            ),
+            DaemonRequest::WorktreeSetup {
+                repo,
+                name,
+                approve,
+            } => self.handle_worktree_setup(repo.as_deref(), &name, approve.as_deref()),
+            DaemonRequest::WorktreeList { repo } => self.handle_worktree_list(repo.as_deref()),
+            DaemonRequest::WorktreeRemove {
+                repo,
+                name,
+                force,
+                delete_branch,
+            } => self.handle_worktree_remove(repo.as_deref(), &name, force, delete_branch),
+            DaemonRequest::GitDiff {
+                target,
+                scope,
+                base,
+                path,
+                stat_only,
+                from_checkpoint,
+                to_checkpoint,
+            } => self.handle_git_diff(
+                &target,
+                scope,
+                base.as_deref(),
+                path.as_deref(),
+                stat_only,
+                from_checkpoint.as_deref(),
+                to_checkpoint.as_deref(),
+            ),
+            DaemonRequest::CheckpointCreate { target, label } => {
+                let dir = self.resolve_git_target(&target)?;
+                let created = checkpoint::create(&dir, label.as_deref().unwrap_or("checkpoint"))?;
+                let mut response = json!(created);
+                if !created.unchanged {
+                    response["ledger"] = json!(self.ledger_git(
+                        &dir,
+                        target.pane_id.as_deref(),
+                        "checkpoint.created",
+                        json!({
+                            "root": created.root,
+                            "id": created.checkpoint.id,
+                            "commit": created.checkpoint.commit,
+                            "label": created.checkpoint.label,
+                            "trigger": "request",
+                        }),
+                    ));
+                }
+                Ok(response)
+            }
+            DaemonRequest::CheckpointList { target } => {
+                let dir = self.resolve_git_target(&target)?;
+                let root = git::toplevel(&dir)?;
+                Ok(json!({
+                    "root": root.to_string_lossy(),
+                    "checkpoints": checkpoint::list(&root)?,
+                }))
+            }
+            DaemonRequest::CheckpointRestore { target, id } => {
+                let dir = self.resolve_git_target(&target)?;
+                let restored = checkpoint::restore(&dir, &id)?;
+                tracing::info!(
+                    workspace_key = %self.workspace_key,
+                    event = "checkpoint_restore",
+                    root = %restored.root,
+                    checkpoint = restored.restored.id,
+                    undo = restored.undo.id,
+                    "working tree restored to a checkpoint"
+                );
+                let ledger = self.ledger_git(
+                    &dir,
+                    target.pane_id.as_deref(),
+                    "checkpoint.restored",
+                    json!({
+                        "root": restored.root,
+                        "id": restored.restored.id,
+                        "commit": restored.restored.commit,
+                        "undo": restored.undo.id,
+                        "undo_commit": restored.undo.commit,
+                        "removed_files": restored.removed.len(),
+                    }),
+                );
+                let mut restored = json!(restored);
+                restored["ledger"] = json!(ledger);
+                Ok(restored)
+            }
+            DaemonRequest::CheckpointClear { target } => {
+                let dir = self.resolve_git_target(&target)?;
+                let cleared = checkpoint::clear(&dir)?;
+                let ledger = match cleared {
+                    0 => Self::git_ledger_key(&dir),
+                    _ => self.ledger_git(
+                        &dir,
+                        target.pane_id.as_deref(),
+                        "checkpoint.cleared",
+                        json!({ "root": git::toplevel(&dir)?.to_string_lossy(), "cleared": cleared }),
+                    ),
+                };
+                Ok(json!({ "cleared": cleared, "ledger": ledger }))
+            }
+            DaemonRequest::GitBranchStatus { target } => {
+                Ok(json!(ship::status(&self.resolve_git_target(&target)?)?))
+            }
+            DaemonRequest::GitCommit {
+                target,
+                message,
+                staged_only,
+            } => self.handle_git_commit(&target, &message, staged_only),
+            DaemonRequest::GitPush { target } => self.handle_git_push(&target),
+            DaemonRequest::PrStatus { target } => {
+                let (status, pull_request) =
+                    ship::pull_request(&self.resolve_git_target(&target)?)?;
+                Ok(json!({ "branch": status, "pull_request": pull_request }))
+            }
+            DaemonRequest::PrCreate {
+                target,
+                title,
+                body,
+                base,
+                draft,
+            } => self.handle_pr_create(&target, &title, &body, base.as_deref(), draft),
+            DaemonRequest::PrCheckLog { target, job_id } => {
+                let (_, log) = ship::check_log(&self.resolve_git_target(&target)?, job_id)?;
+                Ok(json!(log))
             }
             DaemonRequest::AgentStatus { pid, payload } => {
                 Ok(self.handle_agent_status(pid, &payload, None))
@@ -4458,13 +5497,18 @@ impl DaemonServer {
                 Ok(json!(CommandOk { ok: true }))
             }
             DaemonRequest::CreateAgentPane { title } => {
-                self.handle_create_agent_pane(title, AgentPaneSpec::default())
+                self.handle_create_agent_pane(title, AgentPaneSpec::default(), None)
             }
             DaemonRequest::CreateAgentPaneWithSpec {
                 title,
                 backend,
                 model,
-            } => self.handle_create_agent_pane(title, AgentPaneSpec::normalized(backend, model)?),
+                cwd,
+            } => self.handle_create_agent_pane(
+                title,
+                AgentPaneSpec::normalized(backend, model)?,
+                cwd.as_deref(),
+            ),
             DaemonRequest::SendAgentMessage {
                 pane_id,
                 text,
@@ -6116,12 +7160,16 @@ impl DaemonServer {
             // Same for frozen profile shell overrides (ENHANCEMENTS §4).
             let size = terminals.sizes.get(pane_id).copied();
             let shell = terminals.pane_shells.get(pane_id).cloned();
+            let pane_cwd = terminals.pane_cwds.get(pane_id).cloned();
             terminals.close_pane(pane_id);
             if let Some(size) = size {
                 terminals.sizes.insert(pane_id.to_string(), size);
             }
             if let Some(shell) = shell {
                 terminals.pane_shells.insert(pane_id.to_string(), shell);
+            }
+            if let Some(pane_cwd) = pane_cwd {
+                terminals.pane_cwds.insert(pane_id.to_string(), pane_cwd);
             }
             terminals.plan_spawn(pane_id)
         };
@@ -6186,7 +7234,9 @@ impl DaemonServer {
         &self,
         title: Option<String>,
         spec: AgentPaneSpec,
+        cwd: Option<&str>,
     ) -> Result<Value, String> {
+        let pane_cwd = self.resolve_pane_cwd(cwd)?;
         let (pane, previous_active) = {
             let mut registry = self.lock_registry()?;
             if registry.panes.len() >= MAX_PANES {
@@ -6200,9 +7250,13 @@ impl DaemonServer {
                 previous_active,
             )
         };
-        self.lock_terminals()?
-            .agent_specs
-            .insert(pane.id.clone(), spec.clone());
+        {
+            let mut terminals = self.lock_terminals()?;
+            terminals.agent_specs.insert(pane.id.clone(), spec.clone());
+            if let Some(pane_cwd) = pane_cwd {
+                terminals.pane_cwds.insert(pane.id.clone(), pane_cwd);
+            }
+        }
         tracing::info!(
             workspace_key = %self.workspace_key,
             pane_id = %pane.id,
@@ -6377,6 +7431,7 @@ impl DaemonServer {
             return Err("agent message id must contain 1 to 128 bytes".to_string());
         }
         self.ensure_agent_session(pane_id)?;
+        self.auto_checkpoint_before_message(pane_id, text);
         let (backend, generation, input, killer_slot, shared, events, turn_plan, liveness, dirty) = {
             let terminals = self.lock_terminals()?;
             if !terminals.is_live(pane_id) {
@@ -6694,6 +7749,12 @@ impl DaemonServer {
                 .iter()
                 .filter(|(pane_id, _)| registry.contains_pane(pane_id))
                 .map(|(pane_id, shell)| (pane_id.clone(), shell.clone()))
+                .collect(),
+            pane_cwds: terminals
+                .pane_cwds
+                .iter()
+                .filter(|(pane_id, _)| registry.contains_pane(pane_id))
+                .map(|(pane_id, cwd)| (pane_id.clone(), cwd.to_string_lossy().to_string()))
                 .collect(),
             // Leaf lock, taken last (after registry → terminals) and dropped
             // before the write below.
@@ -7178,11 +8239,14 @@ fn set_machine_client_token(
 fn create_pane(
     title: Option<String>,
     profile: Option<String>,
+    cwd: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Pane, String> {
-    state
-        .client()?
-        .request(DaemonRequest::CreatePane { title, profile })
+    state.client()?.request(DaemonRequest::CreatePane {
+        title,
+        profile,
+        cwd,
+    })
 }
 
 #[tauri::command]
@@ -7375,6 +8439,215 @@ fn project_notes(name: String, state: State<'_, AppState>) -> Result<Value, Stri
         .request(DaemonRequest::ProjectNotes { name })
 }
 
+/// The review commands (docs/design/worktrees-diff-checkpoints.md) run git,
+/// which can take seconds on a large repository: `async` keeps them off the
+/// window's main thread. They take the same arguments as the served view's
+/// `frontend_command`, which does the mapping.
+fn review_request(command: &str, args: Value, state: &AppState) -> Result<Value, String> {
+    match serve_http::frontend_command(command, &args, "")? {
+        serve_http::FrontendCall::Request(request) => {
+            let timeout = client_timeout(&request);
+            state.client()?.request_with_timeout(request, Some(timeout))
+        }
+        _ => Err(format!("{command} is not a daemon request")),
+    }
+}
+
+#[tauri::command(async)]
+fn worktree_list(state: State<'_, AppState>) -> Result<Value, String> {
+    review_request("worktree_list", json!({}), &state)
+}
+
+#[tauri::command(async)]
+fn worktree_create(
+    name: String,
+    branch: Option<String>,
+    base: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "worktree_create",
+        json!({ "name": name, "branch": branch, "base": base }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn worktree_remove(
+    name: String,
+    force: bool,
+    delete_branch: bool,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "worktree_remove",
+        json!({ "name": name, "force": force, "deleteBranch": delete_branch }),
+        &state,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(async)]
+fn git_diff(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    scope: Option<String>,
+    path: Option<String>,
+    from_checkpoint: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "git_diff",
+        json!({
+            "paneId": pane_id,
+            "worktree": worktree,
+            "scope": scope,
+            "path": path,
+            "fromCheckpoint": from_checkpoint,
+        }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn checkpoint_list(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "checkpoint_list",
+        json!({ "paneId": pane_id, "worktree": worktree }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn checkpoint_create(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    label: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "checkpoint_create",
+        json!({ "paneId": pane_id, "worktree": worktree, "label": label }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn checkpoint_restore(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "checkpoint_restore",
+        json!({ "paneId": pane_id, "worktree": worktree, "id": id }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn git_branch_status(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "git_branch_status",
+        json!({ "paneId": pane_id, "worktree": worktree }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn git_commit(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    message: String,
+    staged_only: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "git_commit",
+        json!({
+            "paneId": pane_id,
+            "worktree": worktree,
+            "message": message,
+            "stagedOnly": staged_only.unwrap_or(false),
+        }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn git_push(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "git_push",
+        json!({ "paneId": pane_id, "worktree": worktree }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn pr_status(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "pr_status",
+        json!({ "paneId": pane_id, "worktree": worktree }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+fn pr_create(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    title: String,
+    body: Option<String>,
+    base: Option<String>,
+    draft: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "pr_create",
+        json!({
+            "paneId": pane_id,
+            "worktree": worktree,
+            "title": title,
+            "body": body,
+            "base": base,
+            "draft": draft.unwrap_or(false),
+        }),
+        &state,
+    )
+}
+
+#[tauri::command(async)]
+fn pr_check_log(
+    pane_id: Option<String>,
+    worktree: Option<String>,
+    job_id: u64,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    review_request(
+        "pr_check_log",
+        json!({ "paneId": pane_id, "worktree": worktree, "jobId": job_id }),
+        &state,
+    )
+}
+
 #[tauri::command]
 fn resize_pane_terminal(
     pane_id: String,
@@ -7423,11 +8696,13 @@ fn create_agent_pane(
     title: Option<String>,
     backend: Option<AgentBackendKind>,
     model: Option<String>,
+    cwd: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Pane, String> {
     state
         .client()?
         .request(DaemonRequest::CreateAgentPaneWithSpec {
+            cwd,
             title,
             backend,
             model,
@@ -7486,6 +8761,8 @@ use ssm::*;
 pub use ssm::{ClientLeasePhase, ClientLeaseTracker};
 mod ctl;
 use ctl::*;
+mod ctl_git;
+use ctl_git::*;
 mod serve_http;
 use serve_http::*;
 /// (M12) One-click install from the update banner: re-check the feed and, when
@@ -7637,6 +8914,19 @@ pub fn run() {
             release_lease,
             lease_status,
             project_notes,
+            worktree_list,
+            worktree_create,
+            worktree_remove,
+            git_diff,
+            checkpoint_list,
+            checkpoint_create,
+            checkpoint_restore,
+            git_branch_status,
+            git_commit,
+            git_push,
+            pr_status,
+            pr_create,
+            pr_check_log,
             install_update,
             ui_smoke_enabled,
             complete_ui_smoke

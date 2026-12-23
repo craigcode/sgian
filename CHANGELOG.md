@@ -5,6 +5,85 @@ follow SemVer once the first public tag exists.
 
 ## Unreleased
 
+### Added
+
+- macOS app: notifications when an agent pane needs your input or finishes a
+  turn, except for the pane you are looking at. Clicking one opens its pane;
+  the Dock badge counts panes waiting on you. Each kind can be turned off in
+  Settings → Notifications.
+- Git worktrees for panes. `sgian ctl worktree create|list|remove` manages
+  isolated checkouts outside the repository, each on its own branch, and
+  `sgian ctl new --worktree NAME` starts a shell or agent pane in one
+  (creating it if needed). Ignored files listed in `.worktreeinclude` are
+  copied into a new worktree. Removal is refused while a worktree has
+  uncommitted work or a pane in it; `--force` closes those panes and
+  discards the work. A branch is deleted only when merged.
+  `create_pane` and `create_agent_pane` accept an optional `cwd`.
+- `sgian ctl diff` shows what changed in a pane, worktree or repository,
+  untracked files included: everything uncommitted by default, or `--staged`,
+  `--unstaged`, or `--branch` for all the branch's work since its base.
+- Checkpoints. `sgian ctl checkpoint create|list|restore|clear` snapshots a
+  working tree to a hidden git ref without touching the branch, index or
+  files, and restores it; the state before a restore is saved first, so a
+  restore can be undone. `sgian ctl diff --from N [--to N]` compares
+  checkpoints. Panes started in a worktree are checkpointed at the start of
+  each agent turn: chat-style agent panes before each message, and agents in
+  shell panes when their hook reports `UserPromptSubmit`
+  (`auto_checkpoint`: `worktrees`, `all` or `off`). An automatic capture
+  that takes longer than 10 seconds is skipped and noted in the pane's
+  ledger.
+- Worktree and checkpoint changes are recorded in a per-repository ledger
+  (`git-<hash>`, named in each response) and in the ledger of the pane they
+  were made through.
+- Config keys `worktree_dir` and `auto_checkpoint`.
+- A Review panel in the web client (the served page and the Linux app) for
+  worktrees, diffs and checkpoints. A read-only served page can view them,
+  including untracked files that are not ignored; changing anything needs
+  `--allow-write`.
+- Line comments in the Review panel's diff. They are sent together to a
+  pane you pick, by default the first agent started in that worktree: a chat
+  agent gets one message (or a draft while its turn runs), and a terminal
+  gets them pasted at its prompt without Enter. A terminal that does not
+  take bracketed paste is refused, so a shell never runs the lines.
+- Commit, push and pull requests for a working tree: `sgian ctl commit`,
+  `push` and `pr status|create|log`, the `git_commit`, `git_push`,
+  `git_branch_status`, `pr_create`, `pr_status` and `pr_check_log`
+  requests, and a Branch section in the Review panel. They run your own
+  `git` and `gh`. A push never forces and leaves the remote's default
+  branch to you. A failed check's log is shown before it can be sent to an
+  agent, quoted as the build's output.
+- A Review window in the macOS app (⌥⌘R): worktrees, the diff of each,
+  checkpoints, and comments on diff lines sent together to a pane you pick.
+  A chat agent gets them as a message, or in its draft while a turn runs; a
+  terminal gets them pasted at its prompt without Enter, and one that does
+  not take bracketed paste is refused.
+- Commit, push and pull requests in the macOS Review window: a Branch
+  section commits all changes, pushes, and opens a pull request filled in
+  from the branch's commits, then shows its checks. A failed check's log
+  opens in place of the diff, to be read before it is sent to an agent,
+  quoted as the build's output.
+- Setup scripts for new worktrees. A repository's `.worktreesetup` runs in
+  a shell pane in each new worktree, but only once you have read it and
+  approved that exact content (`sgian ctl worktree setup NAME --approve
+  SHA256`); a changed script asks again. `--no-setup` skips it. macOS and
+  Linux only for now.
+- The macOS Review window shows a new worktree's unapproved `.worktreesetup`
+  in place of the diff, to read and approve or skip. An agent or shell asked
+  for with the worktree waits for that choice. Run setup on a worktree runs
+  an approved script, or shows a changed one for approval.
+
+See [the design note](docs/design/worktrees-diff-checkpoints.md). The native
+Windows client does not show worktrees, diffs or checkpoints yet.
+
+### Fixes
+
+- On macOS, a command that wrote and exited quickly could lose all its
+  output while its exit code still arrived, for example an empty
+  `grant_output` after a clean `grant_wait`. It happened when another daemon
+  thread forked a process at the same moment. The daemon now keeps the
+  terminal open until the command has been reaped, so its output is always
+  read first.
+
 ## 0.2.0 - Unreleased
 
 Prepared on 2026-11-23; not tagged or published. Publication remains subject

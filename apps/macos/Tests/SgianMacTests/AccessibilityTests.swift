@@ -17,6 +17,12 @@ import Testing
     // Burst output within the 150 ms coalescing window publishes once.
     surface.feed("hello world\r\n")
     surface.feed("prompt> ready")
+    // Wait for the publish rather than a fixed time: a loaded machine can run
+    // the timer late. Then allow another window for a second one to show up.
+    let deadline = ContinuousClock.now + .seconds(10)
+    while surface.accessibilityValueChangeCount == 0, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
     try await Task.sleep(for: .milliseconds(240))
 
     let published = try #require(surface.view.accessibilityValue() as? String)

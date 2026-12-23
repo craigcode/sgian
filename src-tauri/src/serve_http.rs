@@ -104,9 +104,24 @@ pub(crate) fn frontend_command(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     }
+    /// The working tree a review command acts on: a pane's, or a managed
+    /// worktree of the workspace's repository by name. `repo` is refused
+    /// rather than passed on: `git_diff` is a read, so a read-only view could
+    /// otherwise name any repository on the desk machine.
+    fn git_target(args: &Value) -> Result<GitTarget, String> {
+        if !args["repo"].is_null() {
+            return Err("repo is not available from a served view".to_string());
+        }
+        Ok(GitTarget {
+            pane_id: opt_text(args, "paneId"),
+            worktree: opt_text(args, "worktree"),
+            repo: None,
+        })
+    }
     let request = match command {
         "bootstrap_workspace" => DaemonRequest::BootstrapWorkspace,
         "create_pane" => DaemonRequest::CreatePane {
+            cwd: opt_text(args, "cwd"),
             title: opt_text(args, "title"),
             profile: opt_text(args, "profile"),
         },
@@ -151,6 +166,7 @@ pub(crate) fn frontend_command(
             config: args["config"].clone(),
         },
         "create_agent_pane" => DaemonRequest::CreateAgentPaneWithSpec {
+            cwd: opt_text(args, "cwd"),
             title: opt_text(args, "title"),
             backend: args["backend"]
                 .as_str()
@@ -190,6 +206,72 @@ pub(crate) fn frontend_command(
         },
         "project_notes" => DaemonRequest::ProjectNotes {
             name: text(args, "name")?,
+        },
+        "worktree_list" => DaemonRequest::WorktreeList { repo: None },
+        "worktree_create" => DaemonRequest::WorktreeCreate {
+            repo: None,
+            name: text(args, "name")?,
+            branch: opt_text(args, "branch"),
+            base: opt_text(args, "base"),
+            skip_setup: args["skipSetup"].as_bool().unwrap_or(false),
+        },
+        "worktree_remove" => DaemonRequest::WorktreeRemove {
+            repo: None,
+            name: text(args, "name")?,
+            force: args["force"].as_bool().unwrap_or(false),
+            delete_branch: args["deleteBranch"].as_bool().unwrap_or(false),
+        },
+        "git_diff" => DaemonRequest::GitDiff {
+            target: git_target(args)?,
+            scope: match opt_text(args, "scope") {
+                Some(scope) => serde_json::from_value(Value::String(scope)).map_err(|_| {
+                    "scope must be uncommitted, staged, unstaged, or branch".to_string()
+                })?,
+                None => Default::default(),
+            },
+            base: opt_text(args, "base"),
+            path: opt_text(args, "path"),
+            stat_only: args["statOnly"].as_bool().unwrap_or(false),
+            from_checkpoint: opt_text(args, "fromCheckpoint"),
+            to_checkpoint: opt_text(args, "toCheckpoint"),
+        },
+        "checkpoint_list" => DaemonRequest::CheckpointList {
+            target: git_target(args)?,
+        },
+        "checkpoint_create" => DaemonRequest::CheckpointCreate {
+            target: git_target(args)?,
+            label: opt_text(args, "label"),
+        },
+        "checkpoint_restore" => DaemonRequest::CheckpointRestore {
+            target: git_target(args)?,
+            id: text(args, "id")?,
+        },
+        "git_branch_status" => DaemonRequest::GitBranchStatus {
+            target: git_target(args)?,
+        },
+        "git_commit" => DaemonRequest::GitCommit {
+            target: git_target(args)?,
+            message: text(args, "message")?,
+            staged_only: args["stagedOnly"].as_bool().unwrap_or(false),
+        },
+        "git_push" => DaemonRequest::GitPush {
+            target: git_target(args)?,
+        },
+        "pr_status" => DaemonRequest::PrStatus {
+            target: git_target(args)?,
+        },
+        "pr_create" => DaemonRequest::PrCreate {
+            target: git_target(args)?,
+            title: text(args, "title")?,
+            body: opt_text(args, "body").unwrap_or_default(),
+            base: opt_text(args, "base"),
+            draft: args["draft"].as_bool().unwrap_or(false),
+        },
+        "pr_check_log" => DaemonRequest::PrCheckLog {
+            target: git_target(args)?,
+            job_id: args["jobId"]
+                .as_u64()
+                .ok_or_else(|| "jobId must be a job number".to_string())?,
         },
         "client_holder" => return Ok(FrontendCall::Holder),
         "ui_smoke_enabled" => return Ok(FrontendCall::SmokeDisabled),
@@ -787,12 +869,15 @@ fn handle_connection(mut stream: std::net::TcpStream, session: &ServeSession) {
                                 return;
                             }
                         }
-                        client.request::<Value>(daemon_request).map(|mut value| {
-                            if command == "get_config" {
-                                redact_served_config(&mut value);
-                            }
-                            value
-                        })
+                        let timeout = crate::client_timeout(&daemon_request);
+                        client
+                            .request_with_timeout::<Value>(daemon_request, Some(timeout))
+                            .map(|mut value| {
+                                if command == "get_config" {
+                                    redact_served_config(&mut value);
+                                }
+                                value
+                            })
                     }
                 }
             };
