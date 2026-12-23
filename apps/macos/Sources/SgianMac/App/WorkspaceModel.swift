@@ -56,6 +56,9 @@ final class WorkspaceModel: ObservableObject {
     @Published var zoomed = false
     @Published var showingCommands = false
     @Published var showingSearch = false
+    @Published var showingReview = false
+    /// Unsent text in each agent pane's message field.
+    @Published var chatDrafts: [String: String] = [:]
     @Published var panePendingClose: Pane?
     @Published private(set) var profiles: [JSONValue] = []
     @Published private(set) var permissionMode = "manual"
@@ -82,6 +85,33 @@ final class WorkspaceModel: ObservableObject {
     /// False once the daemon rejected `send_input_as` (pre-lease daemon); input
     /// then falls back to the unattributed `write_to_pane` for this connection.
     private var daemonSupportsLeases = true
+    /// Each agent pane's attention as last seen, so a notification is posted
+    /// on a change and never for state replayed on connect.
+    var seenAttention: [String: AgentAttention] = [:]
+    /// The window showing this workspace, to tell whether the person is
+    /// looking at a pane.
+    weak var hostWindow: NSWindow?
+
+    /// The Review window's state (Review/ReviewModel.swift).
+    lazy var review: ReviewModel = ReviewModel(host: ReviewHost(
+        call: { [weak self] fields in
+            guard let self, let client = self.client else { throw DaemonClientError.backendUnavailable }
+            let timeout = ShipText.timeout(for: fields["command"]?.stringValue ?? "")
+            return try await client.slowRequest(fields, as: JSONValue.self, timeout: timeout)
+        },
+        panes: { [weak self] in self?.panes ?? [] },
+        activePaneID: { [weak self] in self?.selectedPaneID },
+        startPane: { [weak self] path, kind, title in
+            guard let self else { return }
+            try await self.startPane(in: path, kind: kind, title: title)
+        },
+        deliver: { [weak self] text, paneID in
+            guard let self else { throw ReviewError("The workspace has closed.") }
+            return try self.deliver(text, to: paneID)
+        },
+        focusPane: { [weak self] paneID in self?.select(paneID) },
+        dismiss: { [weak self] in self?.showingReview = false }
+    ))
 
     init() {
         let defaults = UserDefaults.standard
@@ -108,6 +138,7 @@ final class WorkspaceModel: ObservableObject {
         }
         let savedFont = defaults.double(forKey: "terminalFontSize")
         terminalFontSize = savedFont == 0 ? 13 : min(30, max(9, savedFont))
+        AgentNotifier.shared.register(self)
     }
 
     deinit {
@@ -214,9 +245,12 @@ final class WorkspaceModel: ObservableObject {
         permissionMode = "manual"
         terminals = [:]
         chats = [:]
+        chatDrafts = [:]
         layout = nil
         zoomed = false
         showingSearch = false
+        showingReview = false
+        review.reset()
         panePendingClose = nil
         return generation
     }
@@ -377,6 +411,71 @@ final class WorkspaceModel: ObservableObject {
             self.saveLayout()
             self.select(pane.id)
         }
+    }
+
+    // MARK: Review window
+
+    func openReview() {
+        guard status == .connected else { return }
+        showingReview = true
+    }
+
+    /// Open a pane working in `path` (a worktree), beside the selected one,
+    /// and select it. Throws so the Review window can say what went wrong.
+    func startPane(in path: String, kind: PaneKind, title: String) async throws {
+        guard let client else { throw DaemonClientError.backendUnavailable }
+        let anchor = selectedPaneID
+        let pane: Pane
+        var spec: AgentPaneSpec?
+        if kind == .agent {
+            let backend = AgentBackend(rawValue: UserDefaults.standard.string(forKey: "defaultAgentBackend") ?? "") ?? .claude
+            let model = UserDefaults.standard.string(forKey: "defaultAgentModel").flatMap { $0.isEmpty ? nil : $0 }
+            spec = AgentPaneSpec(backend: backend, model: model)
+            pane = try await client.request([
+                "command": .string("create_agent_pane_with_spec"),
+                "title": .string(title),
+                "backend": .string(backend.rawValue),
+                "model": model.map(JSONValue.string) ?? .null,
+                "cwd": .string(path),
+            ], as: Pane.self)
+        } else {
+            pane = try await client.request([
+                "command": .string("create_pane"),
+                "title": .string(title),
+                "cwd": .string(path),
+            ], as: Pane.self)
+        }
+        guard self.client === client else { return }
+        if let spec { agentSpecs[pane.id] = spec }
+        upsert(pane)
+        layout = layout?.inserting(pane.id, beside: anchor, direction: "row") ?? .leaf(pane.id)
+        zoomed = false
+        saveLayout()
+        select(pane.id)
+    }
+
+    /// Put review comments in front of a pane's agent. A chat agent gets them
+    /// as a message, or in its draft while a turn is running; a terminal gets
+    /// them pasted at its prompt, unsent, for the person to read and submit.
+    func deliver(_ text: String, to paneID: String) throws -> ReviewDelivery {
+        guard let pane = panes.first(where: { $0.id == paneID }) else { throw ReviewError("That pane has closed.") }
+        if pane.kind == .agent {
+            if chats[paneID]?.busy == true {
+                let draft = chatDrafts[paneID] ?? ""
+                chatDrafts[paneID] = draft.isEmpty ? text : "\(draft)\n\n\(text)"
+                return .drafted
+            }
+            sendAgentMessage(paneID: paneID, text: text)
+            return .sent
+        }
+        guard let surface = terminals[paneID] else { throw ReviewError("That pane's terminal is not open here.") }
+        // Without bracketed paste, every line would reach the program as its
+        // own Enter: a shell would run each one.
+        guard surface.view.getTerminal().bracketedPasteMode else {
+            throw ReviewError("That pane is not at a prompt that takes a multi-line paste. Send to an agent pane instead.")
+        }
+        write(ReviewText.bracketedPaste(text), to: paneID)
+        return .pasted
     }
 
     func close(_ paneID: String) {
@@ -839,10 +938,14 @@ final class WorkspaceModel: ObservableObject {
             selectedPaneID = snapshot.activePaneID ?? snapshot.panes.first?.id
         }
         updateActiveMachineSummary()
+        noteAttentionChanges(notify: false)
     }
 
     private func apply(_ event: DaemonEvent) {
-        defer { updateActiveMachineSummary() }
+        defer {
+            updateActiveMachineSummary()
+            if Self.attentionEvents.contains(event.kind) { noteAttentionChanges(notify: true) }
+        }
         switch event.kind {
         case "pty_output":
             guard let paneID = event["pane_id"]?.stringValue,
@@ -1140,8 +1243,12 @@ final class WorkspaceModel: ObservableObject {
         agentSpecs.removeValue(forKey: paneID)
         terminals.removeValue(forKey: paneID)
         chats.removeValue(forKey: paneID)
+        chatDrafts.removeValue(forKey: paneID)
         layout = layout?.removing(paneID)
         if selectedPaneID == paneID { selectedPaneID = panes.first?.id }
+        if seenAttention.removeValue(forKey: paneID) == .needsInput {
+            AgentNotifier.shared.withdraw(workspace: notificationWorkspace, paneID: paneID, kind: .needsInput)
+        }
     }
 
     private func perform(

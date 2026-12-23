@@ -82,6 +82,7 @@ import {
 import { getTauriInvoke, getTauriListen, withTimeout } from "./tauri.js";
 import { capBufferedOutput, createTerminalController } from "./terminal-controller.js";
 import { normalizeWorkspaceTargets } from "./machines.js";
+import { createReviewController, createReviewState } from "./review.js";
 
 const LEASE_TOAST_MS = 3000;
 const BOOTSTRAP_TIMEOUT_MS = 15_000;
@@ -151,6 +152,8 @@ function initialState() {
     paletteFocusRestore: null,
     overviewOpen: false,
     overviewFocusRestore: null,
+    // Review panel: worktrees, diff and checkpoints (review.js).
+    review: createReviewState(),
     lastActivityMs: new Map(),
     settingsDirty: false,
     settingsLoadFailed: false,
@@ -1082,6 +1085,7 @@ export function createAppController({
       state.settingsModalOpen ||
       state.paletteOpen ||
       state.overviewOpen ||
+      state.review.open ||
       state.dragging ||
       state.renamingPaneId
     ) {
@@ -1137,7 +1141,7 @@ export function createAppController({
     void persistWorkspaceLayout();
   }
 
-  async function createPane(title, profile = null) {
+  async function createPane(title, profile = null, cwd = null) {
     pendingLocalCreates += 1;
     try {
       const profileName =
@@ -1149,6 +1153,7 @@ export function createAppController({
       const pane = await invokeWithTimeout("create_pane", {
         title,
         profile: profileName || null,
+        ...(cwd ? { cwd } : {}),
       });
       state.panes.set(pane.id, pane);
       setPaneRuntimeState(state, pane.id, "live");
@@ -1164,6 +1169,7 @@ export function createAppController({
     backend = state.newAgentBackend,
     model = state.newAgentModel,
     profile = null,
+    cwd = null,
   ) {
     pendingLocalCreates += 1;
     try {
@@ -1178,6 +1184,7 @@ export function createAppController({
         title,
         backend: effectiveBackend,
         model: normalizedModel,
+        ...(cwd ? { cwd } : {}),
       });
       state.panes.set(pane.id, pane);
       state.agentSpecs.set(pane.id, {
@@ -1877,13 +1884,73 @@ export function createAppController({
     return rects;
   }
 
+  /** Open a pane started in `cwd` beside the active one; rejects on failure. */
+  async function startPaneIn(cwd, kind, title) {
+    let failure = null;
+    await splitActive("row", async () => {
+      try {
+        return kind === "agent"
+          ? await createAgentPane(title, state.newAgentBackend, state.newAgentModel, null, cwd)
+          : await createPane(title, null, cwd);
+      } catch (error) {
+        failure = error;
+        throw error;
+      }
+    });
+    if (failure) throw failure;
+  }
+
+  /**
+   * Put review comments in front of a pane's agent. A chat agent gets them
+   * as a message, or in its draft while a turn is running; a terminal gets
+   * them pasted at its prompt, unsent, for the person to read and submit.
+   */
+  function deliverToPane(paneId, text) {
+    if (!state.panes.has(paneId)) throw new Error("That pane has closed.");
+    if (paneIsAgent(paneId)) {
+      if (getOrCreateChat(paneId).busy) {
+        const draft = state.chatDrafts.get(paneId) || "";
+        setChatDraft(paneId, draft ? `${draft}\n\n${text}` : text);
+        return "drafted";
+      }
+      sendAgentMessage(paneId, text);
+      return "sent";
+    }
+    const terminal = state.terminalViews.get(paneId)?.terminal;
+    if (!terminal) throw new Error("That pane's terminal is not open here.");
+    // Without bracketed paste, every line would reach the program as its
+    // own Enter: a shell would run each one.
+    if (!terminal.modes?.bracketedPasteMode) {
+      throw new Error(
+        "That pane is not at a prompt that takes a multi-line paste. Send to an agent pane instead.",
+      );
+    }
+    terminal.paste(text);
+    return "pasted";
+  }
+
+  const review = createReviewController({
+    state,
+    invoke: invokeWithTimeout,
+    notify,
+    startPaneIn,
+    focusActiveSurface,
+    deliver: deliverToPane,
+    focusPane,
+  });
+
   function handleGlobalKey(event) {
-    if (state.paletteOpen || state.overviewOpen || state.leaseDialog) {
+    if (state.paletteOpen || state.overviewOpen || state.review.open || state.leaseDialog) {
+      // A review comment being written takes Escape to cancel itself.
+      if (event.key === "Escape" && state.review.open && event.target?.closest?.(".review-comment-editor")) {
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
         if (state.paletteOpen) closePalette();
         else if (state.overviewOpen) closeOverview();
+        else if (state.review.open) review.close();
         else closeLeaseDialog();
       }
       return;
@@ -1963,6 +2030,7 @@ export function createAppController({
       state.settingsModalOpen ||
       state.paletteOpen ||
       state.overviewOpen ||
+      state.review.open ||
       state.renamingPaneId
     ) {
       return;
@@ -2056,6 +2124,7 @@ export function createAppController({
     openOverview,
     focusPaneZoomed,
     closeOverview,
+    review,
     focusNextAttentionPane,
     takeLease,
     toggleScreenReaderMode,
