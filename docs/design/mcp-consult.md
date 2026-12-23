@@ -316,7 +316,10 @@ every reviewer.
      Because the listing is not held, Antigravity started a daemon in the
      project folder before a person had approved anything. Fixed in
      step 1: the listing no longer starts a daemon ("Identity and
-     installation").
+     installation"). Rerun with the installed binary rebuilt: headless
+     Antigravity in a fresh folder still called `sgian_agents` unasked,
+     got the five reviewers back in 0.04 s, and `sgian ctl daemons`
+     showed no daemon running and no entry for the folder.
    - The Antigravity reviewer reported that shell commands were refused by
      a permission rule, so it could not list files or read git history.
 
