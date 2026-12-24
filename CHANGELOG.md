@@ -84,6 +84,20 @@ Windows client does not show worktrees, diffs or checkpoints yet.
   terminal open until the command has been reaped, so its output is always
   read first.
 
+- Cross-provider consultation, step 1 of
+  [the design note](docs/design/mcp-consult.md). `sgian mcp` is an MCP server
+  over stdio with three tools: `sgian_agents`, `sgian_consult` and
+  `sgian_consult_result`. A consultation runs a Codex reviewer in an agent
+  pane under Codex's read-only sandbox whatever the workspace's permission
+  mode, without the user's Codex configuration, and marked so it cannot
+  consult in turn. Start and finish are ledgered on the pane as
+  `consult.started` and `consult.finished`; a reviewer is stopped after
+  `consult_timeout_ms` (default ten minutes) and at most
+  `consult_max_running` (default three) run at once. Claude Code and
+  Antigravity reviewers are later steps. `sgian mcp` starts a daemon only
+  for a consultation: listing the reviewers with `sgian_agents` uses a
+  running daemon or, with none, answers from the configuration files.
+
 ## 0.2.0 - Unreleased
 
 Prepared on 2026-11-23; not tagged or published. Publication remains subject

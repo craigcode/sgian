@@ -995,6 +995,9 @@ pub(crate) fn run_daemon_with_config_and_warnings(
             }
             // Shared context notes edited outside the daemon.
             server.drain_notes_changes();
+            // Stop a consultation that has run past its limit even when
+            // nobody is waiting on its result.
+            server.reap_consults();
 
             // Prune old closed-pane suppression entries (L13).
             if last_closed_sweep.elapsed() >= CLOSED_SWEEP_INTERVAL {

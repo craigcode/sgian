@@ -278,6 +278,12 @@ pub struct AgentPaneSpec {
     pub backend: AgentBackendKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// A consultation reviewer (`docs/design/mcp-consult.md`): spawned
+    /// read-only whatever the configured permission mode, without the user's
+    /// MCP servers, and marked so it cannot start a consultation itself. Set
+    /// only by the daemon; no request can turn it on or off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub consult: bool,
 }
 
 impl AgentPaneSpec {
@@ -301,6 +307,7 @@ impl AgentPaneSpec {
         Ok(Self {
             backend: backend.unwrap_or_default(),
             model,
+            consult: false,
         })
     }
 }
@@ -662,6 +669,14 @@ struct Config {
     /// outranks the screen heuristic. Unix only.
     #[serde(default)]
     agent_probe_interval_ms: Option<u64>,
+    /// How long one consultation may run before its reviewer is stopped
+    /// (milliseconds). Unset = 600000.
+    #[serde(default)]
+    consult_timeout_ms: Option<u64>,
+    /// How many consultations may run at once in this workspace. Unset = 3;
+    /// `0` refuses every consultation.
+    #[serde(default)]
+    consult_max_running: Option<usize>,
     /// (M4) The `kranz` CLI used to read a bound pane's mission state and to
     /// mirror hand-back notes into its inbox. Unset resolves `SGIAN_KRANZ_BIN`
     /// and then `kranz` on PATH.
@@ -791,6 +806,8 @@ impl Config {
             agent_probe_interval_ms: other
                 .agent_probe_interval_ms
                 .or(self.agent_probe_interval_ms),
+            consult_timeout_ms: other.consult_timeout_ms.or(self.consult_timeout_ms),
+            consult_max_running: other.consult_max_running.or(self.consult_max_running),
             kranz_bin: other.kranz_bin.or(self.kranz_bin),
             worktree_dir: other.worktree_dir.or(self.worktree_dir),
             auto_checkpoint: other.auto_checkpoint.or(self.auto_checkpoint),
@@ -888,6 +905,20 @@ impl Config {
             0 => None,
             millis => Some(Duration::from_millis(millis.max(250))),
         }
+    }
+
+    fn consult_timeout(&self) -> Duration {
+        Duration::from_millis(
+            self.consult_timeout_ms
+                .unwrap_or(CONSULT_TIMEOUT_DEFAULT_MS)
+                .clamp(1_000, CONSULT_TIMEOUT_MAX_MS),
+        )
+    }
+
+    fn consult_max_running(&self) -> usize {
+        self.consult_max_running
+            .unwrap_or(CONSULT_MAX_RUNNING_DEFAULT)
+            .min(CONSULT_MAX_RUNNING_CAP)
     }
 
     fn restore_policy_effective(&self) -> String {
@@ -1032,6 +1063,8 @@ impl Config {
             // settings form cannot drop them (issue #32).
             "lease_policy": self.lease_policy,
             "agent_probe_interval_ms": self.agent_probe_interval_ms,
+            "consult_timeout_ms": self.consult_timeout_ms,
+            "consult_max_running": self.consult_max_running,
             "kranz_bin": self.kranz_bin,
             "worktree_dir": self.worktree_dir,
             "auto_checkpoint": self.auto_checkpoint,
@@ -1777,6 +1810,32 @@ enum DaemonRequest {
         request_id: String,
         allow: bool,
         message: Option<String>,
+    },
+    /// The reviewers a consultation can use here, and how read-only is
+    /// enforced for each (`docs/design/mcp-consult.md`).
+    ConsultAgents,
+    /// Start a consultation: a read-only reviewer pane is created and sent
+    /// one turn. Answers at once with `{ consult_id, pane_id }`; the answer
+    /// is read with `ConsultResult`. `holder` is the asker, bound to the
+    /// credential like a lease holder. `pid` is the asking process, used
+    /// only to file the reviewer pane under the asker's project.
+    ConsultStart {
+        holder: String,
+        reviewer: String,
+        question: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+    },
+    /// A consultation's state and, once it has finished, the reviewer's
+    /// answer. `wait_ms` blocks until it finishes, capped by the daemon.
+    ConsultResult {
+        consult_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_ms: Option<u64>,
     },
     /// (T2) Interrupt the agent's current turn (the CLI's `interrupt` control
     /// request). The turn ends with an error-subtype `turn_complete`; the
@@ -2563,6 +2622,9 @@ mod terminals;
 use terminals::*;
 mod grants;
 use grants::*;
+mod consult;
+use consult::*;
+mod mcp;
 struct DaemonServer {
     registry: Mutex<PaneRegistry>,
     terminals: Mutex<TerminalStore>,
@@ -2599,6 +2661,13 @@ struct DaemonServer {
     /// inotify metadata ticks for the same write never emit duplicate events or
     /// duplicate opt-in prompt lines.
     notes_last_hash: Mutex<HashMap<(String, String), Option<String>>>,
+    /// Consultations started through `ConsultStart`, in memory only; the
+    /// durable record is the reviewer pane's ledger. A LEAF lock: never held
+    /// while taking registry, terminals, leases or the ledger.
+    consults: Mutex<ConsultStore>,
+    /// Serializes `ConsultStart` so the running-consultation cap cannot be
+    /// passed by two starts racing. Taken first, before any other lock.
+    consult_start_gate: Mutex<()>,
     log_dispatch: tracing::dispatcher::Dispatch,
     /// Keeps the non-blocking log writer alive (flushes on drop). Must be held for
     /// the lifetime of the server so log entries are not lost.
@@ -2892,6 +2961,8 @@ impl DaemonServer {
             notes_io_gate: Mutex::new(()),
             notes_own_writes: Mutex::new(HashMap::new()),
             notes_last_hash: Mutex::new(HashMap::new()),
+            consults: Mutex::new(ConsultStore::default()),
+            consult_start_gate: Mutex::new(()),
             log_dispatch,
             _log_guard: log_guard,
             token,
@@ -5521,6 +5592,19 @@ impl DaemonServer {
                 message,
             } => self.handle_agent_approval(&pane_id, &request_id, allow, message),
             DaemonRequest::InterruptAgent { pane_id } => self.handle_interrupt_agent(&pane_id),
+            DaemonRequest::ConsultAgents => self.handle_consult_agents(),
+            DaemonRequest::ConsultStart {
+                holder,
+                reviewer,
+                question,
+                paths,
+                model,
+                pid,
+            } => self.handle_consult_start(&holder, &reviewer, &question, &paths, model, pid),
+            DaemonRequest::ConsultResult {
+                consult_id,
+                wait_ms,
+            } => self.handle_consult_result(&consult_id, wait_ms),
             DaemonRequest::RunProcess {
                 argv,
                 cwd,
@@ -6605,11 +6689,13 @@ impl DaemonServer {
             if pane.kind != PaneKind::Agent {
                 continue;
             }
-            let backend_kind = snapshot
-                .agent_specs
-                .get(&pane.id)
-                .map(|spec| spec.backend)
-                .unwrap_or_default();
+            let spec = snapshot.agent_specs.get(&pane.id);
+            let backend_kind = spec.map(|spec| spec.backend).unwrap_or_default();
+            let configured_mode = if spec.is_some_and(|spec| spec.consult) {
+                CONSULT_PERMISSION_MODE.to_string()
+            } else {
+                configured_mode.clone()
+            };
             let backend = backend_kind.as_str().to_string();
             let entry = snapshot
                 .agent_states
@@ -8860,6 +8946,14 @@ pub fn run() {
         return;
     }
 
+    // `sgian mcp …` is `sgian ctl mcp …`: the same options and connection.
+    let args = if args.get(1).map(String::as_str) == Some("mcp") {
+        let mut rewritten = vec![args[0].clone(), CTL_ARG.to_string()];
+        rewritten.extend(args.iter().skip(1).cloned());
+        rewritten
+    } else {
+        args
+    };
     if is_control_invocation(&args) {
         if let Err(error) = run_control_cli_from_args(&args) {
             let _ = writeln!(std::io::stderr(), "sgianctl: {error}");
