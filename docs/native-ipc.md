@@ -166,6 +166,33 @@ other than the authoring pane, deduplicated by content hash across repeated
 filesystem notifications, and records `note.notified {by: "sgian", project,
 file, hash?, bytes?}` in each notified pane's ledger.
 
+Consultations (`docs/design/mcp-consult.md`) add three additive requests.
+`consult_agents` (`read`) returns `{reviewers: [{reviewer, available,
+enforcement?, reason?}], timeout_ms, max_running, answer_max_bytes}`;
+`enforcement` is `sandboxed` when an operating-system sandbox keeps the
+reviewer read-only. `consult_start {holder, reviewer, question, paths?,
+model?, pid?}` (`write`; `holder` is bound to the credential like a lease
+holder) creates an agent pane whose `agent_specs` entry carries `consult:
+true`, sends it one turn, and returns `{consult_id, pane_id, reviewer,
+enforcement, timeout_ms}` at once. A consult pane is spawned read-only
+whatever `agent_permission_mode` says, without the user's own CLI
+configuration, and with `SGIAN_CONSULT_DEPTH=1` in its environment; its
+`mode` in `agent_states` says so and it is never `unattended`.
+`consult_result {consult_id, wait_ms?}` (`read`) returns `{consult_id,
+pane_id, reviewer, enforcement, state, elapsed_ms, answer?, truncated?,
+error?}` with `state` one of `running`, `done`, `failed`, `cancelled`,
+`timed_out`; `wait_ms` blocks until it finishes, capped at 45000. The pane's
+ledger gets `consult.started {consult, asker, reviewer, enforcement, model?,
+question_hash, paths}` and `consult.finished {consult, state, elapsed_ms,
+answer_hash?, truncated?, error?}`. Consultation records are held in memory:
+after a daemon restart `consult_result` no longer knows an earlier id, and
+the pane, its conversation and its ledger remain. Config gains
+`consult_timeout_ms` (default 600000) and `consult_max_running` (default 3).
+`sgian mcp` (also `sgian ctl mcp`) serves these as the MCP tools
+`sgian_agents`, `sgian_consult` and `sgian_consult_result` over stdio. It
+starts a daemon only for `sgian_consult`; with none running it answers
+`sgian_agents` itself, with the same fields `consult_agents` returns.
+
 Kranz execution grants (`docs/design/execution-grants.md`) add five additive
 `write`-scoped requests: `grant_exec {grant, signature, pane?}` (verifies the
 HMAC-SHA256 signature against `<repo>/.kranz/serve.grant.key`, spawns verbatim

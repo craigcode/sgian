@@ -248,6 +248,7 @@ pub(crate) use machines::*;
 mod ssm;
 #[allow(unused_imports)]
 pub(crate) use ssm::*;
+mod consult;
 mod gitops;
 #[allow(unused_imports)]
 pub(crate) use gitops::*;

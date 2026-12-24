@@ -1,0 +1,699 @@
+//! Cross-provider consultation (`docs/design/mcp-consult.md`, step 1).
+//!
+//! A consultation is an ordinary chat-native agent pane with three
+//! differences: the daemon forces its read-only mode, it starts without the
+//! user's MCP servers so it cannot consult in turn, and its start and finish
+//! are ledgered. The record here is in memory only; the pane's ledger and
+//! conversation log are what last.
+
+use super::*;
+use std::collections::VecDeque;
+
+/// The configured-mode string a reviewer is planned with. Every adapter maps
+/// it to its most restrictive mode (`read-only` for Codex).
+pub(crate) const CONSULT_PERMISSION_MODE: &str = "manual";
+/// Set in a reviewer's environment; `sgian mcp` refuses to start a
+/// consultation when it is present, so depth is one.
+pub(crate) const CONSULT_DEPTH_ENV: &str = "SGIAN_CONSULT_DEPTH";
+pub(crate) const CONSULT_TIMEOUT_DEFAULT_MS: u64 = 600_000;
+pub(crate) const CONSULT_TIMEOUT_MAX_MS: u64 = 3_600_000;
+pub(crate) const CONSULT_MAX_RUNNING_DEFAULT: usize = 3;
+pub(crate) const CONSULT_MAX_RUNNING_CAP: usize = 16;
+/// The answer handed back to the asker is text another agent will act on:
+/// bounded here, and already scrubbed when it was logged.
+pub(crate) const CONSULT_ANSWER_MAX_BYTES: usize = 64 * 1024;
+/// One `ConsultResult` never blocks longer than this, so a caller behind an
+/// MCP client with a 60 s tool timeout (Codex's default) always gets a reply.
+pub(crate) const CONSULT_WAIT_MAX_MS: u64 = 45_000;
+const CONSULT_QUESTION_MAX_BYTES: usize = 32 * 1024;
+const CONSULT_PATHS_MAX: usize = 32;
+const CONSULT_PATH_MAX_BYTES: usize = 512;
+/// Finished records kept for `ConsultResult`; older ones are dropped.
+const CONSULT_KEEP_FINISHED: usize = 64;
+const CONSULT_POLL: Duration = Duration::from_millis(100);
+const CONSULT_LOG_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+const CONSULT_LOG_TAIL_EVENTS: usize = 20_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ConsultState {
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+    TimedOut,
+}
+
+impl ConsultState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ConsultRecord {
+    pub(crate) id: String,
+    pub(crate) pane_id: String,
+    pub(crate) reviewer: AgentBackendKind,
+    pub(crate) enforcement: &'static str,
+    pub(crate) started: Instant,
+    pub(crate) timeout: Duration,
+    pub(crate) state: ConsultState,
+    pub(crate) elapsed_ms: Option<u64>,
+    pub(crate) answer: Option<String>,
+    pub(crate) truncated: bool,
+    pub(crate) error: Option<String>,
+}
+
+impl ConsultRecord {
+    fn to_json(&self) -> Value {
+        let mut out = json!({
+            "consult_id": self.id,
+            "pane_id": self.pane_id,
+            "reviewer": self.reviewer.as_str(),
+            "enforcement": self.enforcement,
+            "state": self.state.as_str(),
+            "elapsed_ms": self
+                .elapsed_ms
+                .unwrap_or_else(|| self.started.elapsed().as_millis() as u64),
+        });
+        if let Some(answer) = &self.answer {
+            out["answer"] = json!(answer);
+            out["truncated"] = json!(self.truncated);
+        }
+        if let Some(error) = &self.error {
+            out["error"] = json!(error);
+        }
+        out
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ConsultStore {
+    records: HashMap<String, ConsultRecord>,
+    /// Ids in start order, for dropping the oldest finished records.
+    order: VecDeque<String>,
+}
+
+impl ConsultStore {
+    fn running(&self) -> Vec<String> {
+        self.order
+            .iter()
+            .filter(|id| {
+                self.records
+                    .get(*id)
+                    .is_some_and(|record| record.state == ConsultState::Running)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn insert(&mut self, record: ConsultRecord) {
+        self.order.push_back(record.id.clone());
+        self.records.insert(record.id.clone(), record);
+        let mut finished = self
+            .order
+            .iter()
+            .filter(|id| {
+                self.records
+                    .get(*id)
+                    .is_some_and(|record| record.state != ConsultState::Running)
+            })
+            .count();
+        while finished > CONSULT_KEEP_FINISHED {
+            let Some(position) = self.order.iter().position(|id| {
+                self.records
+                    .get(id)
+                    .is_some_and(|record| record.state != ConsultState::Running)
+            }) else {
+                break;
+            };
+            if let Some(id) = self.order.remove(position) {
+                self.records.remove(&id);
+            }
+            finished -= 1;
+        }
+    }
+}
+
+/// How read-only is enforced for a backend used as a reviewer, or why it
+/// cannot be one yet. `sandboxed` is an operating-system boundary;
+/// `tool-restricted` (later steps) is the CLI declining to offer write tools.
+pub(crate) fn consult_reviewer_enforcement(
+    backend: AgentBackendKind,
+) -> Result<&'static str, &'static str> {
+    match backend {
+        AgentBackendKind::Codex => Ok("sandboxed"),
+        AgentBackendKind::Claude => Err("the Claude Code reviewer is not built yet"),
+        AgentBackendKind::Gemini => {
+            Err("no reviewer: Gemini CLI has no enforced read-only mode Sgian relies on")
+        }
+        AgentBackendKind::Droid => Err("no reviewer: Droid has no enforced read-only mode"),
+    }
+}
+
+/// Flags that keep a reviewer from loading the user's own configuration, and
+/// with it the user's MCP servers (`sgian mcp` among them).
+pub(crate) fn apply_consult_isolation(backend: AgentBackendKind, args: &mut Vec<String>) {
+    if backend == AgentBackendKind::Codex {
+        // `codex exec [resume] --json …`: global flags follow the subcommand
+        // words. Auth still comes from CODEX_HOME.
+        let at = args
+            .iter()
+            .position(|arg| arg.starts_with('-'))
+            .unwrap_or(args.len());
+        args.insert(at, "--ignore-user-config".to_string());
+    }
+}
+
+pub(crate) fn validate_consult_paths(paths: &[String]) -> Result<(), String> {
+    if paths.len() > CONSULT_PATHS_MAX {
+        return Err(format!(
+            "too many paths ({}); at most {CONSULT_PATHS_MAX}",
+            paths.len()
+        ));
+    }
+    for path in paths {
+        let bad = path.is_empty()
+            || path.len() > CONSULT_PATH_MAX_BYTES
+            || path.starts_with('-')
+            || path.chars().any(char::is_control)
+            || Path::new(path).is_absolute()
+            || Path::new(path)
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir));
+        if bad {
+            return Err(format!(
+                "invalid path {path:?}: paths are relative to the workspace, without '..'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The one turn a reviewer is sent. Nothing from the asking session is added:
+/// the reviewer gets the question, the paths, and the repository as it is.
+pub(crate) fn consult_prompt(question: &str, paths: &[String]) -> String {
+    let mut prompt = String::from(
+        "You are asked for an independent review. Another agent is working in this \
+         repository and wants a second opinion; you have not been shown its conclusions. \
+         Read the code yourself, do not modify anything, and answer the question below. \
+         Cite files and lines for what you claim, and say plainly what you could not check.\n",
+    );
+    if !paths.is_empty() {
+        prompt.push_str("\nStart with these paths (relative to the working directory):\n");
+        for path in paths {
+            prompt.push_str("- ");
+            prompt.push_str(path);
+            prompt.push('\n');
+        }
+    }
+    prompt.push_str("\nQuestion:\n");
+    prompt.push_str(question.trim());
+    prompt.push('\n');
+    prompt
+}
+
+/// What the reviewer's turn came to, read from the pane's conversation log.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ConsultOutcome {
+    /// `turn_complete`'s subtype; `None` while the log has no end of turn.
+    pub(crate) subtype: Option<String>,
+    /// The last complete assistant message of the turn.
+    pub(crate) answer: Option<String>,
+    pub(crate) error: Option<String>,
+}
+
+/// Fold the events after the last `user_message` into an outcome. Assistant
+/// text arrives as `message_start`, `text_delta`…, `message_complete`; a
+/// reviewer may narrate before it answers, so the last complete message wins.
+pub(crate) fn consult_outcome(events: &[Value]) -> ConsultOutcome {
+    let kind = |event: &Value| {
+        event
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let start = events
+        .iter()
+        .rposition(|event| kind(event).as_deref() == Some("user_message"))
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let mut current = String::new();
+    let mut outcome = ConsultOutcome {
+        subtype: None,
+        answer: None,
+        error: None,
+    };
+    for event in &events[start..] {
+        match kind(event).as_deref() {
+            Some("message_start") => current.clear(),
+            Some("text_delta") => {
+                if let Some(text) = event.get("text").and_then(Value::as_str) {
+                    current.push_str(text);
+                }
+            }
+            Some("message_complete") => {
+                if !current.trim().is_empty() {
+                    outcome.answer = Some(std::mem::take(&mut current));
+                }
+                current.clear();
+            }
+            Some("error") => {
+                outcome.error = event
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+            Some("turn_complete") => {
+                outcome.subtype = Some(
+                    event
+                        .get("subtype")
+                        .and_then(Value::as_str)
+                        .unwrap_or("success")
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+    }
+    outcome
+}
+
+/// Cut `text` to at most `max` bytes on a character boundary.
+pub(crate) fn truncate_answer(text: &str, max: usize) -> (String, bool) {
+    if text.len() <= max {
+        return (text.to_string(), false);
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_string(), true)
+}
+
+fn new_consult_id() -> Result<String, String> {
+    let mut bytes = [0u8; 8];
+    fill_secure_random(&mut bytes)?;
+    Ok(format!("c-{}", hex_encode(&bytes)))
+}
+
+/// What `sgian_agents` answers: each reviewer, whether its CLI is installed
+/// and how it is kept read-only, and the limits. It needs a configuration
+/// and a folder, not a running daemon, so `sgian mcp` can answer it for a
+/// folder that has none.
+pub(crate) fn consult_agents_listing(config: &Config, cwd: &Path) -> Value {
+    let agent_config = config.agent_config();
+    let reviewers: Vec<Value> = [
+        AgentBackendKind::Codex,
+        AgentBackendKind::Claude,
+        AgentBackendKind::Gemini,
+        AgentBackendKind::Droid,
+    ]
+    .into_iter()
+    .map(|backend| {
+        let mut entry = json!({ "reviewer": backend.as_str() });
+        match consult_reviewer_enforcement(backend) {
+            Ok(enforcement) => {
+                let installed = consult_reviewer_installed(&agent_config, backend, cwd);
+                entry["available"] = json!(installed.is_ok());
+                entry["enforcement"] = json!(enforcement);
+                if let Err(reason) = installed {
+                    entry["reason"] = json!(reason);
+                }
+            }
+            Err(reason) => {
+                entry["available"] = json!(false);
+                entry["reason"] = json!(reason);
+            }
+        }
+        entry
+    })
+    .collect();
+    json!({
+        "reviewers": reviewers,
+        "timeout_ms": config.consult_timeout().as_millis() as u64,
+        "max_running": config.consult_max_running(),
+        "answer_max_bytes": CONSULT_ANSWER_MAX_BYTES,
+    })
+}
+
+/// The listing for a workspace with no daemon running, from the same two
+/// configuration files a daemon started there would read. It starts
+/// nothing and creates nothing. A configuration a daemon would refuse to
+/// start with is an error here too, not a listing built on defaults.
+pub(crate) fn consult_agents_listing_from_disk(cwd: &Path) -> Result<Value, String> {
+    let data_dir = workspace_data_dir_for(cwd, &workspace_key(cwd));
+    let (config, warnings) = load_config(&data_dir);
+    if !warnings.is_empty() {
+        return Err(format!("invalid configuration: {}", warnings.join("; ")));
+    }
+    Ok(consult_agents_listing(&config, cwd))
+}
+
+#[cfg(any(unix, windows))]
+fn consult_reviewer_installed(
+    agent_config: &AgentSpawnConfig,
+    backend: AgentBackendKind,
+    cwd: &Path,
+) -> Result<(), String> {
+    let plan = AgentSpawnPlan {
+        backend,
+        bin: resolve_provider_bin(agent_config, backend),
+        args: Vec::new(),
+        env: HashMap::new(),
+        scrub_env: Vec::new(),
+        cwd: cwd.to_path_buf(),
+        command_str: String::new(),
+        cwd_str: String::new(),
+        initial_input: None,
+    };
+    verify_agent_bin_exists(&plan)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn consult_reviewer_installed(
+    _agent_config: &AgentSpawnConfig,
+    _backend: AgentBackendKind,
+    _cwd: &Path,
+) -> Result<(), String> {
+    Err(AGENT_UNSUPPORTED.to_string())
+}
+
+impl DaemonServer {
+    fn lock_consults(&self) -> Result<MutexGuard<'_, ConsultStore>, String> {
+        self.consults
+            .lock()
+            .map_err(|_| "consult store lock poisoned".to_string())
+    }
+
+    pub(crate) fn handle_consult_agents(&self) -> Result<Value, String> {
+        Ok(consult_agents_listing(&self.effective_config(), &self.cwd))
+    }
+
+    pub(crate) fn handle_consult_start(
+        &self,
+        holder: &str,
+        reviewer: &str,
+        question: &str,
+        paths: &[String],
+        model: Option<String>,
+        pid: Option<u32>,
+    ) -> Result<Value, String> {
+        let asker = validate_holder(holder)?;
+        let backend = AgentBackendKind::parse(reviewer)
+            .ok_or_else(|| format!("unknown reviewer '{reviewer}'"))?;
+        let enforcement = consult_reviewer_enforcement(backend)
+            .map_err(|reason| format!("'{reviewer}' cannot review: {reason}"))?;
+        if question.trim().is_empty() {
+            return Err("the question cannot be empty".to_string());
+        }
+        if question.len() > CONSULT_QUESTION_MAX_BYTES {
+            return Err(format!(
+                "the question exceeds maximum size ({CONSULT_QUESTION_MAX_BYTES} bytes)"
+            ));
+        }
+        validate_consult_paths(paths)?;
+        let mut spec = AgentPaneSpec::normalized(Some(backend), model)?;
+        spec.consult = true;
+
+        let config = self.effective_config();
+        let timeout = config.consult_timeout();
+        let max_running = config.consult_max_running();
+        let _gate = self
+            .consult_start_gate
+            .lock()
+            .map_err(|_| "consult start gate poisoned".to_string())?;
+        // A reviewer that has just finished frees its slot before the count.
+        self.reap_consults();
+        let running = self.lock_consults()?.running().len();
+        if running >= max_running {
+            return Err(format!(
+                "consultation limit reached ({running} running, at most {max_running}); \
+                 wait for one to finish"
+            ));
+        }
+
+        let id = new_consult_id()?;
+        let pane = self.handle_create_agent_pane(
+            Some(format!("consult: {reviewer}")),
+            spec.clone(),
+            // A reviewer reads the workspace itself, not a worktree.
+            None,
+        )?;
+        let pane_id = pane
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "created pane has no id".to_string())?
+            .to_string();
+        if let Some(pid) = pid {
+            self.file_consult_under_asker_project(&pane_id, pid);
+        }
+        self.ledger_record(
+            &pane_id,
+            "consult.started",
+            json!({
+                "consult": id,
+                "asker": asker,
+                "reviewer": backend.as_str(),
+                "enforcement": enforcement,
+                "model": spec.model,
+                "question_hash": notes::note_hash(question.as_bytes()),
+                "paths": paths,
+            }),
+        )?;
+        let started = Instant::now();
+        let mut record = ConsultRecord {
+            id: id.clone(),
+            pane_id: pane_id.clone(),
+            reviewer: backend,
+            enforcement,
+            started,
+            timeout,
+            state: ConsultState::Running,
+            elapsed_ms: None,
+            answer: None,
+            truncated: false,
+            error: None,
+        };
+        if let Err(error) =
+            self.handle_send_agent_message(&pane_id, &consult_prompt(question, paths), None)
+        {
+            // The pane stays, with its ledger, as the record of the attempt.
+            record.state = ConsultState::Failed;
+            record.elapsed_ms = Some(0);
+            record.error = Some(error.clone());
+            self.ledger_consult_finished(&record);
+            self.lock_consults()?.insert(record);
+            return Err(format!("the reviewer could not be started: {error}"));
+        }
+        let out = json!({
+            "consult_id": id,
+            "pane_id": pane_id,
+            "reviewer": backend.as_str(),
+            "enforcement": enforcement,
+            "timeout_ms": timeout.as_millis() as u64,
+        });
+        self.lock_consults()?.insert(record);
+        Ok(out)
+    }
+
+    /// File the reviewer pane under the project of the pane that owns the
+    /// asking process, so the project's merged ledger and dossier include it.
+    /// Best-effort: an asker outside any pane or project changes nothing.
+    fn file_consult_under_asker_project(&self, pane_id: &str, pid: u32) {
+        let Some(parent_of) = process_parent_snapshot_for_hooks() else {
+            return;
+        };
+        let pane_pids = match self.lock_terminals() {
+            Ok(terminals) => terminals.live_pane_pids(),
+            Err(_) => return,
+        };
+        let Some(asker_pane) = pane_for_pid(pid, &parent_of, &pane_pids) else {
+            return;
+        };
+        let project = match self.lock_projects() {
+            Ok(projects) => projects
+                .iter()
+                .find(|(_, project)| project.panes.iter().any(|id| id == &asker_pane))
+                .map(|(name, _)| name.clone()),
+            Err(_) => None,
+        };
+        if let Some(project) = project {
+            let _ = self.handle_project_assign(&project, pane_id);
+        }
+    }
+
+    fn ledger_consult_finished(&self, record: &ConsultRecord) {
+        let mut payload = json!({
+            "consult": record.id,
+            "state": record.state.as_str(),
+            "elapsed_ms": record.elapsed_ms,
+        });
+        if let Some(answer) = &record.answer {
+            payload["answer_hash"] = json!(notes::note_hash(answer.as_bytes()));
+            payload["truncated"] = json!(record.truncated);
+        }
+        if let Some(error) = &record.error {
+            payload["error"] = json!(error);
+        }
+        if let Err(error) = self.ledger_record(&record.pane_id, "consult.finished", payload) {
+            tracing::warn!(
+                workspace_key = %self.workspace_key,
+                pane_id = %record.pane_id,
+                error = %error,
+                "consult.finished could not be ledgered"
+            );
+        }
+    }
+
+    /// Bring one running consultation up to date: finished if its turn has
+    /// ended, stopped if it has run past its limit. Returns the record as it
+    /// now stands.
+    fn settle_consult(&self, consult_id: &str) -> Result<ConsultRecord, String> {
+        let record = self
+            .lock_consults()?
+            .records
+            .get(consult_id)
+            .cloned()
+            .ok_or_else(|| format!("unknown consultation '{consult_id}'"))?;
+        if record.state != ConsultState::Running {
+            return Ok(record);
+        }
+        let shared = {
+            let terminals = self.lock_terminals()?;
+            terminals
+                .agent_session_handles(&record.pane_id)
+                .map(|handles| handles.4)
+        };
+        let turn_running = match &shared {
+            Some(shared) => shared
+                .lock()
+                .map(|guard| guard.turn_running)
+                .unwrap_or(false),
+            None => false,
+        };
+        let elapsed = record.started.elapsed();
+        let mut timed_out = false;
+        if turn_running {
+            if elapsed < record.timeout {
+                return Ok(record);
+            }
+            // Past the limit: stop the reviewer's process tree. The reader
+            // then closes the turn as interrupted.
+            timed_out = true;
+            let _ = self.handle_interrupt_agent(&record.pane_id);
+        }
+        let events = read_agent_log_tail(
+            &self.agents_dir,
+            &record.pane_id,
+            CONSULT_LOG_TAIL_BYTES,
+            CONSULT_LOG_TAIL_EVENTS,
+        );
+        let outcome = consult_outcome(&events);
+        // The turn flag clears a moment before the reader logs the end of the
+        // turn; until that line is there, the answer may not be either.
+        if !timed_out && shared.is_some() && outcome.subtype.is_none() && elapsed < record.timeout {
+            return Ok(record);
+        }
+        let mut finished = record;
+        finished.elapsed_ms = Some(elapsed.as_millis() as u64);
+        if timed_out || (outcome.subtype.is_none() && shared.is_some()) {
+            finished.state = ConsultState::TimedOut;
+            finished.error = Some(format!(
+                "the reviewer was stopped after {} ms",
+                finished.timeout.as_millis()
+            ));
+        } else {
+            match outcome.subtype.as_deref() {
+                Some("success") => match outcome.answer {
+                    Some(answer) => {
+                        let (answer, truncated) =
+                            truncate_answer(&answer, CONSULT_ANSWER_MAX_BYTES);
+                        finished.state = ConsultState::Done;
+                        finished.answer = Some(answer);
+                        finished.truncated = truncated;
+                    }
+                    None => {
+                        finished.state = ConsultState::Failed;
+                        finished.error =
+                            Some("the reviewer finished without an answer".to_string());
+                    }
+                },
+                Some("interrupted") => {
+                    finished.state = ConsultState::Cancelled;
+                    finished.error = Some("the reviewer was interrupted".to_string());
+                }
+                Some(_) => {
+                    finished.state = ConsultState::Failed;
+                    finished.error = Some(
+                        outcome
+                            .error
+                            .unwrap_or_else(|| "the reviewer ended with an error".to_string()),
+                    );
+                }
+                None => {
+                    finished.state = ConsultState::Cancelled;
+                    finished.error = Some("the reviewer pane was closed".to_string());
+                }
+            }
+        }
+        // Two callers can settle the same consultation; only the one that
+        // moves it out of `running` writes the ledger.
+        let won = {
+            let mut store = self.lock_consults()?;
+            match store.records.get_mut(consult_id) {
+                Some(current) if current.state == ConsultState::Running => {
+                    *current = finished.clone();
+                    true
+                }
+                Some(current) => {
+                    finished = current.clone();
+                    false
+                }
+                None => false,
+            }
+        };
+        if won {
+            self.ledger_consult_finished(&finished);
+        }
+        Ok(finished)
+    }
+
+    /// Settle every running consultation. Called from the accept loop so a
+    /// limit is enforced even when no one is waiting on the result.
+    pub(crate) fn reap_consults(&self) {
+        let running = match self.lock_consults() {
+            Ok(store) => store.running(),
+            Err(_) => return,
+        };
+        for id in running {
+            let _ = self.settle_consult(&id);
+        }
+    }
+
+    pub(crate) fn handle_consult_result(
+        &self,
+        consult_id: &str,
+        wait_ms: Option<u64>,
+    ) -> Result<Value, String> {
+        let deadline =
+            Instant::now() + Duration::from_millis(wait_ms.unwrap_or(0).min(CONSULT_WAIT_MAX_MS));
+        loop {
+            let record = self.settle_consult(consult_id)?;
+            if record.state != ConsultState::Running
+                || Instant::now() >= deadline
+                || self.should_shutdown()
+            {
+                return Ok(record.to_json());
+            }
+            thread::sleep(CONSULT_POLL);
+        }
+    }
+}
