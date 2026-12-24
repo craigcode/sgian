@@ -1,4 +1,5 @@
 use super::*;
+use crate::program_status::{ProgramEvent, ProgramRecords, ProgramReport};
 
 /// (T1) Minimum interval between full agent classifications of one pane. The
 /// reader thread feeds the screen model per ≤8 KiB output chunk; reclassifying
@@ -186,6 +187,12 @@ pub(crate) struct AgentPaneState {
     /// `clear_agent_attention`), so `pane.ended` can say whether the agent
     /// was still waiting on a person. Reset on the next spawn.
     pub(crate) last_attention: Option<AgentAttention>,
+    /// What the pane's program reported over OSC 7501. While it holds any
+    /// record it outranks the screen heuristic for attention.
+    pub(crate) program: ProgramRecords,
+    /// The agent name came from a report's `app` (or is the generic
+    /// `program`), so clearing the reports clears it too.
+    pub(crate) agent_from_program: bool,
 }
 
 impl AgentPaneState {
@@ -692,6 +699,12 @@ impl OutputRouter {
             if let Some(entry) = tracker.panes.get_mut(pane_id) {
                 entry.ended = false;
                 entry.last_attention = None;
+                entry.program.clear();
+                if entry.agent_from_program {
+                    entry.agent_from_program = false;
+                    entry.agent = None;
+                    entry.attention = None;
+                }
             }
         }
     }
@@ -701,13 +714,120 @@ impl OutputRouter {
     /// touches no other router lock, so parsing never blocks `emit` (Invariant 9).
     /// (T1) The fresh screen is then reclassified for agent state — throttled,
     /// and skipped cheaply for panes with no agent interest.
-    pub(crate) fn feed_model(&self, pane_id: &str, bytes: &[u8]) {
+    ///
+    /// Returns true when the chunk asked whether the terminal supports OSC
+    /// 7501; the reader answers with `program_status::PROBE_REPLY`.
+    pub(crate) fn feed_model(&self, pane_id: &str, bytes: &[u8]) -> bool {
+        let mut probed = false;
         if let Some(model) = self.model_handle(pane_id) {
             if let Ok(mut model) = model.lock() {
                 model.process(bytes);
+                let events = model.take_program_events();
+                if !events.is_empty() {
+                    probed = self.apply_program_events(pane_id, events);
+                }
                 self.classify_agent_on_output(pane_id, &model, bytes);
             }
         }
+        probed
+    }
+
+    /// The pane's shell took the terminal back from a job (see
+    /// `program_status::ForegroundWatch`): treat it as a new prompt. Cheap
+    /// when the pane holds no records, which is almost always.
+    pub(crate) fn shell_regained_terminal(&self, pane_id: &str) {
+        let has_records = self
+            .agents
+            .lock()
+            .ok()
+            .and_then(|tracker| {
+                tracker
+                    .panes
+                    .get(pane_id)
+                    .map(|entry| !entry.program.is_empty())
+            })
+            .unwrap_or(false);
+        if has_records {
+            self.apply_program_events(pane_id, vec![ProgramEvent::Prompt]);
+        }
+    }
+
+    /// Apply a chunk's OSC 7501 reports and OSC 133 prompt marks to the pane's
+    /// records, then publish the attention they add up to. A report's `app`
+    /// names the agent only when nothing else has (a manual mark or screen
+    /// detection wins). Returns true when one of them was a probe.
+    pub(crate) fn apply_program_events(&self, pane_id: &str, events: Vec<ProgramEvent>) -> bool {
+        if self.is_closed(pane_id) {
+            return false;
+        }
+        let Ok(mut tracker) = self.agents.lock() else {
+            return false;
+        };
+        let entry = tracker.panes.entry(pane_id.to_string()).or_default();
+        let mut probed = false;
+        let had_records = !entry.program.is_empty();
+        for event in events {
+            match event {
+                ProgramEvent::Report(ProgramReport::Probe) => probed = true,
+                ProgramEvent::Report(report) => entry.program.apply(report),
+                ProgramEvent::Prompt => entry.program.drop_transient(),
+            }
+        }
+        if entry.ended {
+            return probed;
+        }
+        let (new_agent, new_attention) = match entry.program.summary() {
+            Some(summary) => {
+                let agent = if entry.manual || (entry.agent.is_some() && !entry.agent_from_program)
+                {
+                    entry.agent.clone()
+                } else {
+                    entry.agent_from_program = true;
+                    Some(summary.app.unwrap_or_else(|| "program".to_string()))
+                };
+                (agent, Some(summary.attention))
+            }
+            None if had_records => {
+                // The program cleared its records: hand the pane back to the
+                // screen heuristic, which reclassifies on the next output.
+                entry.last_classified_revision = 0;
+                entry.last_classified_at = None;
+                if entry.agent_from_program && !entry.manual {
+                    entry.agent_from_program = false;
+                    (None, None)
+                } else {
+                    (entry.agent.clone(), None)
+                }
+            }
+            None => return probed,
+        };
+        if entry.agent == new_agent && entry.attention == new_attention {
+            return probed;
+        }
+        let previous_attention = entry.attention;
+        let kind = entry.program.blocked_kind();
+        let mode = entry.mode.clone();
+        entry.agent = new_agent.clone();
+        entry.attention = new_attention;
+        drop(tracker);
+        self.ledger_note(
+            pane_id,
+            "attention.changed",
+            json!({
+                "agent": new_agent,
+                "from": previous_attention,
+                "to": new_attention,
+                "evidence": "osc7501",
+                "kind": kind,
+            }),
+        );
+        self.broadcast(&DaemonEvent::agent_state(
+            pane_id.to_string(),
+            new_agent,
+            new_attention,
+            mode,
+        ));
+        probed
     }
 
     /// (T1) Reclassify a pane's agent state from its CURRENT screen after
@@ -842,12 +962,13 @@ impl OutputRouter {
             return;
         };
         let entry = tracker.panes.entry(pane_id.to_string()).or_default();
-        // (M3b) A fresh official reading outranks the screen heuristic for
-        // attention; the permission mode is only ever on the screen, so it
-        // still tracks it.
-        if entry
-            .official_until
-            .is_some_and(|until| until > Instant::now())
+        // (M3b) A fresh official reading, or a program's own OSC 7501
+        // report, outranks the screen heuristic for attention; the permission
+        // mode is only ever on the screen, so it still tracks it.
+        if !entry.program.is_empty()
+            || entry
+                .official_until
+                .is_some_and(|until| until > Instant::now())
         {
             let new_mode = entry
                 .agent
@@ -1132,6 +1253,7 @@ impl OutputRouter {
         let cleared = self.agents.lock().ok().and_then(|mut tracker| {
             let entry = tracker.panes.get_mut(pane_id)?;
             entry.ended = true;
+            entry.program.drop_transient();
             let previous = entry.attention.take()?;
             entry.last_attention = Some(previous);
             Some((entry.agent.clone(), previous, entry.mode.clone()))

@@ -251,5 +251,6 @@ pub(crate) use ssm::*;
 mod gitops;
 #[allow(unused_imports)]
 pub(crate) use gitops::*;
+mod program_status;
 mod ship;
 mod worktree_setup;
