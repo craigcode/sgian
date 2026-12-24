@@ -1796,6 +1796,10 @@ fn rustls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
     static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
+            // rustls 0.23.49 deprecates the ring provider because ring has no
+            // post-quantum key exchange. Moving to aws-lc-rs would add a C and
+            // cmake build on every platform, so ring stays for now.
+            #[allow(deprecated)]
             let provider = Arc::new(rustls::crypto::ring::default_provider());
             let mut roots = rustls::RootCertStore::empty();
             roots.add_parsable_certificates(
