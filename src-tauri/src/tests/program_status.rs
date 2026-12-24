@@ -1,0 +1,339 @@
+use super::*;
+use crate::program_status::{parse_report, ProgramReport, ProgramState, PROBE_REPLY};
+
+// ----- OSC 7501 program status -----
+
+fn report(body: &str) -> Vec<u8> {
+    format!("\x1b]7501;{body}\x1b\\").into_bytes()
+}
+
+fn b64(text: &str) -> String {
+    crate::ssm::base64_encode(text.as_bytes())
+}
+
+fn parsed(body: &str) -> Option<ProgramReport> {
+    parse_report(&[body.as_bytes()])
+}
+
+#[test]
+fn program_status_parses_the_spec_example() {
+    let body = "state=blocked:kind=permission:app=terraform:msg=QXBwbHkgMyB0byBhZGQsIDEgdG8gY2hhbmdlLCAwIHRvIGRlc3Ryb3k/";
+    let Some(ProgramReport::Set { id, record }) = parsed(body) else {
+        panic!("expected a report");
+    };
+    assert_eq!(id, None);
+    assert_eq!(record.state, ProgramState::Blocked);
+    assert_eq!(record.kind.as_deref(), Some("permission"));
+    assert_eq!(record.app.as_deref(), Some("terraform"));
+    assert_eq!(
+        record.msg.as_deref(),
+        Some("Apply 3 to add, 1 to change, 0 to destroy?")
+    );
+}
+
+#[test]
+fn program_status_follows_the_pair_rules() {
+    // Malformed pairs are skipped, unknown keys ignored, the last value wins,
+    // whitespace is trimmed, and padding is optional.
+    let Some(ProgramReport::Set { record, .. }) =
+        parsed(" state = idle :junk:=x:future=1:state=working:msg=aGk ")
+    else {
+        panic!("expected a report");
+    };
+    assert_eq!(record.state, ProgramState::Working);
+    assert_eq!(record.msg.as_deref(), Some("hi"));
+    // `kind` only counts with `blocked`, and unknown kinds are absent.
+    let Some(ProgramReport::Set { record, .. }) = parsed("state=working:kind=permission") else {
+        panic!("expected a report");
+    };
+    assert_eq!(record.kind, None);
+    let Some(ProgramReport::Set { record, .. }) = parsed("state=blocked:kind=telepathy") else {
+        panic!("expected a report");
+    };
+    assert_eq!(record.kind, None);
+    // A bad `app` is absent, not fatal.
+    let Some(ProgramReport::Set { record, .. }) =
+        parsed(&format!("state=idle:app={}", "a".repeat(33)))
+    else {
+        panic!("expected a report");
+    };
+    assert_eq!(record.app, None);
+}
+
+#[test]
+fn program_status_refuses_bad_reports_whole() {
+    // No state, an unknown state, and a bad id are ignored.
+    assert_eq!(parsed("app=x"), None);
+    assert_eq!(parsed("state=sleeping"), None);
+    assert_eq!(parsed("state=idle:id=a//b"), None);
+    assert_eq!(parsed(&format!("state=idle:id={}", "a".repeat(33))), None);
+    assert_eq!(parsed("state=idle:id=a/b/c/d/e/f/g/h/i"), None);
+    // Control characters in decoded text, bad base64, and broken limits.
+    assert_eq!(
+        parsed(&format!("state=done:msg={}", b64("two\nlines"))),
+        None
+    );
+    assert_eq!(parsed("state=done:msg=a"), None);
+    assert_eq!(
+        parsed(&format!("state=done:msg={}", b64(&"x".repeat(2049)))),
+        None
+    );
+    assert_eq!(
+        parsed(&format!("state=done:title={}", b64(&"x".repeat(193)))),
+        None
+    );
+    assert_eq!(parsed(&format!("state=done:{}=1", "k".repeat(17))), None);
+    // A body the terminal parser split on `;` is not a valid report.
+    assert_eq!(parse_report(&[b"state=idle", b"x"]), None);
+    assert_eq!(parsed("?"), Some(ProgramReport::Probe));
+}
+
+#[test]
+fn program_status_records_add_up_to_pane_attention() {
+    use crate::program_status::ProgramRecords;
+    let mut records = ProgramRecords::default();
+    let apply = |records: &mut ProgramRecords, body: &str| {
+        records.apply(parsed(body).expect("valid report"));
+    };
+    assert_eq!(records.summary(), None);
+    apply(&mut records, "state=working:app=deploy");
+    apply(&mut records, "state=blocked:kind=permission:id=eu-west");
+    let summary = records.summary().expect("summary");
+    assert_eq!(summary.attention, AgentAttention::NeedsInput);
+    assert_eq!(summary.app.as_deref(), Some("deploy"));
+    assert_eq!(records.blocked_kind().as_deref(), Some("permission"));
+
+    // Clearing an id takes its children with it.
+    apply(&mut records, "state=working:id=eu-west/db");
+    apply(&mut records, "state=clear:id=eu-west");
+    assert_eq!(
+        records.summary().expect("summary").attention,
+        AgentAttention::Working
+    );
+
+    // A prompt or an exit drops working and blocked, keeps done.
+    apply(&mut records, "state=done:id=us-east");
+    records.drop_transient();
+    assert_eq!(
+        records.summary().expect("summary").attention,
+        AgentAttention::Idle
+    );
+    apply(&mut records, "state=clear");
+    assert!(records.is_empty());
+}
+
+#[test]
+fn program_status_records_are_capped() {
+    use crate::program_status::ProgramRecords;
+    let mut records = ProgramRecords::default();
+    records.apply(parsed("state=blocked:id=first").expect("valid"));
+    for n in 0..64 {
+        records.apply(parsed(&format!("state=idle:id=r{n}")).expect("valid"));
+    }
+    // The least recently updated record made room.
+    assert_eq!(
+        records.summary().expect("summary").attention,
+        AgentAttention::Idle
+    );
+}
+
+#[test]
+fn program_status_drives_a_plain_shell_pane() {
+    let router = OutputRouter::new(std::env::temp_dir());
+    router.ensure_model("pane-1", 80, 24);
+    router.feed_model("pane-1", b"user@host:~$ ./deploy\r\n");
+    assert_eq!(router.agent_state("pane-1").agent, None);
+
+    let working = report(&format!("state=working:app=deploy:msg={}", b64("Pushing")));
+    assert!(!router.feed_model("pane-1", &working));
+    let info = router.agent_state("pane-1");
+    assert_eq!(info.agent.as_deref(), Some("deploy"));
+    assert_eq!(info.attention, Some(AgentAttention::Working));
+
+    // A report split across two reads still lands.
+    let blocked = report("state=blocked:kind=permission:app=deploy");
+    let (head, tail) = blocked.split_at(9);
+    router.feed_model("pane-1", head);
+    router.feed_model("pane-1", tail);
+    assert_eq!(
+        router.agent_state("pane-1").attention,
+        Some(AgentAttention::NeedsInput)
+    );
+
+    // The next shell prompt (OSC 133 A) ends a working or blocked record,
+    // handing the pane back to the screen heuristic.
+    router.feed_model("pane-1", b"\x1b]133;A\x07user@host:~$ ");
+    let info = router.agent_state("pane-1");
+    assert_eq!(info.agent, None);
+    assert_eq!(info.attention, None);
+}
+
+#[test]
+fn program_status_outranks_the_screen_and_keeps_detected_names() {
+    let router = OutputRouter::new(std::env::temp_dir());
+    router.ensure_model("pane-1", 80, 24);
+    router.feed_model("pane-1", CLAUDE_IDLE_SCREEN.as_bytes());
+    assert_eq!(
+        router.agent_state("pane-1").agent.as_deref(),
+        Some("claude")
+    );
+
+    router.feed_model(
+        "pane-1",
+        &report("state=blocked:kind=question:app=claude-code"),
+    );
+    let info = router.agent_state("pane-1");
+    assert_eq!(info.agent.as_deref(), Some("claude"));
+    assert_eq!(info.attention, Some(AgentAttention::NeedsInput));
+
+    // A working screen does not override the program's own report.
+    agent_unthrottle(&router, "pane-1");
+    router.feed_model("pane-1", CLAUDE_WORKING_SCREEN.as_bytes());
+    assert_eq!(
+        router.agent_state("pane-1").attention,
+        Some(AgentAttention::NeedsInput)
+    );
+
+    // Once the program clears its records, the screen decides again.
+    router.feed_model("pane-1", &report("state=clear"));
+    agent_unthrottle(&router, "pane-1");
+    router.feed_model("pane-1", CLAUDE_WORKING_SCREEN.as_bytes());
+    let info = router.agent_state("pane-1");
+    assert_eq!(info.agent.as_deref(), Some("claude"));
+    assert_eq!(info.attention, Some(AgentAttention::Working));
+}
+
+#[test]
+fn program_status_ends_with_the_process_and_resets_on_respawn() {
+    let router = OutputRouter::new(std::env::temp_dir());
+    router.ensure_model("pane-1", 80, 24);
+    router.feed_model("pane-1", &report("state=working"));
+    let info = router.agent_state("pane-1");
+    assert_eq!(info.agent.as_deref(), Some("program"));
+    assert_eq!(info.attention, Some(AgentAttention::Working));
+
+    router.clear_agent_attention("pane-1");
+    assert_eq!(router.agent_state("pane-1").attention, None);
+    // Output from a finished process changes nothing.
+    router.feed_model("pane-1", &report("state=blocked"));
+    assert_eq!(router.agent_state("pane-1").attention, None);
+
+    router.ensure_model("pane-1", 80, 24);
+    let info = router.agent_state("pane-1");
+    assert_eq!(info.agent, None);
+    assert_eq!(info.attention, None);
+}
+
+#[test]
+fn program_status_probe_is_reported_for_a_reply() {
+    let router = OutputRouter::new(std::env::temp_dir());
+    router.ensure_model("pane-1", 80, 24);
+    assert!(router.feed_model("pane-1", b"\x1b]7501;?\x1b\\\x1b[c"));
+    assert_eq!(router.agent_state("pane-1").attention, None);
+    assert!(PROBE_REPLY.starts_with(b"\x1b]7501;?:states=idle,working,done,blocked,error"));
+}
+
+#[cfg(unix)]
+#[test]
+fn program_status_probe_gets_a_reply_from_a_live_pane() {
+    let mut store = sh_terminal_store("/tmp");
+    store.spawn_pane("pane-1").expect("spawn");
+    // Raw mode so the reply, which has no newline, reaches `dd` at once.
+    store
+        .write_to_pane(
+            "pane-1",
+            "stty raw -echo; printf '\\033]7501;?\\033\\\\'; r=$(dd bs=1 count=12 2>/dev/null | cat -v); stty sane; echo \"got:$r\"\n",
+        )
+        .expect("write");
+    let mut screen = String::new();
+    for _ in 0..500 {
+        if let Some(model) = store.router.model_handle("pane-1") {
+            screen = model_screen_text(&model.lock().expect("model"));
+        }
+        if screen.contains("got:^[]7501;?:sta") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        screen.contains("got:^[]7501;?:sta"),
+        "no reply on screen:\n{screen}"
+    );
+    store.close_pane("pane-1");
+}
+
+#[test]
+fn program_status_foreground_watch_counts_only_a_hand_back() {
+    use crate::program_status::ForegroundWatch;
+    let mut watch = ForegroundWatch::default();
+    // The shell in front all along (its own printf): no prompt.
+    assert!(!watch.observe(100, Some(100)));
+    assert!(!watch.observe(100, None));
+    // A job takes the terminal, then hands it back: one prompt.
+    assert!(!watch.observe(100, Some(200)));
+    assert!(!watch.observe(100, Some(200)));
+    assert!(!watch.observe(100, None));
+    assert!(watch.observe(100, Some(100)));
+    assert!(!watch.observe(100, Some(100)));
+}
+
+#[cfg(unix)]
+fn wait_for_attention(
+    store: &TerminalStore,
+    want: Option<AgentAttention>,
+) -> Option<AgentAttention> {
+    let mut seen = None;
+    for _ in 0..500 {
+        seen = store.router.agent_state("pane-1").attention;
+        if seen == want {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    seen
+}
+
+#[cfg(unix)]
+#[test]
+fn program_status_a_finished_job_leaves_no_stale_badge() {
+    // `sh` sends no OSC 133 prompt mark, so only the shell taking the
+    // terminal back can end the job's blocked record.
+    let mut store = sh_terminal_store("/tmp");
+    store.spawn_pane("pane-1").expect("spawn");
+    store
+        .write_to_pane(
+            "pane-1",
+            "sh -c 'printf \"\\033]7501;state=blocked:kind=permission\\033\\\\\\\\\"; sleep 0.3'\n",
+        )
+        .expect("write");
+    assert_eq!(
+        wait_for_attention(&store, Some(AgentAttention::NeedsInput)),
+        Some(AgentAttention::NeedsInput)
+    );
+    assert_eq!(wait_for_attention(&store, None), None);
+    store.close_pane("pane-1");
+}
+
+#[cfg(unix)]
+#[test]
+fn program_status_the_shell_can_report_for_itself() {
+    let mut store = sh_terminal_store("/tmp");
+    store.spawn_pane("pane-1").expect("spawn");
+    store
+        .write_to_pane(
+            "pane-1",
+            "printf '\\033]7501;state=working\\033\\\\'; echo one\n",
+        )
+        .expect("write");
+    assert_eq!(
+        wait_for_attention(&store, Some(AgentAttention::Working)),
+        Some(AgentAttention::Working)
+    );
+    store.write_to_pane("pane-1", "echo two\n").expect("write");
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        store.router.agent_state("pane-1").attention,
+        Some(AgentAttention::Working)
+    );
+    store.close_pane("pane-1");
+}
