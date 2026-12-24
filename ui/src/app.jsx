@@ -10,6 +10,7 @@ import { flushSync } from "react-dom";
 import { renderMarkdown } from "./markdown.js";
 import { resolveSearchKeyAction } from "./search.js";
 import { zoomedPaneId } from "./zoom.js";
+import { agentStatusLine } from "./events.js";
 import {
   groupPanesByProject,
   projectRollup,
@@ -46,9 +47,23 @@ function agentAttentionLabel(info) {
   if (!info) return "—";
   const attention = info.attention ?? "idle";
   const mode = info.unattended ? ` · ${info.mode} (unattended)` : info.mode ? ` · ${info.mode}` : "";
-  if (attention === "needs_input") return `${info.agent} · needs input${mode}`;
-  if (attention === "working") return `${info.agent} · working${mode}`;
-  return `${info.agent}${mode}`;
+  const line = agentStatusLine(info.status);
+  const said = line ? ` · ${line}` : "";
+  if (attention === "needs_input") return `${info.agent} · needs input${mode}${said}`;
+  if (attention === "working") return `${info.agent} · working${mode}${said}`;
+  return `${info.agent}${mode}${said}`;
+}
+
+// What the program in the pane says about itself (OSC 7501), as plain text.
+function AgentStatusText({ info }) {
+  const line = agentStatusLine(info?.status);
+  if (!line) return null;
+  const loud = info.attention === "needs_input" || info.status.state === "error";
+  return (
+    <span className={`agent-status${loud ? " agent-status-loud" : ""}`} title={line}>
+      {line}
+    </span>
+  );
 }
 
 function AgentBadge({ info }) {
@@ -60,9 +75,11 @@ function AgentBadge({ info }) {
       : attention === "working"
         ? `${info.agent} is working`
         : info.agent;
+  const line = agentStatusLine(info.status);
+  const said = line ? `${base}: ${line}` : base;
   const title = info.unattended
-    ? `${base} · ${info.mode}: tools run without your approval`
-    : base;
+    ? `${said} · ${info.mode}: tools run without your approval`
+    : said;
   return (
     <span
       className={`agent-badge agent-badge-${attention}${info.unattended ? " agent-badge-unattended" : ""}`}
@@ -921,6 +938,7 @@ function Pane({ paneId, state, controller }) {
           ✎
         </button>
         <AgentBadge info={state.agentStates.get(paneId)} />
+        <AgentStatusText info={state.agentStates.get(paneId)} />
         <OutputBadge warning={state.outputWarnings?.get(paneId)} />
         <UsageBadge usage={state.agentUsage?.get(paneId)} />
         <LeaseBadge info={state.leases.get(paneId)} holder={state.holder} />

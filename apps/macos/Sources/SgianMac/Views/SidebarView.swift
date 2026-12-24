@@ -120,6 +120,7 @@ struct SidebarView: View {
             leaseHolder: model.lease(for: pane.id)?.holder,
             ownLease: model.isOwnLease(model.lease(for: pane.id)),
             unattended: model.agentStates[pane.id]?.isUnattended ?? false,
+            status: model.agentStates[pane.id]?.status,
             outputWarning: model.outputWarning(for: pane.id),
             usage: model.usage(for: pane.id)
         )
@@ -195,6 +196,7 @@ enum SidebarAccessibility {
         leaseHolder: String? = nil,
         ownLease: Bool = false,
         unattended: Bool = false,
+        status: AgentStatusNote? = nil,
         outputWarning: OutputTricks? = nil,
         usage: AgentUsage? = nil
     ) -> String {
@@ -214,6 +216,9 @@ enum SidebarAccessibility {
             parts.append("Needs input")
         } else if attention == .working {
             parts.append("Working")
+        }
+        if let line = status?.line {
+            parts.append(line)
         }
         if unattended {
             parts.append("Agent runs tools without approval")
@@ -375,6 +380,7 @@ private struct PaneRow: View {
     var leaseHolder: String? = nil
     var ownLease = false
     var unattended = false
+    var status: AgentStatusNote? = nil
     var outputWarning: OutputTricks? = nil
     var usage: AgentUsage? = nil
 
@@ -392,6 +398,16 @@ private struct PaneRow: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                }
+                if let line = status?.line {
+                    // The program's own report (OSC 7501); full text on hover.
+                    Text(line)
+                        .font(.caption2)
+                        .foregroundStyle(attention == .needsInput || status?.isError == true
+                                         ? Color.orange : Color.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(line)
                 }
                 if let usage {
                     Text(usage.summary())
@@ -443,6 +459,7 @@ private struct PaneRow: View {
                 leaseHolder: leaseHolder,
                 ownLease: ownLease,
                 unattended: unattended,
+                status: status,
                 outputWarning: outputWarning,
                 usage: usage
             )

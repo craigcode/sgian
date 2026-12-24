@@ -9,7 +9,7 @@
 //! touched.
 
 use crate::ssm::base64_decode;
-use crate::AgentAttention;
+use crate::{AgentAttention, AgentStatusNote};
 use std::collections::HashMap;
 
 /// The reply to a feature-detection query (`OSC 7501 ; ? ST`). It lists only
@@ -49,6 +49,25 @@ impl ProgramState {
             "error" => Self::Error,
             _ => return None,
         })
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::Done => "done",
+            Self::Blocked => "blocked",
+            Self::Error => "error",
+        }
+    }
+
+    /// Which record speaks for the pane: blocked, then working, then the rest.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Blocked => 2,
+            Self::Working => 1,
+            _ => 0,
+        }
     }
 
     /// `working` and `blocked` end with the process or the next shell prompt;
@@ -272,6 +291,20 @@ impl ProgramRecords {
 
     pub(crate) fn clear(&mut self) {
         self.records.clear();
+    }
+
+    /// The record that decides the pane's attention, as clients show it: the
+    /// newest blocked record, else the newest working one, else the newest.
+    pub(crate) fn note(&self) -> Option<AgentStatusNote> {
+        self.records
+            .values()
+            .max_by_key(|record| (record.state.rank(), record.touched))
+            .map(|record| AgentStatusNote {
+                state: record.state.as_str().to_string(),
+                kind: record.kind.clone(),
+                msg: record.msg.clone(),
+                title: record.title.clone(),
+            })
     }
 
     /// Blocked anywhere means the pane needs a person; otherwise working
