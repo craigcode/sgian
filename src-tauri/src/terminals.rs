@@ -484,6 +484,18 @@ impl TerminalStore {
         // The reaper owns the child: it reaps it (`child.wait()`, the
         // authoritative exit status), then releases the slave hold, which is
         // what lets the reader below reach EOF.
+        let input = spawn_input_writer(writer);
+        // The reader answers an OSC 7501 feature query itself: it is the only
+        // terminal reply the daemon sends, and it carries nothing from the pane.
+        let probe_input = input.clone();
+        // Shells that send no OSC 133 prompt mark still show a job ending: the
+        // terminal's foreground process group returns to the shell. The raw fd
+        // is only queried (tcgetpgrp) while this reader owns the session, so
+        // the master it belongs to is still open.
+        #[cfg(unix)]
+        let foreground = child_pid
+            .and_then(|pid| i32::try_from(pid).ok())
+            .zip(master.as_raw_fd());
         let reaper = thread::spawn(move || {
             let mut child = child;
             let outcome = match child.wait() {
@@ -515,6 +527,8 @@ impl TerminalStore {
 
             let mut buffer = [0_u8; 8192];
             let mut pending_utf8 = Vec::new();
+            #[cfg(unix)]
+            let mut foreground_watch = program_status::ForegroundWatch::default();
             loop {
                 let byte_count = match reader.read(&mut buffer) {
                     Ok(0) => break,
@@ -531,7 +545,19 @@ impl TerminalStore {
                 // own UTF-8 state across calls, so it gets the full byte stream
                 // (unlike `emit`, which holds back split multibyte tails). The parser
                 // lock is held only for this call, never across the PTY read above.
-                output_router.feed_model(&output_pane_id, &buffer[..byte_count]);
+                if output_router.feed_model(&output_pane_id, &buffer[..byte_count]) {
+                    let reply = String::from_utf8_lossy(program_status::PROBE_REPLY);
+                    let _ = queue_pane_input(&probe_input, &output_pane_id, &reply);
+                }
+                #[cfg(unix)]
+                if let Some((shell, fd)) = foreground {
+                    // SAFETY: tcgetpgrp only reads; the fd is the session's
+                    // open master (see above).
+                    let group = unsafe { libc::tcgetpgrp(fd) };
+                    if foreground_watch.observe(shell, (group > 0).then_some(group)) {
+                        output_router.shell_regained_terminal(&output_pane_id);
+                    }
+                }
 
                 pending_utf8.extend_from_slice(&buffer[..byte_count]);
                 for data in drain_complete_utf8(&mut pending_utf8) {
@@ -594,7 +620,7 @@ impl TerminalStore {
                 #[cfg(windows)]
                 _job: child_pid.and_then(KillOnCloseJob::attach),
                 killer,
-                input: spawn_input_writer(writer),
+                input,
             },
         );
         self.sizes.insert(pane_id.to_string(), size);
