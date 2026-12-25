@@ -1,8 +1,8 @@
 # Agent notifications in the macOS app
 
 Status: built in the macOS client, 2026-12-19 (ENHANCEMENTS.md, Workbench
-UX). Windows notifications and the OSC 7501 status source are
-not built yet.
+UX). Windows notifications are not built yet. OSC 7501 reports feed
+attention, and their text the notifications, since 2026-12-24.
 
 ## What it does
 
@@ -52,8 +52,6 @@ Outside an app bundle (`swift run`, `swift test`) nothing is posted.
 ## Not built yet
 
 1. Windows toast notifications in `apps/windows`.
-2. The OSC 7501 program status sequence as another attention source in the
-   daemon, once its format is checked against Rex's published docs.
-3. Notification actions (approve or deny a permission from the banner):
+2. Notification actions (approve or deny a permission from the banner):
    approving without seeing the pane is a choice for the person to make
    deliberately, so it waits for a design of its own.

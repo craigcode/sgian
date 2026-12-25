@@ -427,9 +427,11 @@ source beside hooks and screen classification.
 
 - Shipped: macOS notifications, and OSC 7501 in the daemon (spec revision
   0.4), which outranks the screen heuristic and answers the feature query.
-- Open: Windows notifications; showing a report's `msg` and `kind` in
-  clients and notifications (the daemon parses them but the wire does not
-  carry them yet); a full reset (`RIS`) does not clear records yet.
+  A report's `msg`, `title` and `kind` reach the macOS and web clients and
+  macOS notifications.
+- Open: Windows notifications and status text in the Windows client; the
+  Tauri Linux client gets the text through the web UI; a full reset (`RIS`)
+  does not clear records yet; `progress` is not parsed yet.
 
 **Phase 3: structured backends.** Codex app-server in place of one
 `codex exec` per turn (steering, approvals, resume), with schemas pinned to
