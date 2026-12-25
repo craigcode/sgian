@@ -20,6 +20,8 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
     private readonly Dictionary<string, OutputTricks> _outputWarnings = new(StringComparer.Ordinal);
     /// <summary>Per-pane usage from Claude Code's status line (<c>sgian ctl statusline</c>).</summary>
     private readonly Dictionary<string, AgentUsage> _agentUsage = new(StringComparer.Ordinal);
+    /// <summary>Each pane's attention as last seen, so a change can be told apart from state replayed on connect.</summary>
+    private Dictionary<string, string> _seenAttention = new(StringComparer.Ordinal);
     private DaemonClient? _client;
     private CancellationTokenSource? _connectionCancellation;
     private PaneViewModel? _selectedPane;
@@ -81,6 +83,8 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
             ? settings.TerminalFontSize
             : 13;
         _screenReaderMode = settings.ScreenReaderMode;
+        _notifyNeedsInput = settings.NotifyNeedsInput;
+        _notifyFinished = settings.NotifyFinished;
     }
 
     public ObservableCollection<PaneViewModel> Panes { get; } = [];
@@ -167,6 +171,16 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
     public event EventHandler<ChatChangedEventArgs>? ChatChanged;
     public event EventHandler<TerminalOutputEventArgs>? TerminalOutput;
     public event EventHandler? TerminalSettingsChanged;
+    /// <summary>A pane changed in a way worth a notification (docs/design/native-notifications.md).</summary>
+    public event EventHandler<AgentNotificationEventArgs>? AgentNotification;
+    /// <summary>A pane no longer needs the person: take back its "needs you" notification.</summary>
+    public event EventHandler<AgentNotificationEventArgs>? AgentNotificationWithdrawn;
+
+    /// <summary>Set by the window: whether the person is looking at a pane right now (window in front, pane selected).</summary>
+    public Func<string, bool>? IsLooking { get; set; }
+
+    /// <summary>Names this workspace in a notification, so a click finds the window that shows it.</summary>
+    public string NotificationWorkspace => (ActiveMachine is null ? "" : $"{ActiveMachine.Name}:") + WorkspacePath;
 
     public PaneViewModel? SelectedPane
     {
@@ -224,6 +238,22 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
         }
     }
     private bool _screenReaderMode;
+
+    /// <summary>Notify when an agent pane waits on the person; a per-PC preference.</summary>
+    public bool NotifyNeedsInput
+    {
+        get => _notifyNeedsInput;
+        set { if (Set(ref _notifyNeedsInput, value)) SaveSettings(); }
+    }
+    private bool _notifyNeedsInput = true;
+
+    /// <summary>Notify when an agent pane's turn ends; a per-PC preference.</summary>
+    public bool NotifyFinished
+    {
+        get => _notifyFinished;
+        set { if (Set(ref _notifyFinished, value)) SaveSettings(); }
+    }
+    private bool _notifyFinished = true;
 
     public double TerminalFontSize
     {
@@ -816,6 +846,8 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
                 ? info.Attention
                 : null;
             item.Mode = info?.Mode;
+            item.AgentName = info?.Agent;
+            item.StatusNote = info?.Status;
             // An older daemon's snapshot may lack the flag; derive it from the mode as the event path does.
             item.Unattended = info is not null && (info.Unattended || AgentPaneInfo.IsUnattendedMode(info.Mode));
             item.AgentSpec = snapshot.AgentSpecs.TryGetValue(pane.Id, out var spec) ? spec : null;
@@ -844,10 +876,19 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
             ? previousSelection
             : snapshot.ActivePaneId ?? snapshot.Panes.FirstOrDefault()?.Id;
         SelectedPane = Panes.FirstOrDefault(pane => pane.Id == selectedId);
+        // State replayed on connect is not news: record it without notifying.
+        NoteAttentionChanges(notify: false);
         WorkspaceChanged?.Invoke(this, EventArgs.Empty);
     }
 
     private void Apply(DaemonEvent item)
+    {
+        ApplyEvent(item);
+        if (item.Kind is "agent_state" or "agent_event" or "pane_ended" or "pane_created" or "pane_closed")
+            NoteAttentionChanges(notify: true);
+    }
+
+    private void ApplyEvent(DaemonEvent item)
     {
         switch (item.Kind)
         {
@@ -893,6 +934,9 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
                 {
                     statePane.Attention = item.String("attention");
                     statePane.Mode = item.String("mode");
+                    statePane.AgentName = item.String("agent");
+                    statePane.StatusNote = AgentStatusNote.Parse(
+                        item.Payload.TryGetProperty("status", out var statusJson) ? statusJson : null);
                     // A current daemon always sends the flag; derive it for an
                     // older one so a live transition never shows a plain shield
                     // for a mode that runs tools without approval.
@@ -972,6 +1016,46 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
         Panes.Add(created);
         Layout = PaneLayout.Reconcile(Layout, Panes.Select(item => item.Id));
         return created;
+    }
+
+    /// <summary>
+    /// Compare each pane's attention with what was last seen; raise or
+    /// withdraw notifications for the changes when <paramref name="notify"/>,
+    /// else only record them.
+    /// </summary>
+    private void NoteAttentionChanges(bool notify)
+    {
+        var next = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var pane in Panes)
+        {
+            if (pane.Attention is { } attention) next[pane.Id] = attention;
+        }
+        var previous = _seenAttention;
+        _seenAttention = next;
+        if (!notify) return;
+        var workspace = NotificationWorkspace;
+        foreach (var (goneId, attention) in previous)
+        {
+            if (attention == "needs_input" && !Panes.Any(pane => pane.Id == goneId))
+                AgentNotificationWithdrawn?.Invoke(this, new AgentNotificationEventArgs(workspace, goneId, AgentNotificationKind.NeedsInput, null));
+        }
+        foreach (var pane in Panes)
+        {
+            var from = previous.GetValueOrDefault(pane.Id);
+            var to = next.GetValueOrDefault(pane.Id);
+            if (string.Equals(from, to, StringComparison.Ordinal)) continue;
+            if (from == "needs_input")
+                AgentNotificationWithdrawn?.Invoke(this, new AgentNotificationEventArgs(workspace, pane.Id, AgentNotificationKind.NeedsInput, null));
+            var context = new AgentNotificationContext(
+                NotifyNeedsInput, NotifyFinished,
+                Looking: IsLooking?.Invoke(pane.Id) ?? false,
+                Exited: pane.State == "ended");
+            var tool = pane.IsAgent && _chats.TryGetValue(pane.Id, out var chat) ? chat.PendingPermission?.ToolName : null;
+            var message = AgentNotificationPolicy.Message(
+                from, to, pane.Title, pane.AgentName ?? pane.AgentSpec?.Backend, tool, pane.StatusNote, context);
+            if (message is not null)
+                AgentNotification?.Invoke(this, new AgentNotificationEventArgs(workspace, pane.Id, message.Kind, message));
+        }
     }
 
     private void MarkEnded(string? paneId, int? exitCode)
@@ -1085,10 +1169,19 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
 
     private void SaveSettings(bool forgetWorkspace = false)
     {
-        try { new AppSettings(forgetWorkspace ? null : _localWorkspacePath, TerminalFontSize, RecentWorkspaces, ScreenReaderMode).Save(); }
+        try { new AppSettings(forgetWorkspace ? null : _localWorkspacePath, TerminalFontSize, RecentWorkspaces, ScreenReaderMode, NotifyNeedsInput, NotifyFinished).Save(); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         { ErrorMessage = $"Could not save settings: {error.Message}"; }
     }
+}
+
+public sealed class AgentNotificationEventArgs(string workspace, string paneId, AgentNotificationKind kind, AgentNotificationMessage? message) : EventArgs
+{
+    public string Workspace { get; } = workspace;
+    public string PaneId { get; } = paneId;
+    public AgentNotificationKind Kind { get; } = kind;
+    /// <summary>Null on a withdrawal.</summary>
+    public AgentNotificationMessage? Message { get; } = message;
 }
 
 public sealed class ChatChangedEventArgs(string paneId) : EventArgs

@@ -26,6 +26,8 @@ public sealed partial class MainWindow : Window
     private bool _nativeSmokeRunning;
     private string? _focusedPaneId;
     private readonly Grid _layoutHost = new();
+    /// <summary>The window is the foreground one; with the pane selected, the person is looking at it.</summary>
+    private bool _windowActive;
 
     public MainWindow()
     {
@@ -65,6 +67,10 @@ public sealed partial class MainWindow : Window
                 ShowLayout();
         };
         Closed += MainWindow_Closed;
+        ViewModel.IsLooking = paneId => _windowActive && ViewModel.SelectedPane?.Id == paneId;
+        ViewModel.AgentNotification += (_, args) => AgentToasts.Show(args);
+        ViewModel.AgentNotificationWithdrawn += (_, args) => AgentToasts.Withdraw(args);
+        AgentToasts.PaneInvoked += AgentToasts_PaneInvoked;
         AddShortcut(VirtualKey.D, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, () => ViewModel.CreateShellAsync("row"));
         AddShortcut(VirtualKey.E, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, () => ViewModel.CreateShellAsync("column"));
         AddShortcut(VirtualKey.Z, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, () => { ViewModel.ToggleZoom(); return Task.CompletedTask; });
@@ -84,6 +90,7 @@ public sealed partial class MainWindow : Window
 
     private async void MainWindow_Activated(object sender, WindowActivatedEventArgs args)
     {
+        _windowActive = args.WindowActivationState != WindowActivationState.Deactivated;
         if (_started) return;
         _started = true;
         App.TraceSmoke("Main window activated; connecting workspace");
@@ -588,8 +595,26 @@ public sealed partial class MainWindow : Window
     private async void Settings_Click(object sender, RoutedEventArgs e) =>
         await WorkspaceSettingsDialog.ShowAsync(Root.XamlRoot, ViewModel);
 
+    /// <summary>
+    /// A notification was clicked. It arrives off the UI thread; when it names
+    /// this window's workspace, bring the window forward on the pane, out of
+    /// zoom onto another pane if needed.
+    /// </summary>
+    private void AgentToasts_PaneInvoked(object? sender, (string WorkspaceKey, string PaneId) target)
+    {
+        DispatcherQueue.TryEnqueue(async () =>
+        {
+            if (target.WorkspaceKey != AgentNotificationPolicy.WorkspaceKey(ViewModel.NotificationWorkspace)) return;
+            if (ViewModel.Panes.FirstOrDefault(pane => pane.Id == target.PaneId) is not { } pane) return;
+            Activate();
+            if (ViewModel.Zoomed && ViewModel.SelectedPane != pane) ViewModel.ToggleZoom();
+            await ViewModel.SelectAsync(pane);
+        });
+    }
+
     private async void MainWindow_Closed(object sender, WindowEventArgs args)
     {
+        AgentToasts.PaneInvoked -= AgentToasts_PaneInvoked;
         ClearViews();
         await ViewModel.DisposeAsync();
     }

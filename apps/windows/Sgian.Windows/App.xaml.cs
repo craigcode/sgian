@@ -21,8 +21,12 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+        // Before the window, so a notification click that started the app is
+        // delivered (docs/design/native-notifications.md).
+        AgentToasts.Register();
         TraceSmoke("Creating main window");
         _window = new MainWindow();
+        _window.Closed += (_, _) => AgentToasts.Unregister();
         TraceSmoke("Activating main window");
         _window.Activate();
     }
