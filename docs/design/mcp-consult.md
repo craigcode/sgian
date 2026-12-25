@@ -1,8 +1,8 @@
 # `sgian mcp` and cross-provider consultation
 
-Status: step 1 of the build order is built (2026-12-19): `sgian mcp` with
-the three tools and a Codex reviewer. The Claude Code and Antigravity
-reviewers, the installer and the skills are not. This note widens
+Status: steps 1 and 2 of the build order are built (2026-12-19): `sgian mcp`
+with the three tools, a Codex reviewer and a Claude Code reviewer. The
+Antigravity reviewer, the installer and the skills are not. This note widens
 Phase 4 of `ENHANCEMENTS.md` §7 (`sgian mcp`, pane control over MCP) with one
 more capability: an agent in one provider's interface asks an agent from
 another provider for an independent, read-only assessment, and the
@@ -72,10 +72,17 @@ ordinary agent pane:
   - Codex: `sandbox_mode="read-only"`, which `codex_build_args` already
     passes by default. This is an OS sandbox (Seatbelt, bubblewrap) and the
     only one of the three that is a real boundary.
-  - Claude Code: plan mode plus the built-in tools cut to `Read`, `Glob`
-    and `Grep`, and MCP tools disallowed. This is tool removal, not
-    isolation. `claude_spawn_args` passes only the permission mode today, so
-    the tool flags are new.
+  - Claude Code: `--permission-mode plan --restricted --strict-mcp-config
+    --tools Read,Glob,Grep`. Restricted mode (present in 2.1.281) removes
+    the tools that run commands, ignores the user, project and local
+    settings files and with them their hooks, and confines the file tools
+    to the working directory; the tool list leaves only reading; no MCP
+    server is loaded. A real CLI started this way reports exactly `Glob`,
+    `Grep` and `Read` and no MCP servers in its init event. This is the CLI
+    declining to offer write tools, not an operating-system boundary.
+    Ignoring the settings files also means the reviewer runs on the CLI's
+    default model, not the one the user configured, unless the caller
+    names a model.
   - Antigravity: deny rules for writes, commands and MCP, with `--sandbox`.
     Its headless mode defaults to `auto`, so the mode must always be set
     explicitly. The current `Gemini` adapter targets Gemini CLI, which
@@ -86,6 +93,13 @@ ordinary agent pane:
   `sgian_agents` reports `sandboxed` or `tool-restricted` per reviewer so
   the caller and the person reading the ledger know which they got. A
   consult pane never maps to `unattended`; a mode that would is refused.
+- **It is never left waiting for a person.** A reviewer that asks for
+  approval is answered "no" by the daemon at once, since nothing it is
+  allowed to do needs approval. A Claude Code reviewer's process is stopped
+  when its one turn is over; a person's follow-up in the pane resumes the
+  session with the same restrictions. A reviewer pane is not started again
+  when a client bootstraps or the daemon restarts, which would leave its
+  CLI running with nothing to do.
 - **It cannot consult.** The reviewer starts with no user MCP
   configuration (`--strict-mcp-config` for Claude Code, `--ignore-user-config`
   for Codex, an empty server list for Antigravity), so `sgian mcp` is not
@@ -189,8 +203,40 @@ every reviewer.
 1. `sgian mcp` over stdio with `sgian_agents`, and the daemon requests and
    ledger records for a consultation with a Codex reviewer. Tests with the
    fake driver in `tests/agents.rs`; one live run started from Claude Code.
+   **Built**; the live run was driven by a script speaking MCP to the
+   built binary with the real Codex CLI as reviewer, not from Claude Code.
 2. The Claude Code reviewer with the tool restrictions, and a live run
-   started from the Codex desktop app.
+   started from the Codex desktop app. **Built**, with the live run done
+   from the Codex CLI instead: Codex called `sgian_agents` and
+   `sgian_consult_result` unprompted and held `sgian_consult` for a
+   person's approval, which `codex exec` cannot give.
+
+   Run from the Codex desktop app (26.1215, 2026-12-19) by a person, with
+   the binary and skill of step 5 registered by `sgian mcp install codex
+   --apply`: Codex read the installed skill, called `sgian_agents`, then
+   `sgian_consult` with the Claude Code reviewer, and read `calc.py`
+   itself while it waited on `sgian_consult_result`. The reviewer answered
+   correctly in 6 seconds as `tool-restricted`; its pane ended with a
+   verified ledger, no reviewer process was left and the repository was
+   unchanged. The thread's approval policy was `on-request` with Codex's
+   automatic approval reviewer, and its log records no approval request
+   for `sgian_consult`, so no person was asked. Two things the run showed:
+   - The app starts `sgian mcp` in the thread's project folder, so that
+     folder is the workspace a reviewer reads.
+   - A global registration reaches every Codex thread, and `sgian mcp`
+     starts a daemon for its folder as soon as Codex connects, before any
+     tool is called. Threads already open in other projects each got a
+     daemon with one idle shell pane. Fixed in step 1: the daemon is
+     now reached on the first tool call.
+
+   A live Claude Code reviewer (2.1.281, 2026-12-19), driven by a script
+   speaking MCP to the built binary: it answered correctly in 8 seconds,
+   listed `Glob`, `Grep` and `Read` as its only tools, and did not attempt
+   a file write or a shell command for lack of a tool; the repository was
+   unchanged and the pane ended with a verified ledger. That run also
+   showed three earlier reviewer panes being started again, idle, when the
+   daemon restarted; they kept their restrictions. Fixed as described
+   under "It is never left waiting for a person".
 3. `sgian mcp install`, and a skill per agent carrying the independent-review
    wording.
 4. An Antigravity reviewer, after the Phase 3 ACP client or a `agy -p`

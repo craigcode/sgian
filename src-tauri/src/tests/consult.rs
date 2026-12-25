@@ -56,20 +56,60 @@ fn consult_paths_prompt_outcome_and_truncation_are_pure() {
     assert_eq!(failed.error.as_deref(), Some("not signed in"));
     assert_eq!(failed.subtype.as_deref(), Some("error_during_execution"));
 
+    // Claude Code reports a turn it could not run as a flagged success.
+    let unauthenticated = consult_outcome(&[
+        json!({"kind": "user_message"}),
+        json!({"kind": "turn_complete", "subtype": "success", "is_error": true,
+               "result": "Failed to authenticate"}),
+    ]);
+    assert_eq!(
+        unauthenticated.subtype.as_deref(),
+        Some("error_during_execution")
+    );
+    assert_eq!(unauthenticated.answer, None);
+    assert_eq!(
+        unauthenticated.error.as_deref(),
+        Some("Failed to authenticate")
+    );
+    // An answer that was not streamed is taken from the result.
+    let unstreamed = consult_outcome(&[
+        json!({"kind": "user_message"}),
+        json!({"kind": "turn_complete", "subtype": "success", "is_error": false,
+               "result": "It is safe."}),
+    ]);
+    assert_eq!(unstreamed.answer.as_deref(), Some("It is safe."));
+
     assert_eq!(truncate_answer("short", 64), ("short".to_string(), false));
     // "é" is two bytes: a cut inside it backs up to the boundary.
     assert_eq!(truncate_answer("aé", 2), ("a".to_string(), true));
 
-    // Only Codex reviews in step 1, and it is the sandboxed one.
+    // Codex is held by its sandbox, Claude Code by the tools it is offered;
+    // the other two have no reviewer.
     assert_eq!(
         consult_reviewer_enforcement(AgentBackendKind::Codex),
         Ok("sandboxed")
     );
-    for backend in [
-        AgentBackendKind::Claude,
-        AgentBackendKind::Gemini,
-        AgentBackendKind::Droid,
-    ] {
+    assert_eq!(
+        consult_reviewer_enforcement(AgentBackendKind::Claude),
+        Ok("tool-restricted")
+    );
+    assert_eq!(consult_permission_mode(AgentBackendKind::Codex), "manual");
+    assert_eq!(consult_permission_mode(AgentBackendKind::Claude), "plan");
+    let mut claude = vec!["-p".to_string(), "--resume".to_string(), "sid".to_string()];
+    apply_consult_isolation(AgentBackendKind::Claude, &mut claude);
+    assert_eq!(
+        claude,
+        [
+            "-p",
+            "--resume",
+            "sid",
+            "--restricted",
+            "--strict-mcp-config",
+            "--tools",
+            "Read,Glob,Grep"
+        ]
+    );
+    for backend in [AgentBackendKind::Gemini, AgentBackendKind::Droid] {
         assert!(consult_reviewer_enforcement(backend).is_err());
     }
     let mut first = vec!["exec".to_string(), "--json".to_string(), "-".to_string()];
@@ -199,13 +239,13 @@ fn consultation_runs_a_read_only_reviewer_and_ledgers_start_and_finish() {
         .expect("codex listed");
     assert_eq!(codex["available"], json!(true));
     assert_eq!(codex["enforcement"], json!("sandboxed"));
-    let claude = agents["reviewers"]
+    let gemini = agents["reviewers"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|entry| entry["reviewer"] == json!("claude"))
-        .expect("claude listed");
-    assert_eq!(claude["available"], json!(false));
+        .find(|entry| entry["reviewer"] == json!("gemini"))
+        .expect("gemini listed");
+    assert_eq!(gemini["available"], json!(false));
 
     let started = start_consult(&client, "Is the parser right?").expect("start");
     let consult_id = started["consult_id"].as_str().unwrap().to_string();
@@ -306,7 +346,7 @@ fn consultation_runs_a_read_only_reviewer_and_ledgers_start_and_finish() {
     };
     let panes_before = pane_count();
     for (reviewer, question, paths) in [
-        ("claude", "q", vec![]),
+        ("gemini", "q", vec![]),
         ("nope", "q", vec![]),
         ("codex", "   ", vec![]),
         ("codex", "q", vec!["../outside".to_string()]),
@@ -444,6 +484,212 @@ fn consultation_needs_write_scope_and_binds_the_asker_to_the_credential() {
     daemon.shutdown();
 }
 
+#[cfg(unix)]
+fn start_claude_consult(client: &DaemonClient, question: &str) -> Value {
+    client
+        .request(DaemonRequest::ConsultStart {
+            holder: "asker@test".to_string(),
+            reviewer: "claude".to_string(),
+            question: question.to_string(),
+            paths: vec![],
+            model: None,
+            pid: None,
+        })
+        .expect("start claude consult")
+}
+
+#[cfg(unix)]
+fn await_pane_ended(client: &DaemonClient, pane_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let found: Value = client
+            .request(DaemonRequest::Find {
+                command: None,
+                title: None,
+                cwd: None,
+                state: Some(PaneRuntimeState::Ended),
+            })
+            .expect("find");
+        if find_ids(&found).iter().any(|id| id == pane_id) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the reviewer's CLI was left running: {found}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_reviewer_is_tool_restricted_denied_approvals_and_ended_after_its_turn() {
+    let fake = install_fake_claude();
+    let config = Config {
+        agent_permission_mode: Some("bypassPermissions".to_string()),
+        ..agent_test_config(&fake)
+    };
+    let workspace = tempfile::tempdir().expect("workspace");
+    let daemon = TestDaemon::spawn_with_cwd(config, workspace.path().to_path_buf());
+    let client = daemon.client();
+
+    let agents: Value = client
+        .request(DaemonRequest::ConsultAgents)
+        .expect("consult agents");
+    let claude = agents["reviewers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["reviewer"] == json!("claude"))
+        .expect("claude listed");
+    assert_eq!(claude["available"], json!(true));
+    assert_eq!(claude["enforcement"], json!("tool-restricted"));
+
+    let started = start_claude_consult(&client, "Is the parser right?");
+    assert_eq!(started["enforcement"], json!("tool-restricted"));
+    let pane_id = started["pane_id"].as_str().unwrap().to_string();
+
+    // Before the turn ends the pane reports the reviewer's own mode, not the
+    // workspace's unattended one.
+    let snapshot: WorkspaceSnapshot = client
+        .request(DaemonRequest::BootstrapWorkspace)
+        .expect("bootstrap");
+    assert_eq!(
+        snapshot.agent_states[&pane_id].mode.as_deref(),
+        Some("plan")
+    );
+    assert!(!snapshot.agent_states[&pane_id].unattended);
+
+    let result = wait_consult(&client, started["consult_id"].as_str().unwrap());
+    assert_eq!(result["state"], json!("done"), "{result}");
+    assert_eq!(result["answer"], json!("echo reply"));
+
+    let invoked = fs::read_to_string(&fake.log).expect("driver log");
+    let argv = invoked.lines().next().expect("argv line");
+    assert!(argv.contains("--permission-mode plan"), "{argv}");
+    assert!(
+        argv.ends_with("--restricted --strict-mcp-config --tools Read,Glob,Grep"),
+        "{argv}"
+    );
+    assert!(!argv.contains("bypassPermissions"), "{argv}");
+
+    // Its one turn over, the CLI is stopped; the pane and its record stay.
+    await_pane_ended(&client, &pane_id);
+    let records = consult_ledger(&client, &pane_id);
+    assert_eq!(
+        records[0]["payload"]["enforcement"],
+        json!("tool-restricted")
+    );
+    assert_eq!(records[1]["payload"]["state"], json!("done"));
+
+    // A reviewer that asks for approval is told no at once, long before the
+    // approval timeout, and its turn goes on to its end.
+    let asking = start_claude_consult(&client, "ask-permission to run something");
+    let began = Instant::now();
+    let asked = wait_consult(&client, asking["consult_id"].as_str().unwrap());
+    assert!(began.elapsed() < Duration::from_secs(10), "{asked}");
+    assert_eq!(asked["state"], json!("failed"), "{asked}");
+    assert_eq!(
+        asked["error"],
+        json!("the reviewer finished without an answer")
+    );
+    let invoked = fs::read_to_string(&fake.log).expect("driver log");
+    assert!(invoked.contains(r#""behavior":"deny""#), "{invoked}");
+    assert!(invoked.contains("read-only consultation"), "{invoked}");
+    assert!(!invoked.contains(r#""behavior":"allow""#), "{invoked}");
+
+    daemon.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_reviewer_that_never_finishes_is_stopped_at_the_limit() {
+    let fake = install_fake_claude();
+    let config = Config {
+        consult_timeout_ms: Some(1_500),
+        ..agent_test_config(&fake)
+    };
+    let workspace = tempfile::tempdir().expect("workspace");
+    let daemon = TestDaemon::spawn_with_cwd(config, workspace.path().to_path_buf());
+    let client = daemon.client();
+
+    let started = start_claude_consult(&client, "hang on this one");
+    let pane_id = started["pane_id"].as_str().unwrap().to_string();
+    let result = wait_consult(&client, started["consult_id"].as_str().unwrap());
+    assert_eq!(result["state"], json!("timed_out"), "{result}");
+    assert!(result.get("answer").is_none());
+    await_pane_ended(&client, &pane_id);
+    let records = consult_ledger(&client, &pane_id);
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[1]["payload"]["state"], json!("timed_out"));
+
+    daemon.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn finished_claude_reviewer_stays_stopped_across_a_daemon_restart() {
+    let fake = install_fake_claude();
+    let workspace = tempfile::tempdir().expect("workspace");
+    let mut daemon =
+        TestDaemon::spawn_with_cwd(agent_test_config(&fake), workspace.path().to_path_buf());
+    let client = daemon.client();
+    let started = start_claude_consult(&client, "Is the parser right?");
+    let pane_id = started["pane_id"].as_str().unwrap().to_string();
+    let result = wait_consult(&client, started["consult_id"].as_str().unwrap());
+    assert_eq!(result["state"], json!("done"), "{result}");
+    await_pane_ended(&client, &pane_id);
+    let spawns = |log: &Path| {
+        fs::read_to_string(log)
+            .expect("driver log")
+            .lines()
+            .filter(|line| line.contains("--strict-mcp-config"))
+            .count()
+    };
+    assert_eq!(spawns(&fake.log), 1);
+
+    // A restart brings every pane back. The reviewer's CLI must not be
+    // started again to sit idle.
+    daemon.restart(agent_test_config(&fake));
+    let client = daemon.client();
+    let _: WorkspaceSnapshot = client
+        .request(DaemonRequest::BootstrapWorkspace)
+        .expect("bootstrap after restart");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        spawns(&fake.log),
+        1,
+        "the finished reviewer's CLI was started again on restart"
+    );
+    await_pane_ended(&client, &pane_id);
+
+    // A person's follow-up starts it, still restricted.
+    client
+        .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            message_id: None,
+            pane_id: pane_id.clone(),
+            text: "and the lexer?".to_string(),
+        })
+        .expect("follow-up");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while spawns(&fake.log) < 2 {
+        assert!(Instant::now() < deadline, "the follow-up started no CLI");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let invoked = fs::read_to_string(&fake.log).expect("driver log");
+    let argv = invoked
+        .lines()
+        .rfind(|line| line.contains("--strict-mcp-config"))
+        .expect("second argv");
+    assert!(argv.contains("--permission-mode plan"), "{argv}");
+    assert!(
+        argv.ends_with("--restricted --strict-mcp-config --tools Read,Glob,Grep"),
+        "{argv}"
+    );
+
+    daemon.shutdown();
+}
+
 #[derive(Default)]
 struct RecordingBackend {
     calls: RefCell<Vec<String>>,
@@ -460,8 +706,8 @@ impl McpBackend for RecordingBackend {
             "consult {} {:?} {:?} {:?}",
             args.reviewer, args.question, args.paths, args.model
         ));
-        if args.reviewer == "claude" {
-            return Err("'claude' cannot review: not built yet".to_string());
+        if args.reviewer == "droid" {
+            return Err("'droid' cannot review: no reviewer".to_string());
         }
         Ok(json!({ "consult_id": "c-1" }))
     }
@@ -651,7 +897,7 @@ fn mcp_server_speaks_the_protocol_and_maps_tools_to_the_backend() {
         r#"{"jsonrpc":"2.0","id":"a","method":"tools/call","params":{"name":"sgian_agents"}}"#,
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sgian_consult","arguments":{"reviewer":"codex","question":"ok?","paths":["src"],"model":"gpt-x"}}}"#,
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sgian_consult_result","arguments":{"consult_id":"c-1","wait_ms":500}}}"#,
-        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sgian_consult","arguments":{"reviewer":"claude","question":"ok?"}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sgian_consult","arguments":{"reviewer":"droid","question":"ok?"}}}"#,
         r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sgian_consult","arguments":{"reviewer":"codex"}}}"#,
         r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"nope"}}"#,
         r#"{"jsonrpc":"2.0","id":8,"method":"resources/list"}"#,
@@ -714,7 +960,7 @@ fn mcp_server_speaks_the_protocol_and_maps_tools_to_the_backend() {
             "agents",
             r#"consult codex "ok?" ["src"] Some("gpt-x")"#,
             "result c-1 Some(500)",
-            r#"consult claude "ok?" [] None"#,
+            r#"consult droid "ok?" [] None"#,
         ]
     );
 

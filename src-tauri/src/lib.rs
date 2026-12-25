@@ -6741,7 +6741,7 @@ impl DaemonServer {
             let spec = snapshot.agent_specs.get(&pane.id);
             let backend_kind = spec.map(|spec| spec.backend).unwrap_or_default();
             let configured_mode = if spec.is_some_and(|spec| spec.consult) {
-                CONSULT_PERMISSION_MODE.to_string()
+                consult_permission_mode(backend_kind).to_string()
             } else {
                 configured_mode.clone()
             };
@@ -7326,7 +7326,27 @@ impl DaemonServer {
     /// Ensure every listed pane has a live session (bootstrap auto-spawn, M7:
     /// each spawn now runs its fork/exec off the store lock).
     fn ensure_terminals(&self, pane_ids: &[String]) -> Result<(), String> {
+        // A reviewer's CLI is stopped when its one turn ends. Bringing the
+        // pane back here (a client bootstrapping, the daemon restarting)
+        // would start it again with nothing to do; it starts when someone
+        // sends it a follow-up.
+        let consult_panes: HashSet<String> = {
+            let terminals = self.lock_terminals()?;
+            pane_ids
+                .iter()
+                .filter(|pane_id| {
+                    terminals
+                        .agent_specs
+                        .get(*pane_id)
+                        .is_some_and(|spec| spec.consult)
+                })
+                .cloned()
+                .collect()
+        };
         for pane_id in pane_ids {
+            if consult_panes.contains(pane_id) {
+                continue;
+            }
             self.ensure_session(pane_id)?;
         }
         Ok(())

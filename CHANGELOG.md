@@ -108,10 +108,17 @@ Windows client does not show worktrees, diffs or checkpoints yet.
   consult in turn. Start and finish are ledgered on the pane as
   `consult.started` and `consult.finished`; a reviewer is stopped after
   `consult_timeout_ms` (default ten minutes) and at most
-  `consult_max_running` (default three) run at once. Claude Code and
-  Antigravity reviewers are later steps. `sgian mcp` starts a daemon only
-  for a consultation: listing the reviewers with `sgian_agents` uses a
-  running daemon or, with none, answers from the configuration files.
+  `consult_max_running` (default three) run at once. `sgian mcp` starts a
+  daemon only for a consultation: listing the reviewers with
+  `sgian_agents` uses a running daemon or, with none, answers from the
+  configuration files.
+- A Claude Code reviewer for consultations (step 2). It is started in plan
+  mode with `--restricted --strict-mcp-config --tools Read,Glob,Grep`, so it
+  has no tool that writes or runs a command, loads no settings files, hooks
+  or MCP servers, and reports its enforcement as `tool-restricted`. The
+  daemon denies any approval it asks for and stops its process when its one
+  turn ends. A reviewer whose CLI is not signed in fails the consultation
+  with the CLI's own message. An Antigravity reviewer is a later step.
 
 ## 0.2.0 - Unreleased
 
