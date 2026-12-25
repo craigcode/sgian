@@ -17,6 +17,8 @@ import {
   leaseEquals,
   normalizeAgentState,
   agentStateEquals,
+  normalizeAgentStatus,
+  agentStatusLine,
   setPaneRuntimeState,
   paneRuntimeState,
   paneIsEnded,
@@ -753,5 +755,33 @@ describe("agent usage", () => {
     expect(state.agentUsage.has("ghost")).toBe(false);
     handlePaneClosed(state, { pane_id: "pane-1" }, callbacks);
     expect(state.agentUsage.has("pane-1")).toBe(false);
+  });
+});
+
+describe("normalizeAgentStatus / agentStatusLine", () => {
+  it("keeps a known state and the text keys, and drops the rest", () => {
+    expect(normalizeAgentStatus(undefined)).toBe(null);
+    expect(normalizeAgentStatus({ msg: "x" })).toBe(null);
+    expect(normalizeAgentStatus({ state: "sleeping" })).toBe(null);
+    expect(
+      normalizeAgentStatus({ state: "blocked", kind: "question", msg: "Go?", title: "", extra: 1 }),
+    ).toEqual({ state: "blocked", kind: "question", msg: "Go?" });
+    expect(
+      normalizeAgentState({ agent: "deploy", attention: "working", status: { state: "working", msg: "Push" } }),
+    ).toEqual({ agent: "deploy", attention: "working", status: { state: "working", msg: "Push" } });
+  });
+
+  it("joins title and message into one line", () => {
+    expect(agentStatusLine({ state: "blocked", title: "Deploy", msg: "Apply?" })).toBe("Deploy: Apply?");
+    expect(agentStatusLine({ state: "working", msg: " Push " })).toBe("Push");
+    expect(agentStatusLine({ state: "done" })).toBe(null);
+    expect(agentStatusLine(null)).toBe(null);
+  });
+
+  it("counts a new message as a change", () => {
+    const a = normalizeAgentState({ agent: "b", attention: "working", status: { state: "working", msg: "1" } });
+    const b = normalizeAgentState({ agent: "b", attention: "working", status: { state: "working", msg: "2" } });
+    expect(agentStateEquals(a, b)).toBe(false);
+    expect(agentStateEquals(a, { ...a })).toBe(true);
   });
 });

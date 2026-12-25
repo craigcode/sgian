@@ -203,6 +203,7 @@ impl AgentPaneState {
             attention: self.attention,
             mode: self.mode.clone(),
             unattended: is_unattended_mode(self.mode.as_deref()),
+            status: self.program.note(),
         }
     }
 }
@@ -419,14 +420,15 @@ impl OutputRouter {
                 return None;
             }
             entry.agent = Some(agent.to_string());
-            Some((entry.attention, entry.mode.clone()))
+            Some((entry.attention, entry.mode.clone(), entry.program.note()))
         });
-        if let Some((attention, mode)) = changed {
+        if let Some((attention, mode, status)) = changed {
             self.broadcast(&DaemonEvent::agent_state(
                 pane_id.to_string(),
                 Some(agent.to_string()),
                 attention,
                 mode,
+                status,
             ));
         }
     }
@@ -766,6 +768,7 @@ impl OutputRouter {
         let entry = tracker.panes.entry(pane_id.to_string()).or_default();
         let mut probed = false;
         let had_records = !entry.program.is_empty();
+        let previous_note = entry.program.note();
         for event in events {
             match event {
                 ProgramEvent::Report(ProgramReport::Probe) => probed = true,
@@ -801,7 +804,9 @@ impl OutputRouter {
             }
             None => return probed,
         };
-        if entry.agent == new_agent && entry.attention == new_attention {
+        let note = entry.program.note();
+        let state_changed = entry.agent != new_agent || entry.attention != new_attention;
+        if !state_changed && note == previous_note {
             return probed;
         }
         let previous_attention = entry.attention;
@@ -810,22 +815,27 @@ impl OutputRouter {
         entry.agent = new_agent.clone();
         entry.attention = new_attention;
         drop(tracker);
-        self.ledger_note(
-            pane_id,
-            "attention.changed",
-            json!({
-                "agent": new_agent,
-                "from": previous_attention,
-                "to": new_attention,
-                "evidence": "osc7501",
-                "kind": kind,
-            }),
-        );
+        // A new message under the same attention is news for clients, not a
+        // transition for the ledger.
+        if state_changed {
+            self.ledger_note(
+                pane_id,
+                "attention.changed",
+                json!({
+                    "agent": new_agent,
+                    "from": previous_attention,
+                    "to": new_attention,
+                    "evidence": "osc7501",
+                    "kind": kind,
+                }),
+            );
+        }
         self.broadcast(&DaemonEvent::agent_state(
             pane_id.to_string(),
             new_agent,
             new_attention,
             mode,
+            note,
         ));
         probed
     }
@@ -980,6 +990,7 @@ impl OutputRouter {
             let previous_mode = std::mem::replace(&mut entry.mode, new_mode.clone());
             let agent = entry.agent.clone();
             let attention = entry.attention;
+            let status = entry.program.note();
             drop(tracker);
             self.note_mode_change(pane_id, agent.as_deref(), previous_mode, new_mode.clone());
             self.broadcast(&DaemonEvent::agent_state(
@@ -987,6 +998,7 @@ impl OutputRouter {
                 agent,
                 attention,
                 new_mode,
+                status,
             ));
             return;
         }
@@ -1053,11 +1065,13 @@ impl OutputRouter {
                 new_mode.clone(),
             );
         }
+        // Screen classification runs only while no OSC 7501 record exists.
         self.broadcast(&DaemonEvent::agent_state(
             pane_id.to_string(),
             new_agent,
             new_attention,
             new_mode,
+            None,
         ));
     }
 
@@ -1127,6 +1141,7 @@ impl OutputRouter {
         }
         let previous_attention = entry.attention;
         let mode = entry.mode.clone();
+        let status = entry.program.note();
         entry.agent = new_agent.clone();
         entry.attention = new_attention;
         drop(tracker);
@@ -1145,6 +1160,7 @@ impl OutputRouter {
             new_agent,
             new_attention,
             mode,
+            status,
         ));
         newly_official
     }
@@ -1184,6 +1200,7 @@ impl OutputRouter {
         );
         self.broadcast(&DaemonEvent::agent_state(
             pane_id.to_string(),
+            None,
             None,
             None,
             None,
@@ -1274,6 +1291,7 @@ impl OutputRouter {
                 Some(agent),
                 None,
                 mode,
+                None,
             ));
         }
     }

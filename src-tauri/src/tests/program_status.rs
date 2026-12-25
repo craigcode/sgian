@@ -337,3 +337,108 @@ fn program_status_the_shell_can_report_for_itself() {
     );
     store.close_pane("pane-1");
 }
+
+#[test]
+fn program_status_note_is_the_record_that_decides() {
+    use crate::program_status::ProgramRecords;
+    let mut records = ProgramRecords::default();
+    assert_eq!(records.note(), None);
+    let set = |records: &mut ProgramRecords, body: &str| {
+        records.apply(parsed(body).expect("report"));
+    };
+    set(
+        &mut records,
+        &format!("id=build:state=working:msg={}", b64("Compiling")),
+    );
+    set(&mut records, "id=lint:state=done");
+    // A newer done record does not outrank an older working one.
+    let note = records.note().expect("note");
+    assert_eq!(note.state, "working");
+    assert_eq!(note.msg.as_deref(), Some("Compiling"));
+
+    set(
+        &mut records,
+        &format!(
+            "id=deploy:state=blocked:kind=permission:title={}:msg={}",
+            b64("Deploy"),
+            b64("Apply 3 changes?")
+        ),
+    );
+    let note = records.note().expect("note");
+    assert_eq!(note.state, "blocked");
+    assert_eq!(note.kind.as_deref(), Some("permission"));
+    assert_eq!(note.title.as_deref(), Some("Deploy"));
+    assert_eq!(note.msg.as_deref(), Some("Apply 3 changes?"));
+
+    // With the transient records gone, the newest remaining one speaks.
+    records.drop_transient();
+    let note = records.note().expect("note");
+    assert_eq!(note.state, "done");
+    assert_eq!(note.msg, None);
+}
+
+#[test]
+fn program_status_reaches_clients_with_each_new_message() {
+    fn next_event(reader: &mut BufReader<TransportStream>) -> DaemonEvent {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("event should arrive");
+        serde_json::from_str(&line).expect("event should deserialize")
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let server = DaemonServer::with_config(
+        dir.path().to_path_buf(),
+        dir.path().to_path_buf(),
+        Config::default(),
+    )
+    .expect("daemon server should start");
+    server.router.ensure_model("pane-1", 80, 24);
+    let (client_stream, server_stream) = test_transport_pair().expect("transport pair");
+    server
+        .router
+        .add_subscriber(server_stream, 1)
+        .expect("subscribe");
+    client_stream
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .expect("set read timeout");
+    let mut reader = BufReader::new(client_stream);
+    let status_of = |event: DaemonEvent| match event {
+        DaemonEvent::AgentState {
+            attention, status, ..
+        } => (attention, status.and_then(|note| note.msg)),
+        other => panic!("unexpected event {other:?}"),
+    };
+
+    let step = |msg: &str| report(&format!("state=working:app=build:msg={}", b64(msg)));
+    server.router.feed_model("pane-1", &step("Step 1"));
+    assert_eq!(
+        status_of(next_event(&mut reader)),
+        (Some(AgentAttention::Working), Some("Step 1".to_string()))
+    );
+    // Same attention, new message: clients still hear about it.
+    server.router.feed_model("pane-1", &step("Step 2"));
+    assert_eq!(
+        status_of(next_event(&mut reader)),
+        (Some(AgentAttention::Working), Some("Step 2".to_string()))
+    );
+    // The same report again changes nothing and sends nothing.
+    server.router.feed_model("pane-1", &step("Step 2"));
+    let mut line = String::new();
+    assert!(
+        reader.read_line(&mut line).is_err() || line.is_empty(),
+        "unexpected event: {line}"
+    );
+
+    // The bootstrap map carries the same note.
+    let states = server.router.agent_states();
+    let note = states["pane-1"].status.clone().expect("status");
+    assert_eq!(note.state, "working");
+    assert_eq!(note.msg.as_deref(), Some("Step 2"));
+    let wire = serde_json::to_value(&states["pane-1"]).expect("serialize");
+    assert_eq!(wire["status"], json!({"state": "working", "msg": "Step 2"}));
+
+    // Once the records go, so does the note.
+    server.router.feed_model("pane-1", b"\x1b]133;A\x07$ ");
+    let (attention, msg) = status_of(next_event(&mut reader));
+    assert_eq!((attention, msg), (None, None));
+    assert!(server.router.agent_state("pane-1").status.is_none());
+}

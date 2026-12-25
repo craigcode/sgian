@@ -16,6 +16,12 @@ follow SemVer once the first public tag exists.
   shell sends it, else the shell taking the terminal back from the job. The
   daemon answers the protocol's feature query, enforces its size limits, and
   ledgers each change with `evidence: osc7501`.
+- A program's own status message reaches the clients: `agent_states` and
+  `agent_state` carry an additive `status` (`state`, `kind`, `msg`, `title`)
+  while OSC 7501 reports decide the pane. The macOS sidebar and the web pane
+  header show the message under the pane; macOS notifications use it as the
+  body, with a title by kind ("asks permission", "has a question", "needs
+  you to sign in") and "failed" for an error report.
 - macOS app: notifications when an agent pane needs your input or finishes a
   turn, except for the pane you are looking at. Clicking one opens its pane;
   the Dock badge counts panes waiting on you. Each kind can be turned off in

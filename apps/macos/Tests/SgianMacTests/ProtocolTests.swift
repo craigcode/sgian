@@ -538,3 +538,21 @@ func daemonRoundTrip() async throws {
     defer { CredentialStore.saveMachine(nil, for: uniqueMachineName) }
     #expect(CredentialStore.loadMachine(uniqueMachineName, fallbackTokenURL: fallbackTokenURL) == "sgc_file_fallback_token")
 }
+
+@Test func agentStateCarriesAProgramsOwnReport() throws {
+    var states: [String: AgentPaneInfo] = [:]
+    let sent = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"event":"agent_state","pane_id":"p1","agent":"deploy","attention":"needs_input","unattended":false,"status":{"state":"blocked","kind":"permission","msg":"Apply 3 changes?","title":"Deploy"}}"#.utf8))
+    #expect(AgentPaneInfo.apply(event: sent, to: &states))
+    let note = try #require(states["p1"]?.status)
+    #expect(note == AgentStatusNote(state: "blocked", kind: "permission", msg: "Apply 3 changes?", title: "Deploy"))
+    #expect(note.line == "Deploy: Apply 3 changes?")
+    // The next event without it clears it: each event replaces the entry.
+    let cleared = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"event":"agent_state","pane_id":"p1","agent":null,"attention":null}"#.utf8))
+    #expect(AgentPaneInfo.apply(event: cleared, to: &states))
+    #expect(states["p1"]?.status == nil)
+    // The bootstrap map decodes it too, and a note without a state is dropped.
+    let boot = try JSONDecoder().decode(AgentPaneInfo.self, from: Data(#"{"agent":"build","attention":"working","status":{"state":"working","msg":"Compiling"}}"#.utf8))
+    #expect(boot.status?.line == "Compiling")
+    #expect(AgentStatusNote(json: try JSONDecoder().decode(JSONValue.self, from: Data(#"{"msg":"x"}"#.utf8))) == nil)
+    #expect(AgentStatusNote(state: "done").line == nil)
+}

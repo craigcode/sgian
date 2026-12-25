@@ -362,6 +362,27 @@ pub struct AgentPaneInfo {
     /// `bypassPermissions`, `dontAsk`): the pane must be visibly marked.
     #[serde(default)]
     pub unattended: bool,
+    /// What the program in the pane says about itself (OSC 7501), present
+    /// while its reports decide `attention`. Program-supplied text: clients
+    /// show it as plain text only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<AgentStatusNote>,
+}
+
+/// The OSC 7501 record that speaks for a pane (see `AgentPaneInfo::status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStatusNote {
+    /// `idle`, `working`, `done`, `blocked` or `error`.
+    pub state: String,
+    /// `permission`, `question` or `auth`; only with `blocked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Up to 2048 bytes, no control characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<String>,
+    /// Up to 192 bytes, no control characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 impl DaemonEvent {
@@ -371,6 +392,7 @@ impl DaemonEvent {
         agent: Option<String>,
         attention: Option<AgentAttention>,
         mode: Option<String>,
+        status: Option<AgentStatusNote>,
     ) -> Self {
         let unattended = is_unattended_mode(mode.as_deref());
         DaemonEvent::AgentState {
@@ -379,6 +401,7 @@ impl DaemonEvent {
             attention,
             mode,
             unattended,
+            status,
         }
     }
 }
@@ -1939,6 +1962,9 @@ enum DaemonEvent {
         /// a live transition and the bootstrap snapshot agree; additive.
         #[serde(default)]
         unattended: bool,
+        /// See `AgentPaneInfo::status`; additive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<AgentStatusNote>,
     },
     /// Output-guard hit: `added` since the last announcement, `total` so far
     /// (docs/design/keyboard-lease-and-ledger.md §7). Rate-limited per pane.

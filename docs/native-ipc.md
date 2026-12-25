@@ -263,6 +263,18 @@ event; a client talking to an older daemon should derive it from `mode`
 `danger-full-access`, `workspace-write`, `full-auto`, `never`) when the key is
 absent, so a live transition and the bootstrap snapshot agree.
 
+`agent_states` entries and `agent_state` events may also carry `status`,
+present while OSC 7501 reports from the program in the pane decide its
+attention: `{ state, kind?, msg?, title? }`, where `state` is `idle`,
+`working`, `done`, `blocked` or `error`, `kind` is `permission`, `question`
+or `auth` (only with `blocked`), and `msg` (up to 2048 bytes) and `title`
+(up to 192 bytes) are decoded text with no control characters. It is the
+record that decides attention: the newest blocked one, else the newest
+working one, else the newest. A changed message under the same attention
+is sent as a new `agent_state`; an event without `status` clears it.
+Additive. The text is the program's own: clients render it as plain text,
+never as markup or a link.
+
 The bootstrap snapshot supplies the pane registry, active pane, scrollback,
 recorded PTY dimensions, runtime state, agent attention, provider/model specs
 and bounded normalized agent-event replay. Clients size their terminal emulator

@@ -69,3 +69,44 @@ private typealias Policy = AgentNotificationPolicy
     #expect(!model.isLooking(at: "a"))
     AgentNotifier.shared.unregister(model)
 }
+
+@Test func aProgramsOwnReportSaysWhatItNeeds() throws {
+    let question = AgentStatusNote(state: "blocked", kind: "question", msg: "Apply 3 changes?", title: "Deploy")
+    let asked = try #require(Policy.message(
+        from: .working, to: .needsInput, pane: "ops", agent: "deploy", tool: nil,
+        status: question, context: .init()
+    ))
+    #expect(asked.title == "ops (deploy) has a question")
+    #expect(asked.body == "Deploy: Apply 3 changes?")
+    // The program's words win over a tool name.
+    let permission = AgentStatusNote(state: "blocked", kind: "permission", msg: "Run terraform apply?")
+    let wants = try #require(Policy.message(
+        from: .working, to: .needsInput, pane: "ops", agent: nil, tool: "Bash",
+        status: permission, context: .init()
+    ))
+    #expect(wants.title == "ops asks permission")
+    #expect(wants.body == "Run terraform apply?")
+    // A kind without words keeps the old body.
+    let auth = try #require(Policy.message(
+        from: nil, to: .needsInput, pane: "ops", agent: nil, tool: nil,
+        status: AgentStatusNote(state: "blocked", kind: "auth"), context: .init()
+    ))
+    #expect(auth.title == "ops needs you to sign in")
+    #expect(auth.body == "Waiting for your input.")
+}
+
+@Test func aProgramThatFailsSaysSo() throws {
+    let failed = try #require(Policy.message(
+        from: .working, to: .idle, pane: "ci", agent: "build", tool: nil,
+        status: AgentStatusNote(state: "error", msg: "3 tests failed"), context: .init()
+    ))
+    #expect(failed.kind == .finished)
+    #expect(failed.title == "ci (build) failed")
+    #expect(failed.body == "3 tests failed")
+    let done = try #require(Policy.message(
+        from: .working, to: .idle, pane: "ci", agent: "build", tool: nil,
+        status: AgentStatusNote(state: "done", title: "Build"), context: .init()
+    ))
+    #expect(done.title == "ci (build) finished")
+    #expect(done.body == "Build")
+}

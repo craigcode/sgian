@@ -94,7 +94,33 @@ export function normalizeAgentState(entry) {
   if (entry.unattended === true || (entry.unattended === undefined && isUnattendedMode(normalized.mode))) {
     normalized.unattended = true;
   }
+  const status = normalizeAgentStatus(entry.status);
+  if (status) normalized.status = status;
   return normalized;
+}
+
+const AGENT_STATUS_STATES = new Set(["idle", "working", "done", "blocked", "error"]);
+
+/**
+ * Normalize the `status` a program reported about itself (OSC 7501):
+ * `{ state, kind?, msg?, title? }`, or null when absent or malformed. The
+ * text is the program's own: render it as text, never as markup.
+ */
+export function normalizeAgentStatus(status) {
+  if (!status || !AGENT_STATUS_STATES.has(status.state)) return null;
+  const normalized = { state: status.state };
+  for (const key of ["kind", "msg", "title"]) {
+    if (typeof status[key] === "string" && status[key]) normalized[key] = status[key];
+  }
+  return normalized;
+}
+
+/** One line for a badge or row: "title: msg", either alone, or null. */
+export function agentStatusLine(status) {
+  const parts = [status?.title, status?.msg]
+    .map((part) => (typeof part === "string" ? part.trim() : ""))
+    .filter(Boolean);
+  return parts.length ? parts.join(": ") : null;
 }
 
 /** Modes in which tools run without a person approving them (the daemon's list). */
@@ -121,7 +147,10 @@ export function agentStateEquals(a, b) {
     a.agent === b.agent &&
     a.attention === b.attention &&
     (a.mode ?? null) === (b.mode ?? null) &&
-    Boolean(a.unattended) === Boolean(b.unattended)
+    Boolean(a.unattended) === Boolean(b.unattended) &&
+    (a.status?.state ?? null) === (b.status?.state ?? null) &&
+    (a.status?.kind ?? null) === (b.status?.kind ?? null) &&
+    agentStatusLine(a.status) === agentStatusLine(b.status)
   );
 }
 
