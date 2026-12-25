@@ -1,6 +1,7 @@
 using Microsoft.Windows.AppNotifications;
 using Microsoft.Windows.AppNotifications.Builder;
 using Sgian.Protocol;
+using Sgian.Windows.ViewModels;
 
 namespace Sgian.Windows;
 
