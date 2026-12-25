@@ -9,9 +9,20 @@
 use super::*;
 use std::collections::VecDeque;
 
-/// The configured-mode string a reviewer is planned with. Every adapter maps
-/// it to its most restrictive mode (`read-only` for Codex).
-pub(crate) const CONSULT_PERMISSION_MODE: &str = "manual";
+/// The configured-mode string a reviewer is planned with, whatever the
+/// workspace's own mode: Codex maps `manual` to its read-only sandbox, and
+/// Claude Code's `plan` refuses edits on top of the tool list below.
+pub(crate) fn consult_permission_mode(backend: AgentBackendKind) -> &'static str {
+    match backend {
+        AgentBackendKind::Claude => "plan",
+        _ => "manual",
+    }
+}
+/// The only built-in tools a Claude Code reviewer is offered.
+pub(crate) const CONSULT_CLAUDE_TOOLS: &str = "Read,Glob,Grep";
+/// What a reviewer is told when it asks to do something that needs approval.
+const CONSULT_DENY_MESSAGE: &str = "This is a read-only consultation: nothing that needs \
+     approval is allowed. Answer from what you can read.";
 /// Set in a reviewer's environment; `sgian mcp` refuses to start a
 /// consultation when it is present, so depth is one.
 pub(crate) const CONSULT_DEPTH_ENV: &str = "SGIAN_CONSULT_DEPTH";
@@ -150,7 +161,7 @@ pub(crate) fn consult_reviewer_enforcement(
 ) -> Result<&'static str, &'static str> {
     match backend {
         AgentBackendKind::Codex => Ok("sandboxed"),
-        AgentBackendKind::Claude => Err("the Claude Code reviewer is not built yet"),
+        AgentBackendKind::Claude => Ok("tool-restricted"),
         AgentBackendKind::Gemini => {
             Err("no reviewer: Gemini CLI has no enforced read-only mode Sgian relies on")
         }
@@ -169,6 +180,21 @@ pub(crate) fn apply_consult_isolation(backend: AgentBackendKind, args: &mut Vec<
             .position(|arg| arg.starts_with('-'))
             .unwrap_or(args.len());
         args.insert(at, "--ignore-user-config".to_string());
+    }
+    if backend == AgentBackendKind::Claude {
+        // Restricted mode drops the tools that run commands, ignores the
+        // user, project and local settings files (and so their hooks), and
+        // confines the file tools to the working directory. The tool list
+        // then leaves only reading, and no MCP server is loaded.
+        args.extend(
+            [
+                "--restricted",
+                "--strict-mcp-config",
+                "--tools",
+                CONSULT_CLAUDE_TOOLS,
+            ]
+            .map(str::to_string),
+        );
     }
 }
 
@@ -272,13 +298,39 @@ pub(crate) fn consult_outcome(events: &[Value]) -> ConsultOutcome {
                     .map(str::to_string);
             }
             Some("turn_complete") => {
-                outcome.subtype = Some(
-                    event
-                        .get("subtype")
-                        .and_then(Value::as_str)
-                        .unwrap_or("success")
+                let subtype = event
+                    .get("subtype")
+                    .and_then(Value::as_str)
+                    .unwrap_or("success");
+                let result = event
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty());
+                // Claude Code ends a turn it could not run (not signed in,
+                // an API error) as `success` with `is_error` set and the
+                // reason in `result`. That is a failure with that message,
+                // not an answer.
+                if event.get("is_error").and_then(Value::as_bool) == Some(true) {
+                    outcome.subtype = Some(
+                        if subtype == "success" {
+                            "error_during_execution"
+                        } else {
+                            subtype
+                        }
                         .to_string(),
-                );
+                    );
+                    outcome.answer = None;
+                    if let Some(result) = result {
+                        outcome.error = Some(result.to_string());
+                    }
+                } else {
+                    outcome.subtype = Some(subtype.to_string());
+                    // A final message that was not streamed is still the
+                    // answer when the CLI repeats it in its result.
+                    if outcome.answer.is_none() {
+                        outcome.answer = result.map(str::to_string);
+                    }
+                }
             }
             _ => {}
         }
@@ -566,18 +618,52 @@ impl DaemonServer {
         if record.state != ConsultState::Running {
             return Ok(record);
         }
-        let shared = {
+        let handles = {
             let terminals = self.lock_terminals()?;
-            terminals
-                .agent_session_handles(&record.pane_id)
-                .map(|handles| handles.4)
+            terminals.agent_session_handles(&record.pane_id)
         };
-        let turn_running = match &shared {
+        let persistent = handles
+            .as_ref()
+            .is_some_and(|handles| !handles.0.adapter().per_turn_process);
+        let killer = handles.as_ref().map(|handles| Arc::clone(&handles.3));
+        let shared = handles.map(|handles| handles.4);
+        let (turn_running, pending) = match &shared {
             Some(shared) => shared
                 .lock()
-                .map(|guard| guard.turn_running)
-                .unwrap_or(false),
-            None => false,
+                .map(|guard| {
+                    (
+                        guard.turn_running,
+                        guard.pending.keys().cloned().collect::<Vec<_>>(),
+                    )
+                })
+                .unwrap_or((false, Vec::new())),
+            None => (false, Vec::new()),
+        };
+        // Nobody sits at a reviewer to approve anything, and nothing it may
+        // do needs approval: a request is answered "no" at once so the turn
+        // goes on instead of waiting out the approval timeout.
+        for request_id in pending {
+            let _ = self.handle_agent_approval(
+                &record.pane_id,
+                &request_id,
+                false,
+                Some(CONSULT_DENY_MESSAGE.to_string()),
+            );
+        }
+        // A reviewer whose CLI stays up between turns is ended once its one
+        // turn is over, so finished consultations leave no idle processes. A
+        // person's follow-up in the pane resumes the session, still read-only.
+        let end_persistent_session = || {
+            if !persistent {
+                return;
+            }
+            if let Some(killer) = &killer {
+                if let Ok(guard) = killer.lock() {
+                    if let Some(killer) = guard.as_ref() {
+                        killer.kill();
+                    }
+                }
+            }
         };
         let elapsed = record.started.elapsed();
         let mut timed_out = false;
@@ -589,6 +675,7 @@ impl DaemonServer {
             // then closes the turn as interrupted.
             timed_out = true;
             let _ = self.handle_interrupt_agent(&record.pane_id);
+            end_persistent_session();
         }
         let events = read_agent_log_tail(
             &self.agents_dir,
@@ -661,6 +748,9 @@ impl DaemonServer {
             }
         };
         if won {
+            if !timed_out {
+                end_persistent_session();
+            }
             self.ledger_consult_finished(&finished);
         }
         Ok(finished)
