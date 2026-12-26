@@ -2702,6 +2702,7 @@ use output_guard::*;
 mod ledger;
 use ledger::*;
 mod checkpoint;
+mod codex_app_server;
 mod git;
 mod gitdiff;
 mod notes;

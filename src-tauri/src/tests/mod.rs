@@ -252,6 +252,7 @@ mod consult;
 mod gitops;
 #[allow(unused_imports)]
 pub(crate) use gitops::*;
+mod codex_app_server;
 mod program_status;
 mod ship;
 mod worktree_setup;
