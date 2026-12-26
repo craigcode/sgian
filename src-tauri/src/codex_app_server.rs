@@ -174,11 +174,13 @@ pub(crate) enum TurnChange {
 pub(crate) enum Usage {
     /// Tokens in the last request against the model's context window.
     Context { used: u64, window: Option<u64> },
-    /// The account's rate-limit window.
+    /// One of the account's rate-limit windows. Codex sends up to two, a
+    /// primary and a secondary; `secondary` says which this was.
     RateLimit {
         used_percent: u8,
         window_minutes: Option<u64>,
         resets_at: Option<i64>,
+        secondary: bool,
     },
 }
 
@@ -190,7 +192,9 @@ pub(crate) struct Incoming {
     /// A message to write back at once.
     pub(crate) reply: Option<Value>,
     pub(crate) turn: Option<TurnChange>,
-    pub(crate) usage: Option<Usage>,
+    /// Usage readings in this message: at most one context reading, or
+    /// one per rate-limit window.
+    pub(crate) usage: Vec<Usage>,
     pub(crate) response: Option<Response>,
     /// The Codex version, from the `initialize` result.
     pub(crate) codex_version: Option<String>,
@@ -409,7 +413,7 @@ impl Session {
                     .pointer("/tokenUsage/last/inputTokens")
                     .and_then(Value::as_u64)
                 {
-                    incoming.usage = Some(Usage::Context {
+                    incoming.usage.push(Usage::Context {
                         used,
                         window: params
                             .pointer("/tokenUsage/modelContextWindow")
@@ -418,21 +422,33 @@ impl Session {
                 }
             }
             "account/rateLimits/updated" => {
-                let primary = params.pointer("/rateLimits/primary");
-                if let Some(used) = primary
-                    .and_then(|primary| primary.get("usedPercent"))
-                    .and_then(Value::as_f64)
-                    .filter(|used| used.is_finite())
-                {
-                    incoming.usage = Some(Usage::RateLimit {
-                        used_percent: used.clamp(0.0, 100.0).round() as u8,
-                        window_minutes: primary
-                            .and_then(|primary| primary.get("windowDurationMins"))
-                            .and_then(Value::as_u64),
-                        resets_at: primary
-                            .and_then(|primary| primary.get("resetsAt"))
-                            .and_then(Value::as_i64),
-                    });
+                // Codex can report more than one quota (a `limitId` each).
+                // Only the account's own Codex quota is read: another one
+                // would overwrite it with numbers that mean something else.
+                let limit_id = params
+                    .pointer("/rateLimits/limitId")
+                    .and_then(Value::as_str);
+                if limit_id.is_none_or(|id| id == "codex") {
+                    for (name, secondary) in [("primary", false), ("secondary", true)] {
+                        let window = params.pointer(&format!("/rateLimits/{name}"));
+                        let Some(used) = window
+                            .and_then(|window| window.get("usedPercent"))
+                            .and_then(Value::as_f64)
+                            .filter(|used| used.is_finite())
+                        else {
+                            continue;
+                        };
+                        incoming.usage.push(Usage::RateLimit {
+                            used_percent: used.clamp(0.0, 100.0).round() as u8,
+                            window_minutes: window
+                                .and_then(|window| window.get("windowDurationMins"))
+                                .and_then(Value::as_u64),
+                            resets_at: window
+                                .and_then(|window| window.get("resetsAt"))
+                                .and_then(Value::as_i64),
+                            secondary,
+                        });
+                    }
                 }
             }
             // MCP startup, skills, hooks, account, remote control, realtime

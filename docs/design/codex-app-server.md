@@ -1,13 +1,15 @@
 # Codex over the app-server
 
-Status: steps 1 to 3 of the build order are built (2026-12-26): the
+Status: steps 1 to 4 of the build order are built (2026-12-26): the
 protocol module, `src-tauri/src/codex_app_server.rs`, the long-lived
-backend that uses it, and the prompt queue with steering, all with tests.
+backend that uses it, the prompt queue with steering, and Codex usage in
+the usage badge, all with tests.
 The backend is opt-in, so Codex panes run `codex exec` unless
 `agent_codex_transport` says otherwise; the queue is for every agent pane.
 Checked against the installed Codex 0.179.0: a turn, a declined command
-approval, a restart that resumed the thread, an interrupt, and a prompt
-steered into a running turn. What is still unverified is listed at the end.
+approval, a restart that resumed the thread, an interrupt, a prompt
+steered into a running turn, and a usage reading. What is still unverified
+is listed at the end.
 
 ## Why
 
@@ -192,6 +194,25 @@ skills, hooks, account, remote control, realtime) is ignored.
 The last two rows give Codex usage tracking through the binary's own
 protocol. The credit balance in the same notification is not kept or shown.
 
+The readings go into the pane's `agent_usage` record, the one Claude Code's
+status line feeds, so every client shows them with no change:
+
+- **Model:** the thread's model, known as soon as the thread opens.
+- **Context:** the last request's input tokens against the model's context
+  window, as a percentage. No window size, no percentage.
+- **Rate limits:** Codex sends a primary and a secondary window. Each goes
+  by its length: 300 minutes is the five-hour reading and 10080 the
+  seven-day one. A window with no length goes by position. Any other
+  length is left out, because the badge has no honest label for it. (The
+  account checked has a weekly primary window and no five-hour one.)
+- Codex can report other quotas, each with a `limitId`. Only the account's
+  own (`codex`, or none) is read; another would overwrite it with numbers
+  that mean something else.
+
+Codex's updates are sparse, so each is merged into the last reading. The
+reading goes with the pane. Only app-server panes have one: `codex exec`
+does not report rate limits.
+
 ## Interrupt and resume
 
 - **Interrupt:** `turn/interrupt` with the thread and turn ids;
@@ -247,7 +268,7 @@ the app-server path has had real use, then flips. Consultation panes stay on
    interrupt, resume and the fallback. Built.
 3. The prompt queue and steering, in the daemon, the wire contract and the
    clients. Built.
-4. Codex usage in the usage badge.
+4. Codex usage in the usage badge. Built.
 5. The ACP client (Antigravity and the registry agents), in a note of its
    own.
 

@@ -284,11 +284,18 @@ pub(crate) struct OutputRouter {
     pub(crate) ledger: Arc<std::sync::OnceLock<Arc<Mutex<LedgerSink>>>>,
     /// Per-pane output-guard counters (see `scan_output_tricks`). Leaf lock.
     pub(crate) output_guard: Arc<Mutex<HashMap<String, OutputGuardState>>>,
+    /// Per-pane usage readings (`agent_usage`). Shared with the daemon so an
+    /// agent pane's reader thread can record what its backend reports
+    /// (Codex over the app-server). Leaf lock.
+    pub(crate) agent_usage: SharedAgentUsage,
     /// The daemon's lease table, shared so a `pane.ended` record can name the
     /// keyboard holder at exit. Read only here; set once by
     /// `DaemonServer::with_config`; `None` in unit tests. Leaf lock.
     pub(crate) leases: Arc<std::sync::OnceLock<SharedLeases>>,
 }
+
+/// The daemon's usage table as shared with the output router.
+pub(crate) type SharedAgentUsage = Arc<Mutex<HashMap<String, AgentUsage>>>;
 
 /// The daemon's lease table as shared with the output router.
 pub(crate) type SharedLeases = Arc<Mutex<HashMap<String, HeldLease>>>;
@@ -316,7 +323,35 @@ impl OutputRouter {
             ledger: Arc::new(std::sync::OnceLock::new()),
             leases: Arc::new(std::sync::OnceLock::new()),
             output_guard: Arc::new(Mutex::new(HashMap::new())),
+            agent_usage: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Store a pane's usage reading and announce it (`agent_usage`) when it
+    /// differs from the last one in anything but its timestamp. Returns
+    /// whether it did, or `None` when the table is unavailable.
+    pub(crate) fn record_agent_usage(&self, pane_id: &str, usage: &AgentUsage) -> Option<bool> {
+        let changed = {
+            let mut table = self.agent_usage.lock().ok()?;
+            let same = table.get(pane_id).is_some_and(|previous| {
+                AgentUsage {
+                    updated_at_ms: 0,
+                    ..previous.clone()
+                } == AgentUsage {
+                    updated_at_ms: 0,
+                    ..usage.clone()
+                }
+            });
+            table.insert(pane_id.to_string(), usage.clone());
+            !same
+        };
+        if changed {
+            self.broadcast(&DaemonEvent::AgentUsage {
+                pane_id: pane_id.to_string(),
+                usage: usage.clone(),
+            });
+        }
+        Some(changed)
     }
 
     /// Count hiding tricks in one output chunk; announce (ledger + event) on

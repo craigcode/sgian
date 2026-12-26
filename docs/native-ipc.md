@@ -301,7 +301,9 @@ The bootstrap snapshot may carry `agent_usage` (pane_id → `{ model?,
 model_id?, context_used_percentage?, context_window_size?, five_hour?,
 seven_day?, total_cost_cents?, session_id?, updated_at_ms }`, windows as
 `{ used_percentage, resets_at? }`), fed by `sgian ctl statusline` from a
-session's status-line payload; subscribers receive `agent_usage { pane_id,
+Claude Code session's status-line payload, and for a Codex pane on the
+app-server by what Codex itself reports (model, context and rate-limit
+windows; never a cost); subscribers receive `agent_usage { pane_id,
 usage }` when a reading changes. Additive. A client shows it as one line
 ("Opus · 40% context · 5h 23% ↻ 1h10m") beside the pane and treats a
 reading past 80% as hot; the Tauri overview and the macOS sidebar also show

@@ -2887,7 +2887,8 @@ struct DaemonServer {
     projects: Mutex<HashMap<String, Project>>,
     /// Per-pane usage from status-line payloads (`ctl statusline`). Not
     /// persisted: a fresh daemon waits for the next turn. Leaf lock.
-    agent_usage: Mutex<HashMap<String, AgentUsage>>,
+    /// The same table as `router.agent_usage`.
+    agent_usage: router::SharedAgentUsage,
     /// Set while a pass over the agent prompt queues is running, so the
     /// daemon loop starts one at a time.
     agent_queue_draining: AtomicBool,
@@ -3017,6 +3018,7 @@ impl DaemonServer {
         let log_dispatch = dispatcher::Dispatch::new(subscriber);
 
         let router = OutputRouter::new(scrollback_dir.clone());
+        let agent_usage = router.agent_usage.clone();
         router.set_log_context(log_dispatch.clone(), ws_key.clone());
         router.set_ledger(Arc::clone(&ledger));
         // (T1) Restore persisted manual agent marks before any pane spawns, so
@@ -3151,7 +3153,7 @@ impl DaemonServer {
             probe_mapped: Mutex::new(HashMap::new()),
             kranz_bindings: Mutex::new(HashMap::new()),
             grants,
-            agent_usage: Mutex::new(HashMap::new()),
+            agent_usage,
             agent_queue_draining: AtomicBool::new(false),
             clients: Mutex::new(clients),
             clients_path,
@@ -3618,29 +3620,10 @@ impl DaemonServer {
             }
         }
         usage.updated_at_ms = now_millis();
-        let changed = match self.agent_usage.lock() {
-            Ok(mut table) => {
-                let same = table.get(&pane_id).is_some_and(|previous| {
-                    AgentUsage {
-                        updated_at_ms: 0,
-                        ..previous.clone()
-                    } == AgentUsage {
-                        updated_at_ms: 0,
-                        ..usage.clone()
-                    }
-                });
-                table.insert(pane_id.clone(), usage.clone());
-                !same
-            }
-            Err(_) => return json!({ "mapped": false, "reason": "usage table unavailable" }),
+        let Some(changed) = self.router.record_agent_usage(&pane_id, &usage) else {
+            return json!({ "mapped": false, "reason": "usage table unavailable" });
         };
         self.router.mark_agent_present(&pane_id, "claude");
-        if changed {
-            self.router.broadcast(&DaemonEvent::AgentUsage {
-                pane_id: pane_id.clone(),
-                usage: usage.clone(),
-            });
-        }
         json!({ "mapped": true, "pane_id": pane_id, "usage": usage, "changed": changed })
     }
 
