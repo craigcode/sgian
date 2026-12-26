@@ -148,7 +148,9 @@ Event vocabulary for M1:
 | `lease.released` | `holder`, `note`, `held_ms`, `writes`, `bytes_typed`, `refused_writes` |
 | `lease.revoked` | `holder`, `by`, `why` |
 
-M3 added `attention.changed { agent, from, to, evidence }` and
+M3 added `attention.changed { agent, from, to, evidence }` (evidence is
+`screen`, `hook`, `claude-agents`, `process ended` or `osc7501`; an
+`osc7501` record also carries the blocked report's `kind`) and
 `pane.ended { exit_code }`, written by the output router without an fsync
 (they are frequent and are not the product). `pane.ended` now also carries
 what a reviewer or a gate classifies the run on: `agent`, `attention` (the

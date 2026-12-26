@@ -5240,6 +5240,7 @@ pub(crate) fn control_agent_watch(
             entry["agent"].as_str().map(str::to_string),
             serde_json::from_value(entry["attention"].clone()).ok(),
             entry["mode"].as_str().map(str::to_string),
+            serde_json::from_value(entry["status"].clone()).ok(),
         );
         if let Some(line) = format_watch_event(&baseline, json_output) {
             writeln!(stdout, "{line}")

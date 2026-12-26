@@ -1007,3 +1007,37 @@ describe("accessibility landmarks, live alerts, and badge labels", () => {
     );
   });
 });
+
+describe("program status text", () => {
+  it("shows what the program says about itself, as text", async () => {
+    const { controller, listeners } = createHarness();
+    const view = render(<App controller={controller} />);
+    await waitFor(() => expect(view.container.querySelector("#app").dataset.ready).toBe("true"));
+    listeners.get("agent-state")({
+      payload: {
+        pane_id: "pane-a",
+        agent: "deploy",
+        attention: "needs_input",
+        unattended: false,
+        status: { state: "blocked", kind: "permission", title: "Deploy", msg: "<b>Apply</b> 3 changes?" },
+      },
+    });
+    await waitFor(() => expect(view.container.querySelector(".agent-status")).toBeTruthy());
+    const text = view.container.querySelector(".agent-status");
+    expect(text.textContent).toBe("Deploy: <b>Apply</b> 3 changes?");
+    expect(text.querySelector("b")).toBeNull();
+    expect(text.classList.contains("agent-status-loud")).toBe(true);
+    expect(view.container.querySelector(".agent-badge").getAttribute("title")).toContain("Apply");
+    listeners.get("agent-state")({
+      payload: { pane_id: "pane-a", agent: "deploy", attention: "working", unattended: false,
+        status: { state: "working", msg: "Applying" } },
+    });
+    await waitFor(() => expect(view.container.querySelector(".agent-status")?.textContent).toBe("Applying"));
+    expect(view.container.querySelector(".agent-status-loud")).toBeNull();
+    listeners.get("agent-state")({
+      payload: { pane_id: "pane-a", agent: "deploy", attention: "idle", unattended: false },
+    });
+    await waitFor(() => expect(view.container.querySelector(".agent-status")).toBeNull());
+    view.unmount();
+  });
+});

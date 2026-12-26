@@ -44,6 +44,43 @@ struct AgentPaneSpec: Codable, Equatable, Sendable {
     var model: String?
 }
 
+/// What the program in a pane says about itself (OSC 7501), as the daemon
+/// sends it in `status`. The text is the program's own: show it as plain text.
+struct AgentStatusNote: Codable, Equatable, Sendable {
+    /// `idle`, `working`, `done`, `blocked` or `error`.
+    var state: String
+    /// `permission`, `question` or `auth`; only with `blocked`.
+    var kind: String?
+    var msg: String?
+    var title: String?
+
+    init(state: String, kind: String? = nil, msg: String? = nil, title: String? = nil) {
+        self.state = state
+        self.kind = kind
+        self.msg = msg
+        self.title = title
+    }
+
+    init?(json: JSONValue?) {
+        guard let state = json?["state"]?.stringValue, !state.isEmpty else { return nil }
+        self.init(
+            state: state,
+            kind: json?["kind"]?.stringValue,
+            msg: json?["msg"]?.stringValue,
+            title: json?["title"]?.stringValue
+        )
+    }
+
+    /// One line for a sidebar row or a notification: "title: msg", or
+    /// whichever of them the program sent. Nil when it sent neither.
+    var line: String? {
+        let parts = [title, msg].compactMap { $0?.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: ": ")
+    }
+
+    var isError: Bool { state == "error" }
+}
+
 struct AgentPaneInfo: Codable, Equatable, Sendable {
     var agent: String?
     var attention: AgentAttention?
@@ -51,12 +88,18 @@ struct AgentPaneInfo: Codable, Equatable, Sendable {
     var mode: String?
     /// True when tools run without a person approving them (auto / bypass).
     var unattended: Bool?
+    /// The program's own report while it decides `attention`; nil otherwise.
+    var status: AgentStatusNote?
 
-    init(agent: String?, attention: AgentAttention?, mode: String? = nil, unattended: Bool? = nil) {
+    init(
+        agent: String?, attention: AgentAttention?, mode: String? = nil,
+        unattended: Bool? = nil, status: AgentStatusNote? = nil
+    ) {
         self.agent = agent
         self.attention = attention
         self.mode = mode
         self.unattended = unattended
+        self.status = status
     }
 
     var isUnattended: Bool { unattended == true }
@@ -85,7 +128,8 @@ struct AgentPaneInfo: Codable, Equatable, Sendable {
             agent: event["agent"]?.stringValue,
             attention: event["attention"]?.stringValue.flatMap(AgentAttention.init(rawValue:)),
             mode: mode,
-            unattended: event["unattended"]?.boolValue ?? isUnattendedMode(mode)
+            unattended: event["unattended"]?.boolValue ?? isUnattendedMode(mode),
+            status: AgentStatusNote(json: event["status"])
         )
         return true
     }

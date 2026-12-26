@@ -1997,6 +1997,23 @@ h3.md-heading {
   font-weight: 600;
 }
 
+/* A program's own report (OSC 7501) in the pane header: one line, cut
+   with an ellipsis, full text on hover; amber when it needs the person or
+   failed. */
+.agent-status {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.agent-status-loud {
+  color: var(--amber);
+}
+
 /* Usage from Claude Code's status line: context fill and the tightest
    rate-limit window; amber once either passes 80%. */
 .usage-badge {

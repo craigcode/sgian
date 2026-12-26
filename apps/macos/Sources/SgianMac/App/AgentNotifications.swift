@@ -35,17 +35,31 @@ enum AgentNotificationPolicy {
         pane: String,
         agent: String?,
         tool: String?,
+        status: AgentStatusNote? = nil,
         context: Context
     ) -> Message? {
         guard old != new, !context.looking else { return nil }
         let who = agent.map { "\(pane) (\($0))" } ?? pane
         switch new {
         case .needsInput where context.notifyNeedsInput:
-            let body = tool.map { "Wants to use \($0). Approve or deny it in the pane." }
+            // A program's own words (OSC 7501) say more than a tool name.
+            let body = status?.line
+                ?? tool.map { "Wants to use \($0). Approve or deny it in the pane." }
                 ?? "Waiting for your input."
-            return Message(kind: .needsInput, title: "\(who) needs you", body: body)
+            let title = switch status?.kind {
+            case "permission": "\(who) asks permission"
+            case "question": "\(who) has a question"
+            case "auth": "\(who) needs you to sign in"
+            default: "\(who) needs you"
+            }
+            return Message(kind: .needsInput, title: title, body: body)
         case .idle where old == .working && context.notifyFinished && !context.exited:
-            return Message(kind: .finished, title: "\(who) finished", body: "The agent's turn is done.")
+            if status?.isError == true {
+                return Message(kind: .finished, title: "\(who) failed",
+                               body: status?.line ?? "The program reported an error.")
+            }
+            return Message(kind: .finished, title: "\(who) finished",
+                           body: status?.line ?? "The agent's turn is done.")
         default:
             return nil
         }
@@ -232,7 +246,8 @@ extension WorkspaceModel {
             let agent = agentStates[pane.id]?.agent ?? agentSpecs[pane.id]?.backend.rawValue
             guard let message = AgentNotificationPolicy.message(
                 from: old, to: new, pane: pane.title, agent: agent,
-                tool: chats[pane.id]?.pendingPermission?.toolName, context: context
+                tool: chats[pane.id]?.pendingPermission?.toolName,
+                status: agentStates[pane.id]?.status, context: context
             ) else { continue }
             notifier.post(message, workspace: workspace, paneID: pane.id)
         }

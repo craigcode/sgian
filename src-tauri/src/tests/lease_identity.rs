@@ -615,6 +615,7 @@ fn format_watch_event_lines_and_json() {
         attention: Some(AgentAttention::NeedsInput),
         mode: Some("auto".to_string()),
         unattended: is_unattended_mode(Some("auto".to_string()).as_deref()),
+        status: None,
     };
     assert_eq!(
         format_watch_event(&state, false).as_deref(),
@@ -2615,6 +2616,7 @@ fn project_names_and_rollup() {
                 attention: Some(AgentAttention::NeedsInput),
                 mode: Some("auto".to_string()),
                 unattended: true,
+                status: None,
             },
         ),
         (
@@ -2624,6 +2626,7 @@ fn project_names_and_rollup() {
                 attention: Some(AgentAttention::Working),
                 mode: None,
                 unattended: false,
+                status: None,
             },
         ),
     ]);
@@ -4040,24 +4043,27 @@ fn agent_state_event_carries_unattended_derived_from_mode() {
         Some("claude".to_string()),
         Some(AgentAttention::Idle),
         Some("auto".to_string()),
+        None,
     );
     let json = serde_json::to_value(&auto).expect("serialize");
     assert_eq!(json["event"], json!("agent_state"));
     assert_eq!(json["mode"], json!("auto"));
     assert_eq!(json["unattended"], json!(true));
     for mode in ["bypass", "bypassPermissions", "dontAsk"] {
-        let event = DaemonEvent::agent_state("p".to_string(), None, None, Some(mode.to_string()));
+        let event =
+            DaemonEvent::agent_state("p".to_string(), None, None, Some(mode.to_string()), None);
         assert_eq!(
             serde_json::to_value(&event).unwrap()["unattended"],
             json!(true)
         );
     }
-    let plan = DaemonEvent::agent_state("p".to_string(), None, None, Some("plan".to_string()));
+    let plan =
+        DaemonEvent::agent_state("p".to_string(), None, None, Some("plan".to_string()), None);
     assert_eq!(
         serde_json::to_value(&plan).unwrap()["unattended"],
         json!(false)
     );
-    let none = DaemonEvent::agent_state("p".to_string(), None, None, None);
+    let none = DaemonEvent::agent_state("p".to_string(), None, None, None, None);
     let json = serde_json::to_value(&none).expect("serialize");
     assert_eq!(json["unattended"], json!(false));
     assert!(json.get("mode").is_none(), "mode stays additive");
@@ -4068,7 +4074,7 @@ fn agent_state_event_carries_unattended_derived_from_mode() {
     .expect("decode");
     assert_eq!(
         legacy,
-        DaemonEvent::agent_state("p".to_string(), None, None, None)
+        DaemonEvent::agent_state("p".to_string(), None, None, None, None)
     );
 }
 
