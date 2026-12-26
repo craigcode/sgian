@@ -1,8 +1,8 @@
 # `sgian mcp` and cross-provider consultation
 
-Status: steps 1 and 2 of the build order are built (2026-12-19): `sgian mcp`
-with the three tools, a Codex reviewer and a Claude Code reviewer. The
-Antigravity reviewer, the installer and the skills are not. This note widens
+Status: steps 1 to 3 of the build order are built (2026-12-19): `sgian mcp`
+with the three tools, a Codex reviewer, a Claude Code reviewer, and
+`sgian mcp install` with the consult skill. The Antigravity reviewer is not. This note widens
 Phase 4 of `ENHANCEMENTS.md` §7 (`sgian mcp`, pane control over MCP) with one
 more capability: an agent in one provider's interface asks an agent from
 another provider for an independent, read-only assessment, and the
@@ -238,7 +238,36 @@ every reviewer.
    daemon restarted; they kept their restrictions. Fixed as described
    under "It is never left waiting for a person".
 3. `sgian mcp install`, and a skill per agent carrying the independent-review
-   wording.
+   wording. **Built**, as one skill, not one per agent: `sgian-consult`
+   (`src-tauri/skills/sgian-consult/SKILL.md`, compiled into the binary and
+   printed by `sgian mcp skill`). Claude Code and Codex read the same skill
+   format, and nothing in the text depends on which agent is asking.
+
+   `sgian mcp install <claude|codex|antigravity>` prints the agent's own
+   registration command (`claude mcp add --scope user`, `codex mcp add`,
+   `agy mcp add`) and where the skill would go, and changes nothing.
+   `--apply` runs that command and then writes the skill to
+   `$CLAUDE_CONFIG_DIR/skills` or `$CODEX_HOME/skills`. What it leaves
+   alone, on purpose:
+   - It never edits an agent's configuration file itself; the agent's CLI
+     does that.
+   - It approves no tool. Whether the agent asks before a consultation is
+     the agent's setting, and stays the person's to change.
+   - It replaces only a skill file it wrote (a marker line says so) and
+     refuses to overwrite one a person wrote under the same name.
+   - It writes no skill for Antigravity, whose personal skill folder is not
+     one this was checked against; the server is still registered.
+   - If the registration command fails, no skill is written.
+
+   Applied with the real CLIs (Claude Code 2.1.281, Codex 0.179.0,
+   Antigravity 1.3.6) against scratch configuration folders: all three
+   accepted the command and recorded the server. Not checked: that each
+   agent then picks the skill up from that folder in a real session, and
+   an install into a person's real configuration.
+
+   The registered command is the absolute path of the binary that ran the
+   install, so moving or replacing the binary at another path needs a new
+   install.
 4. An Antigravity reviewer, after the Phase 3 ACP client or a `agy -p`
    adapter exists.
 5. Parallel consultations from one call, if steps 1 to 3 show people asking
