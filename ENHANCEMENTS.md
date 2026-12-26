@@ -443,6 +443,13 @@ the installed Codex version. An ACP client, which adds Antigravity
 with a version 1 response shape, so judge by shape. A visible prompt queue:
 steer when the provider supports it mid-turn, queue otherwise.
 
+- Design: `docs/design/codex-app-server.md`, checked against Codex 0.179.0.
+- Shipped: the app-server protocol module (`codex_app_server.rs`), with
+  tests. Nothing uses it yet, so Codex panes still run `codex exec`.
+- Open: the long-lived Codex backend with approvals, interrupt, resume and
+  the fallback to `exec`; the prompt queue and steering; Codex usage in the
+  usage badge; the ACP client.
+
 **Phase 4: `sgian mcp`.** An MCP server exposing pane control under the
 existing identity scopes and ledger, with an installer per agent and app.
 This is what lets an agent inside the Claude, Codex or Antigravity desktop

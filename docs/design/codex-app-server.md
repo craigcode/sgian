@@ -1,0 +1,240 @@
+# Codex over the app-server
+
+Status: step 1 of the build order is built (2026-12-26): the protocol
+module, `src-tauri/src/codex_app_server.rs`, with tests. No backend uses it
+yet, so Codex panes still run `codex exec`. The protocol was checked against
+the installed Codex 0.179.0 with a handshake and two small turns. What is
+still unverified is listed at the end.
+
+## Why
+
+A Codex pane today runs one `codex exec --json` process per turn
+(`agent_stream.rs`, `CODEX_BACKEND_ADAPTER`). That has four costs:
+
+- **No approvals.** `exec` cannot ask. So the default mode runs Codex in a
+  read-only sandbox, and letting it write means `workspace-write` with
+  nobody asked.
+- **No steering.** A second prompt while a turn runs is rejected
+  ("agent turn already in progress").
+- **Interrupt is a kill.** The turn's process is signalled and the turn is
+  reported as interrupted.
+- **Every turn starts cold.** Each process loads config and starts its MCP
+  servers again (about 0.6 s here before the model is called).
+
+`codex app-server` is the long-lived JSON-RPC server the Codex desktop app
+and IDE extension use. Over stdio it offers threads, turns, steering,
+interrupts and approval requests, which closes all four.
+
+## What was checked
+
+A probe ran `codex app-server` in an empty scratch directory with a
+read-only sandbox and `approvalPolicy: "on-request"`:
+
+- **The handshake can be written in one go.** `initialize`, the
+  `initialized` notification and `thread/start` were sent before reading
+  anything. The thread id came back in 0.8 s. Closing stdin ends the process
+  with exit code 0.
+- **A turn** arrives as `turn/started`, then per item `item/started`,
+  `item/agentMessage/delta` (for text) and `item/completed`, then
+  `thread/tokenUsage/updated` and `account/rateLimits/updated`, then
+  `turn/completed` with `status`.
+- **An approval** arrives as a server request. Asked to create a file, Codex
+  sent `item/started` for the command, then
+  `item/commandExecution/requestApproval` with the command, cwd and a reason.
+  The probe replied `{"decision": "decline"}`; Codex sent
+  `serverRequest/resolved`, completed the item with `status: "declined"` and
+  told the user it was refused. Nothing ran.
+- **Server request ids are JSON numbers** (the first was `0`). A reply must
+  carry the id back in its original type.
+- **The user's Codex hooks still run** (`hook/started`, `hook/completed`), so
+  hook-based status keeps working.
+- **Analytics are off by default** for the app-server
+  (`--analytics-default-enabled` turns them on; Sgian never passes it).
+
+The protocol's own schema comes from
+`codex app-server generate-json-schema --out <dir>`: 110 client requests, 10
+server requests and 88 notifications in 0.179.0. Sgian uses a small part.
+
+## Process and handshake
+
+The pane spawns `codex app-server` (stdio is the default transport) in the
+pane's cwd and keeps it for the life of the session, like the Claude and
+Droid backends (`per_turn_process: false`). The initial stdin is three
+lines:
+
+1. `initialize` with `clientInfo: { name: "sgian", title: "Sgian", version }`.
+2. the `initialized` notification.
+3. `thread/start`, or `thread/resume` when the pane has a saved session id.
+
+`clientInfo.name` becomes part of the user agent Codex sends to its
+provider. It names the client program and nothing about the person or the
+workspace.
+
+`thread/start` carries `cwd`, `model` (when the pane names one),
+`approvalPolicy` and `sandbox`. Threads are not ephemeral, so they resume.
+
+## Permission modes
+
+The effective mode names shown on a pane stay as they are; what changes is
+that the modes below the bypass one can now ask.
+
+| Pane mode | Sandbox | `approvalPolicy` | Effect |
+| --- | --- | --- | --- |
+| manual (default) | `read-only` | `on-request` | Reads freely; asks before anything that writes or leaves the sandbox. |
+| `plan` | `read-only` | `never` | Cannot write and cannot ask to. |
+| `acceptEdits` | `workspace-write`, writable root = cwd | `on-request` | Edits inside the checkout; asks to go beyond it. |
+| `auto`, `dontAsk` | `workspace-write`, writable root = cwd | `never` | As today: no questions, failures go back to the model. |
+| `bypassPermissions` and its aliases | `danger-full-access` | `never` | Only when the person chose it for the pane. Never a default. |
+
+The default stays read-only, as it is with `exec`. The gain is that a person
+can now approve one write at a time instead of switching the whole pane to
+`workspace-write`.
+
+## State
+
+The adapter table in `agent_stream.rs` is a set of pure functions
+(`encode_user_message(seq, text)`). The app-server needs three things they
+do not have:
+
+- the **thread id**, which is the session id `AgentShared` already keeps;
+- the **active turn id**, new in `AgentShared`, set on `turn/started` and
+  cleared on `turn/completed`;
+- a **request id counter**, which the existing `AGENT_INTERRUPT_SEQ` covers.
+
+So the encode functions take a small context (`session_id`, `turn_id`) and
+may refuse (no thread yet, no turn to interrupt). The other backends ignore
+it.
+
+## Sending a prompt
+
+`turn/start` with `threadId`, `input: [{ type: "text", text }]` and
+`clientUserMessageId` set to the client's `message_id`.
+
+The first prompt can arrive before `thread/start` has answered (the session
+is spawned by the same request that sends the prompt). It waits in the
+pane's queue, below, and is sent when the thread id arrives. If the
+handshake fails, it is sent through the fallback instead.
+
+## Steering and the prompt queue
+
+A prompt sent while a turn runs is no longer an error:
+
+- **Codex over the app-server:** `turn/steer` with `threadId`,
+  `expectedTurnId` and the input. If Codex refuses because the turn has just
+  ended, the prompt goes on the queue.
+- **Every other backend:** the prompt goes on the queue and is sent when the
+  reader sees `turn_complete`.
+
+The queue is per pane, in memory, bounded (8 prompts, each under the
+existing size cap) and visible: pane state lists the queued prompts, an
+event reports each change, and a client can remove one. It does not survive
+a daemon restart. An interrupt stops the turn and leaves the queue alone; a
+person who wants neither clears it.
+
+## Approvals
+
+Server requests map onto the existing `permission_request` /
+`permission_resolved` flow, so the clients' approval cards work unchanged.
+
+| Server request | Sgian |
+| --- | --- |
+| `item/commandExecution/requestApproval` | `permission_request`, `tool_name: "command_execution"`, input `{ command, cwd, reason }`. Reply `accept` or `decline`. |
+| `item/fileChange/requestApproval` | `permission_request`, `tool_name: "file_change"`, input from the `fileChange` item already announced, plus `reason` and `grantRoot`. Reply `accept` or `decline`. |
+| `item/permissions/requestApproval` | Declined, with a notice. Granting a wider permission profile is a larger choice than one action and needs its own card. |
+| `item/tool/requestUserInput` | Cancelled at once with a notice, as Droid's `ask_user` is today. Structured questions are later work. |
+| `mcpServer/elicitation/request` | Declined. |
+| `account/chatgptAuthTokens/refresh`, `attestation/generate` | JSON-RPC error. Sgian never handles tokens. |
+| `applyPatchApproval`, `execCommandApproval` (older shapes) | Declined. |
+| anything else | JSON-RPC error `-32601`, so Codex is never left waiting. |
+
+The request id is kept as the JSON value it arrived as and sent back
+unchanged. A timeout, a closed session or a dead process declines, as now.
+
+`acceptForSession` is not offered at first: approval in Sgian is per action.
+
+## Events
+
+| From Codex | Sgian event |
+| --- | --- |
+| `thread/started` | `session` with `session_id` and `model` |
+| `turn/started` | none; records the turn id |
+| `item/started` `agentMessage` | `message_start` |
+| `item/agentMessage/delta` | `text_delta` |
+| `item/completed` `agentMessage` | `message_complete` |
+| `item/started` / `item/completed` `commandExecution` | `tool_use` / `tool_result` (`declined` and non-zero exits are errors) |
+| `fileChange`, `mcpToolCall`, `webSearch` items | `tool_use` / `tool_result` under those names |
+| `item/*` `userMessage` | dropped; Sgian has already recorded the prompt |
+| `error` | `error`; not the end of the turn while `willRetry` is true |
+| `turn/completed` | `turn_complete`, `subtype` from `status` (`completed`, `interrupted`, `failed`) |
+| `thread/tokenUsage/updated` | context fill for the usage badge |
+| `account/rateLimits/updated` | the rate-limit window (`usedPercent`, `resetsAt`) for the usage badge |
+
+Reasoning items are not shown at first. Everything else (MCP startup,
+skills, hooks, account, remote control, realtime) is ignored.
+
+The last two rows give Codex usage tracking through the binary's own
+protocol. The credit balance in the same notification is not kept or shown.
+
+## Interrupt and resume
+
+- **Interrupt:** `turn/interrupt` with the thread and turn ids;
+  `turn/completed` with `status: "interrupted"` follows. If none arrives,
+  the existing kill escalation takes over.
+- **Resume:** `thread/resume` with the saved thread id in place of
+  `thread/start`. If Codex does not know the thread, the pane starts a new
+  one and says so.
+
+## Version pinning and fallback
+
+The app-server is marked experimental, so the pane judges by shape, not
+version number. The handshake must produce an `initialize` result with a
+`userAgent` and a `thread/start` result with `thread.id` within 10 seconds.
+If the binary has no `app-server`, exits early, or the handshake fails, the
+pane falls back to `codex exec` for that session and says why in an event.
+
+The Codex version from `userAgent` is recorded on the session. Each version
+checked gets a fixture of its message shapes in the tests, written by hand
+from the schema (real captures hold account details).
+
+## Opt-in first
+
+A config key `codex_transport` (`exec` | `app-server`) and
+`SGIAN_CODEX_TRANSPORT` choose the transport. The default stays `exec` until
+the app-server path has had real use, then flips. Consultation panes stay on
+`exec`: they are read-only and one-shot.
+
+## Not doing
+
+- Reading anything under `~/.codex` (auth, config) from Sgian.
+- `--analytics-default-enabled`.
+- The websocket and daemon transports (`--listen ws://`, `app-server daemon`)
+  and Codex remote control.
+- `thread/fork`, `review/start`, realtime and the plugin and filesystem
+  requests. Possible later, each on its own merits.
+
+## Build order
+
+1. The protocol module: handshake, encoders, event and request mapping, with
+   tests. No behaviour change.
+2. The long-lived backend behind `codex_transport`, with approvals,
+   interrupt, resume and the fallback.
+3. The prompt queue and steering, in the daemon, the wire contract and the
+   clients.
+4. Codex usage in the usage badge.
+5. The ACP client (Antigravity and the registry agents), in a note of its
+   own.
+
+## Still to verify
+
+- `turn/steer` against a live turn, including its answer when the turn has
+  ended.
+- The writable root under `workspace-write`. The module sends the pane's
+  cwd as the thread's `cwd` and no explicit root, on the understanding that
+  Codex makes the cwd writable in that mode. The `exec` path pins the root
+  explicitly; if the app-server needs the same, it goes in `sandboxPolicy`
+  on `turn/start`.
+- The decline shapes for `item/permissions/requestApproval` (an empty
+  grant) and `item/tool/requestUserInput` (no answers) come from the schema
+  and have not been seen live.
+- `thread/resume` after a daemon restart.
+- The app-server on Windows (it has sandbox setup requests of its own).
