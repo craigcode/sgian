@@ -2547,10 +2547,27 @@ fn non_zero_dim(n: u16) -> std::num::NonZeroU16 {
 #[derive(Default)]
 struct TitleSink {
     title: Option<String>,
-    /// OSC 7501 reports and OSC 133 prompt marks seen since the router last
-    /// took them (see `program_status`). Taken after every processed chunk;
-    /// capped so a flood inside one chunk cannot grow it without bound.
+    /// OSC 7501 reports, OSC 133 prompt marks and full resets seen since the
+    /// router last took them (see `program_status`). Taken after every
+    /// processed chunk; capped so a flood inside one chunk cannot grow it
+    /// without bound.
     program_events: Vec<program_status::ProgramEvent>,
+}
+
+impl TitleSink {
+    /// A full reset (`RIS`) removes every record, so the events before it no
+    /// longer matter, except probes, which still want their reply. Keeping
+    /// only those keeps the list bounded however many resets a chunk holds.
+    fn note_full_reset(&mut self) {
+        self.program_events.retain(|event| {
+            matches!(
+                event,
+                program_status::ProgramEvent::Report(program_status::ProgramReport::Probe)
+            )
+        });
+        self.program_events
+            .push(program_status::ProgramEvent::FullReset);
+    }
 }
 
 /// Program-status events kept per processed chunk; later ones are dropped.
@@ -2594,6 +2611,8 @@ impl vt100::Callbacks for TitleSink {
 struct PaneModel {
     parser: vt100::Parser<TitleSink>,
     revision: u64,
+    /// The last chunk ended in `ESC`, so a leading `c` completes a full reset.
+    pending_escape: bool,
 }
 
 impl PaneModel {
@@ -2606,6 +2625,7 @@ impl PaneModel {
                 TitleSink::default(),
             ),
             revision: 0,
+            pending_escape: false,
         }
     }
 
@@ -2618,8 +2638,29 @@ impl PaneModel {
     /// Feed raw PTY bytes into the parser and bump the revision once. vt100 is robust
     /// to binary, invalid UTF-8, NUL, and partial escape sequences, so this never
     /// panics on pathological output.
+    ///
+    /// vt100 performs a full reset (`ESC c`) itself and has no callback for it,
+    /// so the chunk is fed in pieces split just after each one, and the reset
+    /// is recorded between them: reports before it are cleared, reports after
+    /// it stand. vte treats `ESC` as the start of an escape in every state, so
+    /// the byte pair alone marks the reset, even inside an unfinished OSC.
     fn process(&mut self, bytes: &[u8]) {
-        self.parser.process(bytes);
+        let mut start = 0;
+        if self.pending_escape && bytes.first() == Some(&b'c') {
+            self.parser.process(&bytes[..1]);
+            self.parser.callbacks_mut().note_full_reset();
+            start = 1;
+        }
+        while let Some(offset) = bytes[start..].windows(2).position(|pair| pair == b"\x1bc") {
+            let end = start + offset + 2;
+            self.parser.process(&bytes[start..end]);
+            self.parser.callbacks_mut().note_full_reset();
+            start = end;
+        }
+        self.parser.process(&bytes[start..]);
+        if let Some(&last) = bytes.last() {
+            self.pending_escape = last == 0x1b;
+        }
         self.revision = self.revision.saturating_add(1);
     }
 
@@ -2647,6 +2688,7 @@ impl PaneModel {
             0,
             TitleSink::default(),
         );
+        self.pending_escape = false;
         self.revision = self.revision.saturating_add(1);
     }
 }

@@ -483,3 +483,85 @@ fn program_status_reaches_clients_with_each_new_message() {
     assert_eq!((attention, msg), (None, None));
     assert!(server.router.agent_state("pane-1").status.is_none());
 }
+
+#[test]
+fn program_status_a_full_reset_removes_every_record() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let server = DaemonServer::with_config(
+        dir.path().to_path_buf(),
+        dir.path().to_path_buf(),
+        Config::default(),
+    )
+    .expect("daemon server should start");
+    let router = &server.router;
+    router.ensure_model("pane-1", 80, 24);
+    let state = |router: &OutputRouter| {
+        let info = router.agent_state("pane-1");
+        (info.attention, info.status.map(|note| note.state))
+    };
+
+    // Done and error survive a prompt, but not a full reset.
+    router.feed_model("pane-1", &report("id=a:state=done"));
+    router.feed_model("pane-1", &report("id=b:state=error"));
+    assert_eq!(
+        state(router),
+        (Some(AgentAttention::Idle), Some("error".to_string()))
+    );
+    router.feed_model("pane-1", b"\x1bc");
+    assert_eq!(state(router), (None, None));
+
+    // Order inside one chunk counts: a report after the reset stands.
+    let mut chunk = report("state=blocked");
+    chunk.extend_from_slice(b"text\x1bc");
+    chunk.extend_from_slice(&report("state=working"));
+    router.feed_model("pane-1", &chunk);
+    assert_eq!(
+        state(router),
+        (Some(AgentAttention::Working), Some("working".to_string()))
+    );
+
+    // A reset split across two chunks still counts.
+    router.feed_model("pane-1", b"bye\x1b");
+    router.feed_model("pane-1", b"c$ ");
+    assert_eq!(state(router), (None, None));
+
+    // A soft reset (DECSTR) and look-alikes do not clear records.
+    router.feed_model("pane-1", &report("state=working"));
+    router.feed_model("pane-1", b"\x1b[!p\x1b(c\x1b[c");
+    assert_eq!(
+        state(router),
+        (Some(AgentAttention::Working), Some("working".to_string()))
+    );
+
+    // A probe before a reset in the same chunk still gets its reply.
+    let mut chunk = report("?");
+    chunk.extend_from_slice(b"\x1bc");
+    assert!(router.feed_model("pane-1", &chunk));
+    assert_eq!(state(router), (None, None));
+}
+
+#[test]
+fn program_status_many_resets_in_one_chunk_stay_bounded() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let server = DaemonServer::with_config(
+        dir.path().to_path_buf(),
+        dir.path().to_path_buf(),
+        Config::default(),
+    )
+    .expect("daemon server should start");
+    let router = &server.router;
+    router.ensure_model("pane-1", 80, 24);
+    let mut chunk = Vec::new();
+    for _ in 0..500 {
+        chunk.extend_from_slice(&report("state=working"));
+        chunk.extend_from_slice(b"\x1bc");
+    }
+    chunk.extend_from_slice(&report("state=blocked:kind=question"));
+    router.feed_model("pane-1", &chunk);
+    let info = router.agent_state("pane-1");
+    assert_eq!(info.attention, Some(AgentAttention::NeedsInput));
+    assert_eq!(
+        info.status.and_then(|note| note.kind).as_deref(),
+        Some("question")
+    );
+}

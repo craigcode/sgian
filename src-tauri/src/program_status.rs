@@ -112,6 +112,9 @@ pub(crate) enum ProgramEvent {
     Report(ProgramReport),
     /// OSC 133 `A`: a new shell prompt began.
     Prompt,
+    /// `ESC c` (RIS): a full reset removes every record. A soft reset
+    /// (`DECSTR`) does not.
+    FullReset,
 }
 
 /// Turn one OSC's parameters (split on `;` by the terminal parser) into an

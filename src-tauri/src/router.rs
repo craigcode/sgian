@@ -774,6 +774,7 @@ impl OutputRouter {
                 ProgramEvent::Report(ProgramReport::Probe) => probed = true,
                 ProgramEvent::Report(report) => entry.program.apply(report),
                 ProgramEvent::Prompt => entry.program.drop_transient(),
+                ProgramEvent::FullReset => entry.program.clear(),
             }
         }
         if entry.ended {
