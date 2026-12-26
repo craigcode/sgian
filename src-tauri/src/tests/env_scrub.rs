@@ -183,6 +183,7 @@ fn config_rejects_unknown_keys_but_accepts_full_round_trip() {
         agent_droid_bin: Some("/opt/factory/bin/droid".to_string()),
         agent_codex_bin: Some("/opt/openai/bin/codex".to_string()),
         agent_gemini_bin: Some("/opt/google/bin/gemini".to_string()),
+        agent_antigravity_bin: None,
         profiles: Vec::new(),
         remote_loopback_port: Some(0),
         machines: Vec::new(),

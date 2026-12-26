@@ -242,6 +242,8 @@ pub enum AgentBackendKind {
     Droid,
     Codex,
     Gemini,
+    /// Google Antigravity's `agy` CLI, the successor to Gemini CLI.
+    Antigravity,
 }
 
 impl AgentBackendKind {
@@ -251,6 +253,7 @@ impl AgentBackendKind {
             Self::Droid => "droid",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -260,6 +263,7 @@ impl AgentBackendKind {
             "droid" => Some(Self::Droid),
             "codex" => Some(Self::Codex),
             "gemini" => Some(Self::Gemini),
+            "antigravity" | "agy" => Some(Self::Antigravity),
             _ => None,
         }
     }
@@ -752,6 +756,10 @@ struct Config {
     /// PATH, with SGIAN_GEMINI_BIN as an operator-level escape hatch.
     #[serde(default)]
     agent_gemini_bin: Option<String>,
+    /// Override for the Google Antigravity CLI. Unset resolves `agy` through
+    /// PATH, with SGIAN_ANTIGRAVITY_BIN as an operator-level escape hatch.
+    #[serde(default)]
+    agent_antigravity_bin: Option<String>,
     /// Named shell/agent profiles selectable when creating a pane
     /// (ENHANCEMENTS §4). Empty by default; workspace overlays replace the
     /// global list when non-empty.
@@ -843,6 +851,7 @@ impl Config {
             agent_droid_bin: other.agent_droid_bin.or(self.agent_droid_bin),
             agent_codex_bin: other.agent_codex_bin.or(self.agent_codex_bin),
             agent_gemini_bin: other.agent_gemini_bin.or(self.agent_gemini_bin),
+            agent_antigravity_bin: other.agent_antigravity_bin.or(self.agent_antigravity_bin),
             // Absent-vs-empty cannot be distinguished on Vec; treat empty
             // overlay as inherit so a workspace file that omits `profiles`
             // keeps the global list.
@@ -974,6 +983,7 @@ impl Config {
             droid_bin: self.agent_droid_bin.clone(),
             codex_bin: self.agent_codex_bin.clone(),
             gemini_bin: self.agent_gemini_bin.clone(),
+            antigravity_bin: self.agent_antigravity_bin.clone(),
             permission_mode: self.agent_permission_mode_effective(),
         }
     }
@@ -1100,6 +1110,7 @@ impl Config {
             "agent_droid_bin": self.agent_droid_bin,
             "agent_codex_bin": self.agent_codex_bin,
             "agent_gemini_bin": self.agent_gemini_bin,
+            "agent_antigravity_bin": self.agent_antigravity_bin,
             "profiles": self.profiles,
             "remote_loopback_port": self.remote_loopback_port,
         })
@@ -1175,6 +1186,7 @@ impl Config {
             "agent_droid_bin": self.agent_droid_bin,
             "agent_codex_bin": self.agent_codex_bin,
             "agent_gemini_bin": self.agent_gemini_bin,
+            "agent_antigravity_bin": self.agent_antigravity_bin,
             "profiles": profiles,
             "remote_loopback_port": self.remote_loopback_port,
         })
@@ -1847,7 +1859,12 @@ enum DaemonRequest {
     /// only to file the reviewer pane under the asker's project.
     ConsultStart {
         holder: String,
+        /// One reviewer; empty when `reviewers` is used.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         reviewer: String,
+        /// Two or more reviewers asked the same question as one group.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reviewers: Vec<String>,
         question: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         paths: Vec<String>,
@@ -5649,11 +5666,14 @@ impl DaemonServer {
             DaemonRequest::ConsultStart {
                 holder,
                 reviewer,
+                reviewers,
                 question,
                 paths,
                 model,
                 pid,
-            } => self.handle_consult_start(&holder, &reviewer, &question, &paths, model, pid),
+            } => self.handle_consult_start(
+                &holder, &reviewer, &reviewers, &question, &paths, model, pid,
+            ),
             DaemonRequest::ConsultResult {
                 consult_id,
                 wait_ms,

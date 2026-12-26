@@ -170,7 +170,9 @@ Consultations (`docs/design/mcp-consult.md`) add three additive requests.
 `consult_agents` (`read`) returns `{reviewers: [{reviewer, available,
 enforcement?, reason?}], timeout_ms, max_running, answer_max_bytes}`;
 `enforcement` is `sandboxed` when an operating-system sandbox keeps the
-reviewer read-only (Codex) and `tool-restricted` when its CLI is started
+reviewer read-only (Codex), `deny-rules` when its CLI refuses every write,
+command, MCP call and network fetch by permission rule (Antigravity), and
+`tool-restricted` when its CLI is started
 without tools that write or run commands (Claude Code). `consult_start {holder, reviewer, question, paths?,
 model?, pid?}` (`write`; `holder` is bound to the credential like a lease
 holder) creates an agent pane whose `agent_specs` entry carries `consult:
@@ -179,6 +181,15 @@ enforcement, timeout_ms}` at once. A consult pane is spawned read-only
 whatever `agent_permission_mode` says, without the user's own CLI
 configuration, and with `SGIAN_CONSULT_DEPTH=1` in its environment; its
 `mode` in `agent_states` says so and it is never `unattended`.
+`consult_start` also takes `reviewers` (two or more distinct names) in
+place of `reviewer`, without `model`: every reviewer is asked the same
+question, and it returns `{group_id, consults: [{consult_id, pane_id,
+reviewer, enforcement} | {reviewer, state: "failed", error}], timeout_ms}`.
+Nothing is started unless every reviewer can review, is installed, and all
+fit under `consult_max_running`. `consult_result` given a `group_id` as
+`consult_id` returns `{group_id, state: "running" | "finished", running,
+consults: [...]}` with one result per reviewer, each carrying `group_id`;
+`consult.started` gains `group`.
 `consult_result {consult_id, wait_ms?}` (`read`) returns `{consult_id,
 pane_id, reviewer, enforcement, state, elapsed_ms, answer?, truncated?,
 error?}` with `state` one of `running`, `done`, `failed`, `cancelled`,
@@ -199,6 +210,11 @@ starts a daemon only for `sgian_consult`; with none running it answers
 `sgian_agents` itself, with the same fields `consult_agents` returns.
 `consult_agents` also returns `workspace`, the directory the daemon serves,
 so an agent can tell which workspace it is consulting in.
+An agent backend, wherever one is named (`agent_backend` on a profile, the
+backend of an agent pane's spec, a `reviewer`), may now be `antigravity`
+beside `claude`, `droid`, `codex` and `gemini`; a client that decodes the
+backend as a closed set must add it, since a consultation can put such a
+pane in any workspace's snapshot. Config gains `agent_antigravity_bin`.
 `sgian mcp install <claude|codex|antigravity> [--apply] [--no-skill]
 [--scope local|user|project]` and `sgian mcp skill` are local commands that
 make no daemon request: the first prints (and with `--apply` runs) the

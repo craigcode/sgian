@@ -1248,7 +1248,7 @@ export function createAppController({
   }
 
   function setNewAgentBackend(backend) {
-    if (!["claude", "droid", "codex", "gemini"].includes(backend)) return;
+    if (!["claude", "droid", "codex", "gemini", "antigravity"].includes(backend)) return;
     state.newAgentBackend = backend;
     notify();
   }

@@ -72,6 +72,7 @@ struct RootView: View {
                 Button("Factory Droid") { model.createAgent(backend: .droid) }
                 Button("Codex") { model.createAgent(backend: .codex) }
                 Button("Gemini") { model.createAgent(backend: .gemini) }
+                Button("Antigravity") { model.createAgent(backend: .antigravity) }
                 if !model.profiles.isEmpty {
                     Divider()
                     ForEach(model.profiles, id: \.prettyPrinted) { profile in

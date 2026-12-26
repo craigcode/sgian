@@ -379,6 +379,7 @@ public sealed partial class MainWindow : Window
             ("New Factory Droid agent", () => ViewModel.CreateAgentAsync("droid")),
             ("New Codex agent", () => ViewModel.CreateAgentAsync("codex")),
             ("New Gemini agent", () => ViewModel.CreateAgentAsync("gemini")),
+            ("New Antigravity agent", () => ViewModel.CreateAgentAsync("antigravity")),
             ("Zoom / Show all panes", () => { ViewModel.ToggleZoom(); return Task.CompletedTask; }),
             ("Reconnect", () => ViewModel.StartAsync()),
             ("Take keyboard for active pane", TakeLeaseAsync),

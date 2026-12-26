@@ -171,6 +171,7 @@ struct NativeCommandPalette: View {
             ("New Factory Droid agent", { model.createAgent(backend: .droid) }),
             ("New Codex agent", { model.createAgent(backend: .codex) }),
             ("New Gemini agent", { model.createAgent(backend: .gemini) }),
+            ("New Antigravity agent", { model.createAgent(backend: .antigravity) }),
             ("Zoom / Show all panes", { model.toggleZoom() }),
             ("Find in terminal", { model.showingSearch = true }),
             // After the palette's own sheet has gone: a window shows one at a time.
