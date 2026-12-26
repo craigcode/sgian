@@ -21,6 +21,7 @@ enum AgentBackend: String, Codable, CaseIterable, Identifiable, Sendable {
     case droid
     case codex
     case gemini
+    case antigravity
 
     var id: String { rawValue }
     var displayName: String { rawValue.capitalized }

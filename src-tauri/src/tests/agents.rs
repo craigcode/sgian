@@ -3291,6 +3291,7 @@ fn agent_spawn_plan_is_provider_and_model_aware() {
         droid_bin: Some("/opt/factory/bin/droid".to_string()),
         codex_bin: Some("/opt/openai/bin/codex".to_string()),
         gemini_bin: Some("/opt/google/bin/gemini".to_string()),
+        antigravity_bin: Some("/opt/google/bin/agy".to_string()),
         permission_mode: "manual".to_string(),
     };
 

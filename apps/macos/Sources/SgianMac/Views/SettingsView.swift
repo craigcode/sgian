@@ -51,6 +51,7 @@ struct SettingsView: View {
                         Text("Factory Droid").tag("droid")
                         Text("Codex").tag("codex")
                         Text("Gemini CLI").tag("gemini")
+                        Text("Antigravity").tag("antigravity")
                     }
                     TextField("Model (provider default when empty)", text: $defaultAgentModel)
                     Text("Agents use the provider CLI’s existing installation and login on this Mac.")
@@ -106,6 +107,7 @@ struct SettingsView: View {
                             Text("Factory Droid").tag("droid")
                             Text("Codex").tag("codex")
                             Text("Gemini CLI").tag("gemini")
+                            Text("Antigravity").tag("antigravity")
                         }
                         TextField("Model (optional)", text: $profileModel)
                     }

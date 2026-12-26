@@ -125,7 +125,16 @@ Windows client does not show worktrees, diffs or checkpoints yet.
   or MCP servers, and reports its enforcement as `tool-restricted`. The
   daemon denies any approval it asks for and stops its process when its one
   turn ends. A reviewer whose CLI is not signed in fails the consultation
-  with the CLI's own message. An Antigravity reviewer is a later step.
+  with the CLI's own message.
+- An Antigravity agent backend and reviewer (step 4). `antigravity` (short
+  name `agy`) is a fifth agent backend beside `gemini`, which still targets
+  the retired Gemini CLI: `agent new --backend antigravity`, the
+  `agent_antigravity_bin` config key and `SGIAN_ANTIGRAVITY_BIN`, and an
+  entry in each client's new-agent menu. As a reviewer it runs with
+  per-run settings that deny every write, command, MCP call and network
+  fetch, and reports its enforcement as `deny-rules`. It needs `agy` 1.5.8
+  or later. The prompt is passed to `agy` as an argument, so it shows in
+  the process list while a turn runs.
 - `sgian mcp install <claude|codex|antigravity>` (step 3). It prints the
   agent's own command that registers `sgian mcp` and changes nothing;
   `--apply` runs it and writes the `sgian-consult` skill into Claude Code's

@@ -1,8 +1,8 @@
 # `sgian mcp` and cross-provider consultation
 
-Status: steps 1 to 3 of the build order are built (2026-12-19): `sgian mcp`
-with the three tools, a Codex reviewer, a Claude Code reviewer, and
-`sgian mcp install` with the consult skill. The Antigravity reviewer is not. This note widens
+Status: steps 1 to 4 of the build order are built (2026-12-19): `sgian mcp`
+with the three tools, Codex, Claude Code and Antigravity reviewers, and
+`sgian mcp install` with the consult skill. This note widens
 Phase 4 of `ENHANCEMENTS.md` §7 (`sgian mcp`, pane control over MCP) with one
 more capability: an agent in one provider's interface asks an agent from
 another provider for an independent, read-only assessment, and the
@@ -83,14 +83,34 @@ ordinary agent pane:
     Ignoring the settings files also means the reviewer runs on the CLI's
     default model, not the one the user configured, unless the caller
     names a model.
-  - Antigravity: deny rules for writes, commands and MCP, with `--sandbox`.
-    Its headless mode defaults to `auto`, so the mode must always be set
-    explicitly. The current `Gemini` adapter targets Gemini CLI, which
-    stopped serving consumer Google logins on 2026-06-18; a consult reviewer
-    on a Google subscription needs an Antigravity adapter (`agy -p`, or the
-    ACP client from Phase 3).
+  - Antigravity: `agy --sandbox --settings <json>`, where the settings are
+    for that run only and never saved: `toolPermission` `request-review`
+    and deny rules for `write_file(*)`, `command(*)`, `mcp(*)`,
+    `execute_url(*)`, `download_url(*)` and `read_url(*)`. No `--mode` is
+    passed. What was tried on `agy` 1.6.1, on a machine whose saved
+    profile is "turbo" with saved command grants:
+    - `--mode plan` is an instruction to the model and removes no tool.
+    - `--sandbox` alone stopped nothing: a file write and `touch` succeeded
+      inside and outside the working directory.
+    - `toolPermission: strict` refuses reads too, and the run ends with no
+      answer.
+    - With the settings above, reading worked; the file-write tool, the
+      edit tool, a shell command that the saved grants allow, and a write
+      from a subagent were each refused as matching a deny rule.
 
-  `sgian_agents` reports `sandboxed` or `tool-restricted` per reviewer so
+    This is the CLI refusing each use of a tool it still offers, so the
+    model sees write tools and learns they are denied when it tries one.
+    Not covered: the person's plugins and hooks still load; reading files
+    outside the workspace follows the person's own setting; and with
+    commands denied the reviewer has no search tool, so it reads files by
+    path. `--settings` appears in the changelog from 1.5.8; an older `agy`
+    rejects the flag and the consultation fails at start.
+
+    The `Gemini` backend still targets Gemini CLI, which stopped serving
+    consumer Google logins on 2026-06-18, and cannot be a reviewer.
+
+  `sgian_agents` reports `sandboxed`, `tool-restricted` or `deny-rules` per
+  reviewer so
   the caller and the person reading the ledger know which they got. A
   consult pane never maps to `unattended`; a mode that would is refused.
 - **It is never left waiting for a person.** A reviewer that asks for
@@ -102,8 +122,9 @@ ordinary agent pane:
   CLI running with nothing to do.
 - **It cannot consult.** The reviewer starts with no user MCP
   configuration (`--strict-mcp-config` for Claude Code, `--ignore-user-config`
-  for Codex, an empty server list for Antigravity), so `sgian mcp` is not
-  among its tools. The adapters do not pass these today, which means an
+  for Codex), so `sgian mcp` is not among its tools. Antigravity has no
+  flag for that: its MCP servers stay configured and every MCP call is
+  refused by the `mcp(*)` deny rule. The adapters do not pass these today, which means an
   ordinary agent pane does inherit the user's servers; only consult panes
   change. As a second guard the daemon sets `SGIAN_CONSULT_DEPTH` in the
   reviewer's environment and `sgian mcp` refuses `sgian_consult` when it is
@@ -269,7 +290,22 @@ every reviewer.
    install, so moving or replacing the binary at another path needs a new
    install.
 4. An Antigravity reviewer, after the Phase 3 ACP client or a `agy -p`
-   adapter exists.
+   adapter exists. **Built** on an `agy -p` adapter: `antigravity` is a
+   fifth agent backend (`agent new --backend antigravity`, short name
+   `agy`), one process per turn, resumed with `--conversation`. `agy` does
+   not read a prompt from stdin, so the prompt is passed as the value of
+   `-p`; it is therefore visible to other users of the machine in the
+   process list while the turn runs, and a `.cmd` shim is refused because
+   a prompt cannot be passed safely through `cmd.exe`. A live consultation
+   returned the right answer and reported both its write and its command
+   as refused; the workspace was unchanged.
+
+   On terms: Antigravity's FAQ says calling the unmodified CLI as a tool
+   or subagent from another harness, and headless use, are permitted. A
+   reply on Google's developer forum (2026-09-25, not marked as staff)
+   says the opposite about an MCP server that wraps `agy -p`. The FAQ is
+   the official page; the disagreement is recorded here because the
+   stated consequence is suspension of Antigravity access.
 5. Parallel consultations from one call, if steps 1 to 3 show people asking
    two reviewers by hand.
 

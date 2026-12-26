@@ -1230,3 +1230,274 @@ fn a_failed_registration_writes_no_skill() {
     assert!(error.contains("nothing else was changed"), "{error}");
     assert!(!root.path().join("claude-home").exists());
 }
+
+// ---------- Antigravity reviewer (step 4) ----------
+
+#[test]
+fn antigravity_events_args_and_reviewer_settings() {
+    let adapter = AgentBackendKind::Antigravity.adapter();
+    assert_eq!(
+        AgentBackendKind::parse("agy"),
+        Some(AgentBackendKind::Antigravity)
+    );
+    assert_eq!(AgentBackendKind::Antigravity.as_str(), "antigravity");
+    assert!(adapter.per_turn_process);
+    assert_eq!(adapter.default_bin, "agy");
+
+    // Modes map to agy's flags; manual leaves the person's settings alone.
+    assert_eq!(
+        (adapter.spawn_args)("manual", None, None),
+        ["--output-format", "stream-json"]
+    );
+    assert_eq!(
+        (adapter.spawn_args)("plan", Some("gemini-3-pro"), Some("conv-1")),
+        [
+            "--output-format",
+            "stream-json",
+            "--mode",
+            "plan",
+            "--model",
+            "gemini-3-pro",
+            "--conversation",
+            "conv-1"
+        ]
+    );
+    assert!((adapter.spawn_args)("bypassPermissions", None, None)
+        .contains(&"--dangerously-skip-permissions".to_string()));
+    assert!(is_unattended_mode(Some((adapter
+        .effective_permission_mode)(
+        "bypassPermissions"
+    ))));
+    assert!(!is_unattended_mode(Some((adapter
+        .effective_permission_mode)(
+        "manual"
+    ))));
+    // The prompt rides on `-p=` so a leading dash is not read as a flag.
+    assert_eq!(
+        (adapter.prompt_arg.expect("prompt arg"))("--mode auto"),
+        "-p=--mode auto"
+    );
+
+    // A reviewer: read-only settings for this run, and no mode of its own.
+    assert_eq!(
+        consult_reviewer_enforcement(AgentBackendKind::Antigravity),
+        Ok("deny-rules")
+    );
+    assert_eq!(
+        consult_permission_mode(AgentBackendKind::Antigravity),
+        "manual"
+    );
+    let mut args = (adapter.spawn_args)("manual", None, None);
+    apply_consult_isolation(AgentBackendKind::Antigravity, &mut args);
+    assert_eq!(args[2..4], ["--sandbox", "--settings"]);
+    let settings: Value = serde_json::from_str(&args[4]).expect("settings are JSON");
+    assert_eq!(settings["toolPermission"], json!("request-review"));
+    let deny = settings["permissions"]["deny"].as_array().expect("deny");
+    for rule in [
+        "write_file(*)",
+        "command(*)",
+        "mcp(*)",
+        "execute_url(*)",
+        "download_url(*)",
+        "read_url(*)",
+    ] {
+        assert!(deny.contains(&json!(rule)), "missing deny rule {rule}");
+    }
+    assert!(settings["permissions"].get("allow").is_none());
+
+    // Events, as agy 1.6.1 writes them.
+    let norm = normalize_antigravity_agent_event;
+    assert_eq!(
+        norm(&json!({"event": "init", "conversation_id": "conv-9", "init": {"cwd": "/w"}})),
+        [json!({"kind": "session", "session_id": "conv-9"})]
+    );
+    let step = |fields: Value| {
+        let mut update = json!({"conversation_id": "conv-9"});
+        update
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        json!({"event": "step_update", "step_update": update})
+    };
+    assert!(norm(&step(
+        json!({"step_index": 0, "state": "DONE", "step_type": "user_input"})
+    ))
+    .is_empty());
+    assert_eq!(
+        norm(&step(json!({"step_index": 1, "state": "ACTIVE",
+            "step_type": "agent_response", "text_delta": "Hel"}))),
+        [json!({"kind": "text_delta", "text": "Hel"})]
+    );
+    assert_eq!(
+        norm(&step(json!({"step_index": 1, "state": "DONE",
+            "step_type": "agent_response", "text_delta": "lo"}))),
+        [
+            json!({"kind": "text_delta", "text": "lo"}),
+            json!({"kind": "message_complete"})
+        ]
+    );
+    assert_eq!(
+        norm(&step(
+            json!({"step_index": 2, "state": "ACTIVE", "step_type": "tool",
+            "tool_name": "read_file",
+            "tool_info": {"name": "read_file", "parameters": {"Path": "/w/a.rs"}}})
+        )),
+        [
+            json!({"kind": "tool_use", "id": "step-2", "name": "read_file",
+            "input": {"Path": "/w/a.rs"}})
+        ]
+    );
+    assert_eq!(
+        norm(&step(
+            json!({"step_index": 2, "state": "DONE", "step_type": "tool",
+            "tool_name": "read_file",
+            "tool_info": {"name": "read_file", "output": "2 lines"}})
+        )),
+        [
+            json!({"kind": "tool_result", "tool_use_id": "step-2", "content": "2 lines",
+            "is_error": false})
+        ]
+    );
+    assert_eq!(
+        norm(&step(
+            json!({"step_index": 3, "state": "ERROR", "step_type": "tool",
+            "tool_name": "write_file",
+            "tool_info": {"name": "write_file",
+                "error": {"type": "TOOL_ERROR", "message": "Permission denied"}}})
+        )),
+        [json!({"kind": "tool_result", "tool_use_id": "step-3",
+            "content": "Permission denied", "is_error": true})]
+    );
+    let done = norm(&json!({"event": "result", "result": {"status": "SUCCESS",
+        "response": "Hello", "duration_seconds": 1.5, "usage": {"total_tokens": 7}}}));
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["subtype"], json!("success"));
+    assert_eq!(done[0]["is_error"], json!(false));
+    assert_eq!(done[0]["duration_ms"], json!(1500));
+    assert!(done[0].get("result").is_none());
+    let failed = norm(&json!({"event": "result", "result": {"status": "ERROR",
+        "response": "", "error": "not signed in"}}));
+    assert_eq!(
+        failed[0],
+        json!({"kind": "error", "message": "not signed in"})
+    );
+    assert_eq!(failed[1]["subtype"], json!("error_during_execution"));
+    assert_eq!(failed[1]["result"], json!("not signed in"));
+
+    // Narration and answer arrive as separate steps: the last one is the answer.
+    let mut log = vec![json!({"kind": "user_message"})];
+    for raw in [
+        step(
+            json!({"step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Reading."}),
+        ),
+        step(
+            json!({"step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "\n"}),
+        ),
+        step(
+            json!({"step_index": 3, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "It is "}),
+        ),
+        step(
+            json!({"step_index": 3, "state": "DONE", "step_type": "agent_response", "text_delta": "wrong."}),
+        ),
+        json!({"event": "result", "result": {"status": "SUCCESS", "response": "Reading.\nIt is wrong."}}),
+    ] {
+        log.extend(norm(&raw));
+    }
+    let outcome = consult_outcome(&log);
+    assert_eq!(outcome.subtype.as_deref(), Some("success"));
+    assert_eq!(outcome.answer.as_deref(), Some("It is wrong."));
+}
+
+#[cfg(unix)]
+fn write_fake_agy(dir: &Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let log = dir.join("agy.log");
+    let bin = dir.join("fake-agy.sh");
+    fs::write(
+        &bin,
+        format!(
+            r#"#!/bin/sh
+stdin="$(cat)"
+for arg in "$@"; do printf 'ARG:%s\n' "$arg" >> "{log}"; done
+printf 'STDIN:[%s]|DEPTH:%s\n' "$stdin" "$SGIAN_CONSULT_DEPTH" >> "{log}"
+printf '{{"event":"init","conversation_id":"agy-conv-1","init":{{"cwd":"/w","permission_mode":"request-review"}}}}\n'
+printf '{{"event":"step_update","step_update":{{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Reading the code."}}}}\n'
+printf '{{"event":"step_update","step_update":{{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":""}}}}\n'
+printf '{{"event":"step_update","step_update":{{"step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"VERDICT: "}}}}\n'
+printf '{{"event":"step_update","step_update":{{"step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"off by one"}}}}\n'
+printf '{{"event":"result","result":{{"status":"SUCCESS","response":"Reading the code.VERDICT: off by one","duration_seconds":0.1}}}}\n'
+"#,
+            log = log.display()
+        ),
+    )
+    .expect("write fake agy");
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    (bin, log)
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_reviewer_runs_under_deny_rules_with_the_prompt_as_an_argument() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (agy_bin, agy_log) = write_fake_agy(dir.path());
+    // The workspace is configured for unattended agents; a reviewer must not
+    // inherit that.
+    let config = Config {
+        shell: Some("/bin/cat".to_string()),
+        agent_antigravity_bin: Some(agy_bin.display().to_string()),
+        agent_permission_mode: Some("bypassPermissions".to_string()),
+        ..Default::default()
+    };
+    let daemon = TestDaemon::spawn_with_cwd(config, dir.path().to_path_buf());
+    let client = daemon.client();
+
+    let agents: Value = client
+        .request(DaemonRequest::ConsultAgents)
+        .expect("consult agents");
+    let listed = agents["reviewers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["reviewer"] == json!("antigravity"))
+        .expect("antigravity listed");
+    assert_eq!(listed["available"], json!(true));
+    assert_eq!(listed["enforcement"], json!("deny-rules"));
+
+    let started: Value = client
+        .request(DaemonRequest::ConsultStart {
+            holder: "asker@test".to_string(),
+            // The short name is accepted and recorded as the full one.
+            reviewer: "agy".to_string(),
+            question: "-- is the loop bound right?".to_string(),
+            paths: vec![],
+            model: None,
+            pid: None,
+        })
+        .expect("start antigravity consult");
+    assert_eq!(started["reviewer"], json!("antigravity"));
+    assert_eq!(started["enforcement"], json!("deny-rules"));
+    let consult_id = started["consult_id"].as_str().unwrap().to_string();
+    let result = wait_consult(&client, &consult_id);
+    assert_eq!(result["state"], json!("done"), "{result}");
+    assert_eq!(result["answer"], json!("VERDICT: off by one"));
+
+    let invoked = fs::read_to_string(&agy_log).expect("agy log");
+    let args: Vec<&str> = invoked
+        .lines()
+        .filter_map(|line| line.strip_prefix("ARG:"))
+        .collect();
+    assert_eq!(
+        args[0..4],
+        ["--output-format", "stream-json", "--sandbox", "--settings"]
+    );
+    assert_eq!(args[4], CONSULT_ANTIGRAVITY_SETTINGS);
+    assert!(
+        !invoked.contains("--dangerously-skip-permissions") && !invoked.contains("ARG:--mode"),
+        "a reviewer inherited the workspace's permission mode: {invoked}"
+    );
+    // The prompt is one argument attached to -p (it spans lines), and stdin
+    // is empty.
+    assert!(invoked.contains("ARG:-p=You are asked"), "{invoked}");
+    assert!(invoked.contains("-- is the loop bound right?"), "{invoked}");
+    assert!(invoked.contains("STDIN:[]|DEPTH:1"), "{invoked}");
+}
