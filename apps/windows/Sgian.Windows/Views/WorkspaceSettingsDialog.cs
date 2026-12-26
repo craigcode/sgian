@@ -28,6 +28,13 @@ internal static class WorkspaceSettingsDialog
         screenReader.Toggled += (_, _) => model.ScreenReaderMode = screenReader.IsOn;
         panel.Children.Add(screenReader);
         panel.Children.Add(new TextBlock { Text = "Exposes each terminal's rows to Narrator and other assistive technology. Costs some performance on heavy output. A per-PC setting.", TextWrapping = TextWrapping.Wrap });
+        var notifyNeedsInput = new ToggleSwitch { Header = "Notify when an agent needs you", IsOn = model.NotifyNeedsInput, OnContent = "On", OffContent = "Off" };
+        notifyNeedsInput.Toggled += (_, _) => model.NotifyNeedsInput = notifyNeedsInput.IsOn;
+        panel.Children.Add(notifyNeedsInput);
+        var notifyFinished = new ToggleSwitch { Header = "Notify when an agent finishes", IsOn = model.NotifyFinished, OnContent = "On", OffContent = "Off" };
+        notifyFinished.Toggled += (_, _) => model.NotifyFinished = notifyFinished.IsOn;
+        panel.Children.Add(notifyFinished);
+        panel.Children.Add(new TextBlock { Text = "Windows notifications for panes you are not looking at. Turn them off for Sgian in Windows Settings to silence them everywhere. A per-PC setting.", TextWrapping = TextWrapping.Wrap });
         TextBox Field(string title, string key, bool multiline = false)
         {
             var box = new TextBox { Header = title, Text = config[key]?.GetValue<string>() ?? "", AcceptsReturn = multiline };

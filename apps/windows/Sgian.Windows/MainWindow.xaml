@@ -99,6 +99,19 @@
                                     <TextBlock Text="{Binding Subtitle, Mode=OneWay}" FontSize="11"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                TextTrimming="CharacterEllipsis" />
+                                    <!-- The program's own words (OSC 7501): plain text, never markup. -->
+                                    <TextBlock Text="{Binding StatusLine, Mode=OneWay}" FontSize="11"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextTrimming="CharacterEllipsis"
+                                               Visibility="{Binding QuietStatusVisibility, Mode=OneWay}"
+                                               ToolTipService.ToolTip="{Binding StatusLine, Mode=OneWay}"
+                                               AutomationProperties.AccessibilityView="Raw" />
+                                    <TextBlock Text="{Binding StatusLine, Mode=OneWay}" FontSize="11"
+                                               Foreground="{ThemeResource SystemFillColorCautionBrush}"
+                                               TextTrimming="CharacterEllipsis"
+                                               Visibility="{Binding LoudStatusVisibility, Mode=OneWay}"
+                                               ToolTipService.ToolTip="{Binding StatusLine, Mode=OneWay}"
+                                               AutomationProperties.AccessibilityView="Raw" />
                                 </StackPanel>
                             </Grid>
                         </DataTemplate>

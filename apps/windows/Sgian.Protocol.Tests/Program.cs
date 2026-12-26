@@ -34,6 +34,8 @@ var tests = new (string Name, Action Body)[]
     ("Agent permission mode", AgentPermissionMode),
     ("Project board model", ProjectBoardModel),
     ("Agent usage from the status line", AgentUsageModel),
+    ("A program's own status report", AgentStatusModel),
+    ("Agent notification rules", AgentNotificationRules),
     ("Workspace startup resolution", WorkspaceStartupResolution),
     ("Output warning sample", OutputWarningSample),
     ("Project notes on the board", ProjectNotesModel),
@@ -364,6 +366,82 @@ static void AgentUsageModel()
     Equal(true, AgentUsage.Apply(Json("""{"pane_id":"p1"}"""), table) is null);
     Equal("p1", AgentUsage.Apply(Json("""{"pane_id":"p1","usage":{"updated_at_ms":1}}"""), table));
     Equal(0, table.Count);
+}
+
+static void AgentStatusModel()
+{
+    var snapshot = JsonSerializer.Deserialize<WorkspaceSnapshot>("""
+        {"panes":[],"cwd":"C:\\w","agent_states":{
+          "p1":{"agent":"deploy","attention":"needs_input","status":{"state":"blocked","kind":"permission","msg":"Apply 3 changes?","title":"Deploy"}},
+          "p2":{"agent":"claude","attention":"working"},
+          "p3":{"agent":"x","attention":"idle","status":{"state":"exploded","msg":"no"}},
+          "p4":{"agent":"x","attention":"idle","status":{"state":"done","msg":42}}}}
+        """) ?? throw new Exception("snapshot did not deserialize");
+    var note = snapshot.AgentStates["p1"].Status ?? throw new Exception("p1 has no status");
+    Equal(new AgentStatusNote("blocked", "permission", "Apply 3 changes?", "Deploy"), note);
+    Equal("Deploy: Apply 3 changes?", note.Line);
+    Equal(true, note.IsLoud);
+    Equal(false, note.IsError);
+    // No report, an unknown state and a non-string field are all ignored or dropped.
+    Equal(true, snapshot.AgentStates["p2"].Status is null);
+    Equal(true, snapshot.AgentStates["p3"].Status is null);
+    Equal(new AgentStatusNote("done"), snapshot.AgentStates["p4"].Status);
+    Equal(true, snapshot.AgentStates["p4"].Status!.Line is null);
+    // Whichever of title and msg the program sent; blanks count as unsent.
+    Equal("Step 2", new AgentStatusNote("working", Msg: "Step 2", Title: "  ").Line);
+    Equal("Build", new AgentStatusNote("working", Title: "Build").Line);
+    // The live event carries the same object.
+    Equal(new AgentStatusNote("error", Msg: "Migration 12 failed"),
+        AgentStatusNote.Parse(Json("""{"state":"error","msg":"Migration 12 failed"}""")));
+    Equal(true, AgentStatusNote.Parse(Json("null")) is null);
+    Equal(true, AgentStatusNote.Parse(null) is null);
+}
+
+static void AgentNotificationRules()
+{
+    var calm = new AgentNotificationContext();
+    var blocked = new AgentStatusNote("blocked", "permission", "Apply 3 changes?", "Deploy");
+    var asks = AgentNotificationPolicy.Message("working", "needs_input", "term-1", "deploy", null, blocked, calm)
+        ?? throw new Exception("blocked did not notify");
+    Equal(AgentNotificationKind.NeedsInput, asks.Kind);
+    Equal("term-1 (deploy) asks permission", asks.Title);
+    Equal("Deploy: Apply 3 changes?", asks.Body);
+    Equal("term-1 (deploy) has a question",
+        AgentNotificationPolicy.Message(null, "needs_input", "term-1", "deploy", null, blocked with { Kind = "question" }, calm)!.Title);
+    Equal("term-1 (deploy) needs you to sign in",
+        AgentNotificationPolicy.Message(null, "needs_input", "term-1", "deploy", null, blocked with { Kind = "auth" }, calm)!.Title);
+    // Without a program's report, a chat pane names the tool.
+    var tool = AgentNotificationPolicy.Message("working", "needs_input", "agent-1", "claude", "Bash", null, calm)!;
+    Equal("agent-1 (claude) needs you", tool.Title);
+    Equal("Wants to use Bash. Approve or deny it in the pane.", tool.Body);
+    Equal("Waiting for your input.", AgentNotificationPolicy.Message("idle", "needs_input", "term-1", null, null, null, calm)!.Body);
+    Equal("term-1 needs you", AgentNotificationPolicy.Message("idle", "needs_input", "term-1", null, null, null, calm)!.Title);
+
+    var finished = AgentNotificationPolicy.Message("working", "idle", "term-1", "claude", null, null, calm)!;
+    Equal(AgentNotificationKind.Finished, finished.Kind);
+    Equal("term-1 (claude) finished", finished.Title);
+    Equal("The agent's turn is done.", finished.Body);
+    var failed = AgentNotificationPolicy.Message("working", "idle", "term-1", "deploy", null, new AgentStatusNote("error", Msg: "Migration 12 failed"), calm)!;
+    Equal("term-1 (deploy) failed", failed.Title);
+    Equal("Migration 12 failed", failed.Body);
+    Equal("Shipped", AgentNotificationPolicy.Message("working", "idle", "term-1", "deploy", null, new AgentStatusNote("done", Msg: "Shipped"), calm)!.Body);
+
+    // Not news: no change, idle from anything but working, the person looking,
+    // the pane gone, or the setting off.
+    Equal(true, AgentNotificationPolicy.Message("working", "working", "t", null, null, null, calm) is null);
+    Equal(true, AgentNotificationPolicy.Message(null, "idle", "t", null, null, null, calm) is null);
+    Equal(true, AgentNotificationPolicy.Message("needs_input", "working", "t", null, null, null, calm) is null);
+    Equal(true, AgentNotificationPolicy.Message("working", "needs_input", "t", null, null, blocked, calm with { Looking = true }) is null);
+    Equal(true, AgentNotificationPolicy.Message("working", "idle", "t", null, null, null, calm with { Exited = true }) is null);
+    Equal(true, AgentNotificationPolicy.Message("working", "needs_input", "t", null, null, blocked, calm with { NotifyNeedsInput = false }) is null);
+    Equal(true, AgentNotificationPolicy.Message("working", "idle", "t", null, null, null, calm with { NotifyFinished = false }) is null);
+
+    // One group per workspace and kind, short enough for Windows' 64-character limit.
+    var group = AgentNotificationPolicy.Group(@"C:\work\app", AgentNotificationKind.NeedsInput);
+    Equal(true, group.StartsWith("needs_input-", StringComparison.Ordinal) && group.Length <= 64);
+    Equal(group, AgentNotificationPolicy.Group(@"C:\work\app", AgentNotificationKind.NeedsInput));
+    Equal(false, group == AgentNotificationPolicy.Group(@"C:\work\other", AgentNotificationKind.NeedsInput));
+    Equal(true, group.EndsWith(AgentNotificationPolicy.WorkspaceKey(@"C:\work\app"), StringComparison.Ordinal));
 }
 
 static void WorkspaceDefaults()
