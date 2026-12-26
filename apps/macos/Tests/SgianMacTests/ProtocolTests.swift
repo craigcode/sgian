@@ -420,6 +420,9 @@ func daemonRoundTrip() async throws {
     #expect(usage.fiveHour == RateLimitWindow(usedPercentage: 23, resetsAt: 1000000))
     #expect(usage.summary(now: 1000000 - 4200) == "Opus · 40% context · 5h 23% ↻ 1h10m · 7d 41%")
     #expect(usage.summary(now: 3000000) == "Opus · 40% context · 5h 23% · 7d 41%")
+    // The narrow form leads with the numbers, so a cut-off loses the model.
+    #expect(usage.compactSummary(now: 3000000) == "40% context · 5h 23% · 7d 41% · Opus")
+    #expect(AgentUsage(model: "gpt-long-model-name", updatedAtMs: 1).compactSummary() == "gpt-long-model-name")
     #expect(usage.isHot == false)
     #expect(snapshot.agentUsage["p2"] == nil, "an empty reading is not a usage")
     #expect(AgentUsage.formatReset(100 + 90 * 60, now: 100) == " ↻ 1h30m")

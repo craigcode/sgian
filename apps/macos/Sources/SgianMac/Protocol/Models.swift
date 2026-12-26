@@ -405,12 +405,25 @@ struct AgentUsage: Codable, Equatable, Sendable {
     /// "Opus · 40% context · 5h 23% ↻ 1h10m · 7d 41%": the same line the
     /// daemon's `ctl agent` prints, so every surface agrees.
     func summary(now: UInt64 = UInt64(Date().timeIntervalSince1970)) -> String {
-        var parts: [String] = []
+        var parts = readings(now: now)
+        if let model { parts.insert(model, at: 0) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// The same line with the numbers first and the model last, for a narrow
+    /// place that cuts the end off: a long model name must not hide a limit.
+    func compactSummary(now: UInt64 = UInt64(Date().timeIntervalSince1970)) -> String {
+        var parts = readings(now: now)
         if let model { parts.append(model) }
+        return parts.joined(separator: " · ")
+    }
+
+    private func readings(now: UInt64) -> [String] {
+        var parts: [String] = []
         if let contextUsedPercentage { parts.append("\(contextUsedPercentage)% context") }
         if let fiveHour { parts.append("5h \(fiveHour.usedPercentage)%" + Self.formatReset(fiveHour.resetsAt, now: now)) }
         if let sevenDay { parts.append("7d \(sevenDay.usedPercentage)%" + Self.formatReset(sevenDay.resetsAt, now: now)) }
-        return parts.joined(separator: " · ")
+        return parts
     }
 
     /// Context fill or the tightest rate-limit window is at or past 80%.
