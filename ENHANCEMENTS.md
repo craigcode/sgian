@@ -432,9 +432,8 @@ source beside hooks and screen classification.
   clients and their notifications. Windows toasts, with the same rules as
   macOS (built 2026-12-24; CI compiles and tests them, but no one has seen
   them on a Windows machine yet). `progress` reaches every client as a bar
-  under the pane.
-- Open: a full reset (`RIS`) does not clear records yet; the Tauri Linux
-  client gets the text and bar through the web UI.
+  under the pane. A full reset (`RIS`) clears a pane's records.
+- Open: the Tauri Linux client gets the text and bar through the web UI.
 
 **Phase 3: structured backends.** Codex app-server in place of one
 `codex exec` per turn (steering, approvals, resume), with schemas pinned to
