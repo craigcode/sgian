@@ -93,6 +93,9 @@ public sealed class PaneViewModel : ObservableObject
                 Raise(nameof(StatusLine));
                 Raise(nameof(QuietStatusVisibility));
                 Raise(nameof(LoudStatusVisibility));
+                Raise(nameof(StatusProgress));
+                Raise(nameof(StatusProgressText));
+                Raise(nameof(ProgressVisibility));
                 Raise(nameof(AccessibleSummary));
             }
         }
@@ -107,6 +110,12 @@ public sealed class PaneViewModel : ObservableObject
         StatusLine is not null && StatusNote?.IsLoud != true ? Visibility.Visible : Visibility.Collapsed;
     public Visibility LoudStatusVisibility =>
         StatusLine is not null && StatusNote?.IsLoud == true ? Visibility.Visible : Visibility.Collapsed;
+
+    /// <summary>How far along the program says it is (0 to 100); 0 when it sent no percentage.</summary>
+    public double StatusProgress => StatusNote?.Progress ?? 0;
+    public string? StatusProgressText => StatusNote?.ProgressText;
+    public Visibility ProgressVisibility =>
+        StatusNote?.Progress is not null ? Visibility.Visible : Visibility.Collapsed;
 
     /// <summary>The agent's observed permission mode, or null when unknown.</summary>
     public string? Mode
@@ -282,6 +291,10 @@ public sealed class PaneViewModel : ObservableObject
             if (StatusLine is not null)
             {
                 parts.Add(StatusLine);
+            }
+            if (StatusProgressText is not null)
+            {
+                parts.Add(StatusProgressText);
             }
             if (Mode is not null)
             {

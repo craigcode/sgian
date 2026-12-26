@@ -784,4 +784,20 @@ describe("normalizeAgentStatus / agentStatusLine", () => {
     expect(agentStateEquals(a, b)).toBe(false);
     expect(agentStateEquals(a, { ...a })).toBe(true);
   });
+
+  it("keeps progress only as an integer from 0 to 100 with working or blocked", () => {
+    expect(normalizeAgentStatus({ state: "working", progress: 40 })).toEqual({ state: "working", progress: 40 });
+    expect(normalizeAgentStatus({ state: "blocked", progress: 0 })).toEqual({ state: "blocked", progress: 0 });
+    for (const progress of [101, -1, 4.5, "40", null]) {
+      expect(normalizeAgentStatus({ state: "working", progress })).toEqual({ state: "working" });
+    }
+    expect(normalizeAgentStatus({ state: "done", progress: 50 })).toEqual({ state: "done" });
+  });
+
+  it("counts new progress as a change", () => {
+    const a = normalizeAgentState({ agent: "b", attention: "working", status: { state: "working", progress: 10 } });
+    const b = normalizeAgentState({ agent: "b", attention: "working", status: { state: "working", progress: 20 } });
+    expect(agentStateEquals(a, b)).toBe(false);
+  });
 });
+

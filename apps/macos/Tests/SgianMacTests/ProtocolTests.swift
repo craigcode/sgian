@@ -556,3 +556,26 @@ func daemonRoundTrip() async throws {
     #expect(AgentStatusNote(json: try JSONDecoder().decode(JSONValue.self, from: Data(#"{"msg":"x"}"#.utf8))) == nil)
     #expect(AgentStatusNote(state: "done").line == nil)
 }
+
+@Test func programProgressIsAWholePercentWhileBusy() throws {
+    func event(_ status: String) throws -> AgentStatusNote? {
+        var states: [String: AgentPaneInfo] = [:]
+        let text = #"{"event":"agent_state","pane_id":"p1","agent":"build","attention":"working","status":"# + status + "}"
+        let sent = try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
+        #expect(AgentPaneInfo.apply(event: sent, to: &states))
+        return states["p1"]?.status
+    }
+    #expect(try event(#"{"state":"working","progress":40}"#)?.progress == 40)
+    #expect(try event(#"{"state":"working","progress":40}"#)?.progressText == "40%")
+    #expect(try event(#"{"state":"blocked","progress":0}"#)?.progress == 0)
+    for bad in ["101", "-1", "4.5", "\"40\"", "null"] {
+        #expect(try event(#"{"state":"working","progress":"# + bad + "}")?.progress == nil)
+    }
+    #expect(try event(#"{"state":"done","progress":50}"#)?.progress == nil)
+    // A bad value in the bootstrap map is dropped, not fatal.
+    let boot = try JSONDecoder().decode(AgentPaneInfo.self, from: Data(#"{"agent":"build","attention":"working","status":{"state":"working","msg":"Linking","progress":4.5}}"#.utf8))
+    #expect(boot.status?.line == "Linking")
+    #expect(boot.status?.progress == nil)
+    let good = try JSONDecoder().decode(AgentPaneInfo.self, from: Data(#"{"agent":"build","attention":"working","status":{"state":"working","progress":75}}"#.utf8))
+    #expect(good.status?.progress == 75)
+}

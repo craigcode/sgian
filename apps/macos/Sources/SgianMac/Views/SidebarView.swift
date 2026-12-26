@@ -220,6 +220,9 @@ enum SidebarAccessibility {
         if let line = status?.line {
             parts.append(line)
         }
+        if let percent = status?.progressText {
+            parts.append(percent)
+        }
         if unattended {
             parts.append("Agent runs tools without approval")
         }
@@ -408,6 +411,15 @@ private struct PaneRow: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .help(line)
+                }
+                if let progress = status?.progress {
+                    // How far along the program says it is (OSC 7501).
+                    ProgressView(value: Double(progress), total: 100)
+                        .progressViewStyle(.linear)
+                        .controlSize(.mini)
+                        .frame(maxWidth: 120)
+                        .help("\(progress)%")
+                        .accessibilityHidden(true)
                 }
                 if let usage {
                     Text(usage.summary())

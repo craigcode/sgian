@@ -53,22 +53,49 @@ struct AgentStatusNote: Codable, Equatable, Sendable {
     var kind: String?
     var msg: String?
     var title: String?
+    /// 0 to 100; only with `working` or `blocked`. Nil means busy with no
+    /// percentage to report.
+    var progress: Int?
 
-    init(state: String, kind: String? = nil, msg: String? = nil, title: String? = nil) {
+    init(state: String, kind: String? = nil, msg: String? = nil, title: String? = nil, progress: Int? = nil) {
         self.state = state
         self.kind = kind
         self.msg = msg
         self.title = title
+        self.progress = Self.validProgress(progress, state: state)
     }
 
     init?(json: JSONValue?) {
         guard let state = json?["state"]?.stringValue, !state.isEmpty else { return nil }
+        let number = json?["progress"]?.numberValue
         self.init(
             state: state,
             kind: json?["kind"]?.stringValue,
             msg: json?["msg"]?.stringValue,
-            title: json?["title"]?.stringValue
+            title: json?["title"]?.stringValue,
+            progress: number.flatMap { $0 == $0.rounded() && abs($0) <= 1000 ? Int($0) : nil }
         )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case state, kind, msg, title, progress
+    }
+
+    /// A bad `progress` is dropped rather than failing the whole snapshot.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            state: try container.decode(String.self, forKey: .state),
+            kind: try container.decodeIfPresent(String.self, forKey: .kind),
+            msg: try container.decodeIfPresent(String.self, forKey: .msg),
+            title: try container.decodeIfPresent(String.self, forKey: .title),
+            progress: (try? container.decodeIfPresent(Int.self, forKey: .progress)) ?? nil
+        )
+    }
+
+    private static func validProgress(_ value: Int?, state: String) -> Int? {
+        guard let value, (0...100).contains(value), state == "working" || state == "blocked" else { return nil }
+        return value
     }
 
     /// One line for a sidebar row or a notification: "title: msg", or
@@ -77,6 +104,9 @@ struct AgentStatusNote: Codable, Equatable, Sendable {
         let parts = [title, msg].compactMap { $0?.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         return parts.isEmpty ? nil : parts.joined(separator: ": ")
     }
+
+    /// "40%" when the program reported progress.
+    var progressText: String? { progress.map { "\($0)%" } }
 
     var isError: Bool { state == "error" }
 }

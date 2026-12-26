@@ -48,21 +48,42 @@ function agentAttentionLabel(info) {
   const attention = info.attention ?? "idle";
   const mode = info.unattended ? ` · ${info.mode} (unattended)` : info.mode ? ` · ${info.mode}` : "";
   const line = agentStatusLine(info.status);
-  const said = line ? ` · ${line}` : "";
+  const percent = progressText(info.status);
+  const said = (line ? ` · ${line}` : "") + (percent ? ` · ${percent}` : "");
   if (attention === "needs_input") return `${info.agent} · needs input${mode}${said}`;
   if (attention === "working") return `${info.agent} · working${mode}${said}`;
   return `${info.agent}${mode}${said}`;
 }
 
-// What the program in the pane says about itself (OSC 7501), as plain text.
+function progressText(status) {
+  return Number.isInteger(status?.progress) ? `${status.progress}%` : null;
+}
+
+// What the program in the pane says about itself (OSC 7501), as plain text,
+// with a bar when it reports how far along it is.
 function AgentStatusText({ info }) {
   const line = agentStatusLine(info?.status);
-  if (!line) return null;
+  const progress = info?.status?.progress;
+  const hasProgress = Number.isInteger(progress);
+  if (!line && !hasProgress) return null;
   const loud = info.attention === "needs_input" || info.status.state === "error";
   return (
-    <span className={`agent-status${loud ? " agent-status-loud" : ""}`} title={line}>
-      {line}
-    </span>
+    <>
+      {hasProgress && (
+        <progress
+          className="agent-progress"
+          max={100}
+          value={progress}
+          title={`${progress}%`}
+          aria-label={line ? `${line}: ${progress}%` : `${info.agent}: ${progress}%`}
+        />
+      )}
+      {line && (
+        <span className={`agent-status${loud ? " agent-status-loud" : ""}`} title={line}>
+          {line}
+        </span>
+      )}
+    </>
   );
 }
 
@@ -76,7 +97,8 @@ function AgentBadge({ info }) {
         ? `${info.agent} is working`
         : info.agent;
   const line = agentStatusLine(info.status);
-  const said = line ? `${base}: ${line}` : base;
+  const percent = progressText(info.status);
+  const said = [line ? `${base}: ${line}` : base, percent].filter(Boolean).join(" · ");
   const title = info.unattended
     ? `${said} · ${info.mode}: tools run without your approval`
     : said;

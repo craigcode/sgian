@@ -395,6 +395,16 @@ static void AgentStatusModel()
         AgentStatusNote.Parse(Json("""{"state":"error","msg":"Migration 12 failed"}""")));
     Equal(true, AgentStatusNote.Parse(Json("null")) is null);
     Equal(true, AgentStatusNote.Parse(null) is null);
+    // Progress: a whole percent from 0 to 100, only while working or blocked.
+    Equal(40, AgentStatusNote.Parse(Json("""{"state":"working","progress":40}"""))!.Progress);
+    Equal("40%", AgentStatusNote.Parse(Json("""{"state":"working","progress":40}"""))!.ProgressText);
+    Equal(0, AgentStatusNote.Parse(Json("""{"state":"blocked","progress":0}"""))!.Progress);
+    foreach (var bad in new[] { "101", "-1", "4.5", "\"40\"", "null" })
+    {
+        Equal(true, AgentStatusNote.Parse(Json($$"""{"state":"working","progress":{{bad}}}"""))!.Progress is null);
+    }
+    Equal(true, AgentStatusNote.Parse(Json("""{"state":"done","progress":50}"""))!.Progress is null);
+    Equal(true, AgentStatusNote.Parse(Json("""{"state":"working","msg":"x"}"""))!.ProgressText is null);
 }
 
 static void AgentNotificationRules()

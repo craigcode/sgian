@@ -86,6 +86,9 @@ pub(crate) struct ProgramRecord {
     pub(crate) app: Option<String>,
     pub(crate) msg: Option<String>,
     pub(crate) title: Option<String>,
+    /// 0 to 100; only kept with `working` or `blocked`. Absent means the
+    /// program is busy with no percentage to report.
+    pub(crate) progress: Option<u8>,
     touched: u64,
 }
 
@@ -173,6 +176,14 @@ pub(crate) fn parse_report(body: &[&[u8]]) -> Option<ProgramReport> {
         .filter(|_| state == ProgramState::Blocked)
         .filter(|kind| matches!(**kind, "permission" | "question" | "auth"))
         .map(|kind| kind.to_string());
+    // Anything but an integer from 0 to 100 is treated as absent, and the rest
+    // of the report still stands.
+    let progress = pairs
+        .get("progress")
+        .filter(|_| state.is_transient())
+        .filter(|raw| (1..=3).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|raw| raw.parse::<u8>().ok())
+        .filter(|value| *value <= 100);
     Some(ProgramReport::Set {
         id,
         record: ProgramRecord {
@@ -181,6 +192,7 @@ pub(crate) fn parse_report(body: &[&[u8]]) -> Option<ProgramReport> {
             app,
             msg,
             title,
+            progress,
             touched: 0,
         },
     })
@@ -304,6 +316,7 @@ impl ProgramRecords {
                 kind: record.kind.clone(),
                 msg: record.msg.clone(),
                 title: record.title.clone(),
+                progress: record.progress,
             })
     }
 

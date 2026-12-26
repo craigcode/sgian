@@ -2014,6 +2014,33 @@ h3.md-heading {
   color: var(--amber);
 }
 
+/* How far along the program says it is (OSC 7501 `progress`). */
+.agent-progress {
+  flex: 0 0 auto;
+  width: 48px;
+  height: 4px;
+  appearance: none;
+  border: none;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.agent-progress::-webkit-progress-bar {
+  background: var(--border);
+  border-radius: 2px;
+}
+
+.agent-progress::-webkit-progress-value {
+  background: var(--blue);
+  border-radius: 2px;
+}
+
+.agent-progress::-moz-progress-bar {
+  background: var(--blue);
+  border-radius: 2px;
+}
+
 /* Usage from Claude Code's status line: context fill and the tightest
    rate-limit window; amber once either passes 80%. */
 .usage-badge {

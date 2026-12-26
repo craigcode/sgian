@@ -103,14 +103,25 @@ const AGENT_STATUS_STATES = new Set(["idle", "working", "done", "blocked", "erro
 
 /**
  * Normalize the `status` a program reported about itself (OSC 7501):
- * `{ state, kind?, msg?, title? }`, or null when absent or malformed. The
- * text is the program's own: render it as text, never as markup.
+ * `{ state, kind?, msg?, title?, progress? }`, or null when absent or
+ * malformed. The text is the program's own: render it as text, never as
+ * markup. `progress` (an integer 0–100) is kept only with `working` or
+ * `blocked`; absent means busy with no percentage.
  */
 export function normalizeAgentStatus(status) {
   if (!status || !AGENT_STATUS_STATES.has(status.state)) return null;
   const normalized = { state: status.state };
   for (const key of ["kind", "msg", "title"]) {
     if (typeof status[key] === "string" && status[key]) normalized[key] = status[key];
+  }
+  const progress = status.progress;
+  if (
+    (status.state === "working" || status.state === "blocked") &&
+    Number.isInteger(progress) &&
+    progress >= 0 &&
+    progress <= 100
+  ) {
+    normalized.progress = progress;
   }
   return normalized;
 }
@@ -150,7 +161,8 @@ export function agentStateEquals(a, b) {
     Boolean(a.unattended) === Boolean(b.unattended) &&
     (a.status?.state ?? null) === (b.status?.state ?? null) &&
     (a.status?.kind ?? null) === (b.status?.kind ?? null) &&
-    agentStatusLine(a.status) === agentStatusLine(b.status)
+    agentStatusLine(a.status) === agentStatusLine(b.status) &&
+    (a.status?.progress ?? null) === (b.status?.progress ?? null)
   );
 }
 
