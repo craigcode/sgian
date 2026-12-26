@@ -185,6 +185,7 @@ fn start_consult(client: &DaemonClient, question: &str) -> Result<Value, String>
     client.request(DaemonRequest::ConsultStart {
         holder: "asker@test".to_string(),
         reviewer: "codex".to_string(),
+        reviewers: vec![],
         question: question.to_string(),
         paths: vec!["src/lib.rs".to_string()],
         model: None,
@@ -354,6 +355,7 @@ fn consultation_runs_a_read_only_reviewer_and_ledgers_start_and_finish() {
         let refused: Result<Value, String> = client.request(DaemonRequest::ConsultStart {
             holder: "asker@test".to_string(),
             reviewer: reviewer.to_string(),
+            reviewers: vec![],
             question: question.to_string(),
             paths,
             model: None,
@@ -453,6 +455,7 @@ fn consultation_needs_write_scope_and_binds_the_asker_to_the_credential() {
     let consult_as = |holder: &str| DaemonRequest::ConsultStart {
         holder: holder.to_string(),
         reviewer: "codex".to_string(),
+        reviewers: vec![],
         question: "q".to_string(),
         paths: vec![],
         model: None,
@@ -490,6 +493,7 @@ fn start_claude_consult(client: &DaemonClient, question: &str) -> Value {
         .request(DaemonRequest::ConsultStart {
             holder: "asker@test".to_string(),
             reviewer: "claude".to_string(),
+            reviewers: vec![],
             question: question.to_string(),
             paths: vec![],
             model: None,
@@ -702,6 +706,13 @@ impl McpBackend for RecordingBackend {
     }
 
     fn consult(&self, args: ConsultArgs) -> Result<Value, String> {
+        if !args.reviewers.is_empty() {
+            self.calls.borrow_mut().push(format!(
+                "consult-group {:?} {:?}",
+                args.reviewers, args.question
+            ));
+            return Ok(json!({ "group_id": "g-1" }));
+        }
         self.calls.borrow_mut().push(format!(
             "consult {} {:?} {:?} {:?}",
             args.reviewer, args.question, args.paths, args.model
@@ -1004,6 +1015,7 @@ fn install_dirs(root: &Path) -> McpInstallDirs {
     McpInstallDirs {
         claude: root.join("claude-home"),
         codex: root.join("codex-home"),
+        antigravity: root.join("agy-home"),
     }
 }
 
@@ -1072,11 +1084,16 @@ fn install_plans_use_each_agents_own_command_and_skill_folder() {
     );
     assert!(mcp_install_plan(McpClient::Codex, "codex", exe, &dirs, Some("user"), true).is_err());
 
-    // Antigravity gets the server but no skill file: its personal skill
-    // folder is not one Sgian knows.
     let agy = mcp_install_plan(McpClient::Antigravity, "agy", exe, &dirs, None, true).expect("agy");
     assert_eq!(agy.args, codex.args);
-    assert_eq!(agy.skill_path, None);
+    assert_eq!(
+        agy.skill_path.as_deref(),
+        Some(
+            root.path()
+                .join("agy-home/skills/sgian-consult/SKILL.md")
+                .as_path()
+        )
+    );
 
     // No plan pre-approves a tool or touches a permission setting.
     for plan in [&claude, &codex, &agy] {
@@ -1468,6 +1485,7 @@ fn antigravity_reviewer_runs_under_deny_rules_with_the_prompt_as_an_argument() {
             holder: "asker@test".to_string(),
             // The short name is accepted and recorded as the full one.
             reviewer: "agy".to_string(),
+            reviewers: vec![],
             question: "-- is the loop bound right?".to_string(),
             paths: vec![],
             model: None,
@@ -1500,4 +1518,173 @@ fn antigravity_reviewer_runs_under_deny_rules_with_the_prompt_as_an_argument() {
     assert!(invoked.contains("ARG:-p=You are asked"), "{invoked}");
     assert!(invoked.contains("-- is the loop bound right?"), "{invoked}");
     assert!(invoked.contains("STDIN:[]|DEPTH:1"), "{invoked}");
+}
+
+// ---------- Several reviewers from one call (step 5) ----------
+
+#[test]
+fn mcp_consult_takes_one_reviewer_or_several_never_both() {
+    let backend = RecordingBackend::default();
+    let call = |args: Value| mcp_call_tool(&backend, "sgian_consult", &args, false);
+    assert_eq!(
+        call(json!({"reviewers": ["codex", "claude"], "question": "ok?"})).expect("group"),
+        json!({ "group_id": "g-1" })
+    );
+    assert!(
+        call(json!({"reviewer": "codex", "reviewers": ["claude", "agy"], "question": "q"}))
+            .expect_err("both")
+            .contains("not both")
+    );
+    assert!(call(json!({"question": "q"}))
+        .expect_err("neither")
+        .contains("'reviewer' (a string) or 'reviewers' is required"));
+    assert!(call(json!({"reviewers": "codex", "question": "q"})).is_err());
+    assert!(call(json!({"reviewers": ["codex", 3], "question": "q"})).is_err());
+    assert_eq!(
+        *backend.calls.borrow(),
+        [r#"consult-group ["codex", "claude"] "ok?""#]
+    );
+    // The schema no longer requires 'reviewer', and offers 'reviewers'.
+    let tools = crate::mcp::mcp_tools();
+    let consult = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "sgian_consult")
+        .unwrap();
+    assert_eq!(consult["inputSchema"]["required"], json!(["question"]));
+    assert_eq!(
+        consult["inputSchema"]["properties"]["reviewers"]["minItems"],
+        json!(2)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn several_reviewers_are_started_together_and_read_as_a_group() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (codex_bin, codex_log) = write_fake_codex(dir.path());
+    let (agy_bin, agy_log) = write_fake_agy(dir.path());
+    let config = Config {
+        shell: Some("/bin/cat".to_string()),
+        agent_codex_bin: Some(codex_bin.display().to_string()),
+        agent_antigravity_bin: Some(agy_bin.display().to_string()),
+        // Claude Code is not installed in this workspace.
+        agent_claude_bin: Some(dir.path().join("no-claude").display().to_string()),
+        consult_max_running: Some(2),
+        ..Default::default()
+    };
+    let daemon = TestDaemon::spawn_with_cwd(config, dir.path().to_path_buf());
+    let client = daemon.client();
+    let start =
+        |reviewer: &str, reviewers: &[&str], model: Option<&str>| -> Result<Value, String> {
+            client.request(DaemonRequest::ConsultStart {
+                holder: "asker@test".to_string(),
+                reviewer: reviewer.to_string(),
+                reviewers: reviewers.iter().map(|name| name.to_string()).collect(),
+                question: "Is the retry loop bounded?".to_string(),
+                paths: vec![],
+                model: model.map(str::to_string),
+                pid: None,
+            })
+        };
+    let pane_count = || -> usize {
+        let snapshot: Value = client
+            .request(DaemonRequest::BootstrapWorkspace)
+            .expect("bootstrap");
+        snapshot["snapshot"]["panes"]
+            .as_array()
+            .or_else(|| snapshot["panes"].as_array())
+            .map(Vec::len)
+            .unwrap_or(0)
+    };
+    let before = pane_count();
+
+    // Refused before anything is started.
+    for (reviewer, reviewers, model, needle) in [
+        ("codex", &["codex", "agy"][..], None, "not both"),
+        ("", &["codex"][..], None, "at least two"),
+        ("", &["codex", "codex"][..], None, "listed twice"),
+        ("", &["codex", "agy", "claude"][..], None, "at most 2"),
+        (
+            "",
+            &["codex", "agy"][..],
+            Some("gpt-x"),
+            "'model' cannot be set",
+        ),
+        ("", &["codex", "gemini"][..], None, "cannot review"),
+        ("", &["codex", "claude"][..], None, "'claude' cannot review"),
+    ] {
+        let error = start(reviewer, reviewers, model).expect_err(needle);
+        assert!(error.contains(needle), "{needle}: {error}");
+    }
+    assert_eq!(pane_count(), before, "a refused group left a pane behind");
+    assert!(!codex_log.exists() && !agy_log.exists());
+
+    let group = start("", &["codex", "agy"], None).expect("start group");
+    let group_id = group["group_id"].as_str().expect("group id").to_string();
+    assert!(group_id.starts_with("g-"));
+    let consults = group["consults"].as_array().expect("consults");
+    assert_eq!(consults.len(), 2);
+    assert_eq!(consults[0]["reviewer"], json!("codex"));
+    assert_eq!(consults[0]["enforcement"], json!("sandboxed"));
+    assert_eq!(consults[1]["reviewer"], json!("antigravity"));
+    assert_eq!(consults[1]["enforcement"], json!("deny-rules"));
+    assert_ne!(consults[0]["pane_id"], consults[1]["pane_id"]);
+
+    // The group fills the limit: nothing else starts until it is done.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let result = loop {
+        let result: Value = client
+            .request(DaemonRequest::ConsultResult {
+                consult_id: group_id.clone(),
+                wait_ms: Some(2_000),
+            })
+            .expect("group result");
+        if result["state"] == json!("finished") {
+            break result;
+        }
+        assert!(Instant::now() < deadline, "group never finished: {result}");
+    };
+    assert_eq!(result["group_id"], json!(group_id));
+    assert_eq!(result["running"], json!(0));
+    let answers = result["consults"].as_array().expect("consults");
+    assert_eq!(answers[0]["state"], json!("done"));
+    assert_eq!(answers[0]["answer"], json!("VERDICT: looks correct"));
+    assert_eq!(answers[0]["group_id"], json!(group_id));
+    assert_eq!(answers[1]["state"], json!("done"));
+    assert_eq!(answers[1]["answer"], json!("VERDICT: off by one"));
+
+    // One member is still readable on its own, and both got the same prompt
+    // with nothing of the other's in it.
+    let single = wait_consult(&client, consults[0]["consult_id"].as_str().unwrap());
+    assert_eq!(single["answer"], json!("VERDICT: looks correct"));
+    let agy_seen = fs::read_to_string(&agy_log).expect("agy log");
+    assert!(agy_seen.contains("Is the retry loop bounded?"));
+    assert!(!agy_seen.contains("looks correct"));
+
+    // Each pane's ledger names the group.
+    for consult in consults {
+        let records = consult_ledger(&client, consult["pane_id"].as_str().unwrap());
+        let begun = records
+            .iter()
+            .find(|record| record["type"] == json!("consult.started"))
+            .expect("consult.started");
+        assert_eq!(begun["payload"]["group"], json!(group_id));
+        assert_eq!(
+            begun["payload"]["question_hash"],
+            consult_ledger(&client, consults[0]["pane_id"].as_str().unwrap())
+                .iter()
+                .find(|record| record["type"] == json!("consult.started"))
+                .unwrap()["payload"]["question_hash"]
+        );
+    }
+
+    let unknown: Result<Value, String> = client.request(DaemonRequest::ConsultResult {
+        consult_id: "g-0000".to_string(),
+        wait_ms: None,
+    });
+    assert!(unknown
+        .expect_err("unknown group")
+        .contains("unknown consultation group"));
 }

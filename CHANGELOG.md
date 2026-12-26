@@ -135,10 +135,17 @@ Windows client does not show worktrees, diffs or checkpoints yet.
   fetch, and reports its enforcement as `deny-rules`. It needs `agy` 1.5.8
   or later. The prompt is passed to `agy` as an argument, so it shows in
   the process list while a turn runs.
+- Several reviewers from one call (step 5). `sgian_consult` takes
+  `reviewers` in place of `reviewer` and returns a `group_id`;
+  `sgian_consult_result` with that id returns every reviewer's answer side
+  by side once all have finished. Each reviewer gets the same question and
+  none sees another's answer; nothing is merged or ranked. A group starts
+  only if every reviewer is installed and all fit under
+  `consult_max_running`.
 - `sgian mcp install <claude|codex|antigravity>` (step 3). It prints the
   agent's own command that registers `sgian mcp` and changes nothing;
-  `--apply` runs it and writes the `sgian-consult` skill into Claude Code's
-  or Codex's skill folder. The skill tells the asking agent when a second
+  `--apply` runs it and writes the `sgian-consult` skill into Claude Code's,
+  Codex's or Antigravity's personal skill folder. The skill tells the asking agent when a second
   opinion is worth it, how to ask without leading the reviewer, and to
   settle disagreements by checking, not by vote. The install approves no
   tool and edits no agent's settings itself. `sgian mcp skill` prints the

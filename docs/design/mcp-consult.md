@@ -1,8 +1,9 @@
 # `sgian mcp` and cross-provider consultation
 
-Status: steps 1 to 4 of the build order are built (2026-12-19): `sgian mcp`
-with the three tools, Codex, Claude Code and Antigravity reviewers, and
-`sgian mcp install` with the consult skill. This note widens
+Status: all five steps of the build order are built (2026-12-19): `sgian
+mcp` with the three tools, Codex, Claude Code and Antigravity reviewers,
+`sgian mcp install` with the consult skill, and several reviewers from one
+call. This note widens
 Phase 4 of `ENHANCEMENTS.md` §7 (`sgian mcp`, pane control over MCP) with one
 more capability: an agent in one provider's interface asks an agent from
 another provider for an independent, read-only assessment, and the
@@ -45,7 +46,10 @@ under the caller's credential and scope (`identity.rs::request_scope`).
 
 Three, not twelve. Council, cross-check, debate and red team are prompts
 and fan-out over the same primitive, and belong in a skill or plugin per
-agent, not in the daemon.
+agent, not in the daemon. Step 5 moved one piece of that into the daemon:
+starting several reviewers at once, because only the daemon can check them
+all and the running limit before any starts. Everything done with the
+answers is still the asker's.
 
 | Tool | Scope | Effect |
 |---|---|---|
@@ -268,16 +272,14 @@ every reviewer.
    registration command (`claude mcp add --scope user`, `codex mcp add`,
    `agy mcp add`) and where the skill would go, and changes nothing.
    `--apply` runs that command and then writes the skill to
-   `$CLAUDE_CONFIG_DIR/skills` or `$CODEX_HOME/skills`. What it leaves
-   alone, on purpose:
+   `$CLAUDE_CONFIG_DIR/skills`, `$CODEX_HOME/skills` or, for Antigravity,
+   `~/.gemini/config/skills`. What it leaves alone, on purpose:
    - It never edits an agent's configuration file itself; the agent's CLI
      does that.
    - It approves no tool. Whether the agent asks before a consultation is
      the agent's setting, and stays the person's to change.
    - It replaces only a skill file it wrote (a marker line says so) and
      refuses to overwrite one a person wrote under the same name.
-   - It writes no skill for Antigravity, whose personal skill folder is not
-     one this was checked against; the server is still registered.
    - If the registration command fails, no skill is written.
 
    Applied with the real CLIs (Claude Code 2.1.281, Codex 0.179.0,
@@ -285,6 +287,61 @@ every reviewer.
    accepted the command and recorded the server. Not checked: that each
    agent then picks the skill up from that folder in a real session, and
    an install into a person's real configuration.
+
+   Installed into a person's real configuration (2026-12-20) from a
+   release build at `~/.local/bin/sgian`, for Codex, Claude Code and
+   Antigravity, then run headless in a scratch repository whose `add()`
+   subtracts. Each run asked the same question; every reviewer answered
+   correctly, the repository was unchanged, no reviewer process was left
+   and `ledger --verify` passed where it was run (the two runs with
+   Antigravity).
+
+   | Asking | Reviewer | Label | Answer in |
+   | --- | --- | --- | --- |
+   | Claude Code 2.1.281 (`claude -p`) | Codex 0.179.0 | `sandboxed` | 9 s |
+   | Antigravity 1.6.1 (`agy -p`) | Codex 0.179.0 | `sandboxed` | 8 s |
+   | Claude Code 2.1.281 (`claude -p`) | Antigravity 1.6.1 | `deny-rules` | 17 s |
+
+   What the runs showed:
+   - Claude Code picked the skill up from `~/.claude/skills` and loaded it
+     unprompted. Its questions were fuller and neutrally worded;
+     Antigravity, with no skill, found the tools from their descriptions
+     and asked a one-line question.
+   - Claude Code asks before every sgian tool. Headless, with nothing
+     allowed, it refused `sgian_agents` and `sgian_consult` and no daemon
+     started; the runs above allowed the three tools with `--allowedTools`.
+   - Antigravity runs `sgian_agents` without asking and asks before
+     `sgian_consult`; headless, it denied the consultation. The run above
+     allowed the three tools with `--settings`, which lasts one session.
+     Because the listing is not held, Antigravity started a daemon in the
+     project folder before a person had approved anything. Fixed in
+     step 1: the listing no longer starts a daemon ("Identity and
+     installation"). Rerun with the installed binary rebuilt: headless
+     Antigravity in a fresh folder still called `sgian_agents` unasked,
+     got the five reviewers back in 0.04 s, and `sgian ctl daemons`
+     showed no daemon running and no entry for the folder.
+   - The Antigravity reviewer reported that shell commands were refused by
+     a permission rule, so it could not list files or read git history.
+
+   Not checked: either agent's interactive approval prompt, and skill
+   pickup in Codex's CLI (the desktop app run in step 2 covers the app).
+
+   After those runs the skill was placed by hand in
+   `~/.gemini/config/skills/sgian-consult`, the personal skill folder
+   Antigravity 1.6.1 names in its own migration text, and a new headless
+   session listed it with its description without reading the file. The
+   install now writes it there. Antigravity's documentation was not
+   consulted for that path, and no environment variable is known to move
+   it, so the install always uses the home directory.
+
+   The same consultation run again from Antigravity with the
+   installer-written skill (2026-12-20, Codex reviewer, `sandboxed`,
+   correct in 11 seconds, ledger verified): Antigravity read the skill
+   file as its first step without being told to, from a prompt that did
+   not name the tools. Its question now asked the reviewer to cite file
+   and line and to say what it could not check, where the run without the
+   skill asked one bare line, and it reported its own reading of the file
+   separately from the reviewer's answer.
 
    The registered command is the absolute path of the binary that ran the
    install, so moving or replacing the binary at another path needs a new
@@ -307,7 +364,32 @@ every reviewer.
    the official page; the disagreement is recorded here because the
    stated consequence is suspension of Antigravity access.
 5. Parallel consultations from one call, if steps 1 to 3 show people asking
-   two reviewers by hand.
+   two reviewers by hand. **Built** on request, without that evidence:
+   nobody has used steps 1 to 3 yet, so whether people ask two reviewers
+   is still unknown.
+
+   `sgian_consult` takes `reviewers` (two or more, each once) in place of
+   `reviewer` and returns a `group_id` with one consultation per reviewer;
+   `sgian_consult_result` takes the `group_id` and returns every
+   reviewer's result, with `state` `finished` once none is running. There
+   is still no fourth tool. What a group does and does not do:
+   - Every reviewer is checked (known, able to review, installed) and room
+     for all of them under `consult_max_running` is needed before any pane
+     is created, so a group is not left half-started by a foreseeable
+     failure. A reviewer that fails as it starts is reported as failed and
+     the others carry on.
+   - Each reviewer gets the same prompt, built once, and none is shown
+     another's answer. There is no second round.
+   - The answers come back side by side. The daemon does not merge, rank
+     or vote; reconciling them stays with the asker, as "Not in scope"
+     says.
+   - `model` is refused with `reviewers`, since a model name belongs to one
+     provider.
+   - Each pane's `consult.started` record carries the `group`. A group is
+     as durable as its consultations: in memory, gone after a restart.
+
+   A live group of Codex and Antigravity answered the same question in 14
+   seconds, the slower reviewer's time, not the sum.
 
 Each step ends with something usable; step 1 alone gives Claude Code a
 sandboxed Codex reviewer with a receipt.

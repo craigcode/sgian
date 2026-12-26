@@ -1,6 +1,6 @@
 ---
 name: sgian-consult
-description: Get an independent second opinion from a coding agent made by a different provider, through the Sgian MCP tools (sgian_agents, sgian_consult, sgian_consult_result). Use when the user asks you to consult, cross-check, double-check with or get a review from another model or agent (Codex, Claude), or to have two agents look at something independently, and before you rely on a conclusion that is costly to get wrong and that you cannot settle by running a test.
+description: Get an independent second opinion from a coding agent made by a different provider, through the Sgian MCP tools (sgian_agents, sgian_consult, sgian_consult_result). Use when the user asks you to consult, cross-check, double-check with or get a review from another model or agent (Codex, Claude, Antigravity), or to have two agents look at something independently, and before you rely on a conclusion that is costly to get wrong and that you cannot settle by running a test.
 ---
 
 # Consulting another agent through Sgian
@@ -13,7 +13,7 @@ A consultation spends the user's own plan with the other provider and takes minu
 
 ## How to ask
 
-1. Call `sgian_agents`. Pick a reviewer that is `available` and comes from a different provider than you: a second opinion from your own model family shares your blind spots. Note its `enforcement`: `sandboxed` means an operating-system sandbox keeps it from writing; `tool-restricted` means its CLI was started without write tools.
+1. Call `sgian_agents`. Pick a reviewer that is `available` and comes from a different provider than you: a second opinion from your own model family shares your blind spots. Note its `enforcement`: `sandboxed` means an operating-system sandbox keeps it from writing; `tool-restricted` means its CLI was started without write tools; `deny-rules` means its CLI refuses every write and command by rule.
 2. Call `sgian_consult` with the reviewer, a question, and the `paths` to start from. The reviewer sees only what you pass. It has none of your conversation.
 3. Call `sgian_consult_result` with the `consult_id` and `wait_ms` of 45000. While `state` is `running`, call it again. It ends as `done`, `failed`, `cancelled` or `timed_out`.
 
@@ -29,7 +29,7 @@ The value of the answer is that it was reached without yours. So:
 
 ## Asking more than one reviewer
 
-When the user wants several opinions, start one consultation per reviewer with the same question, then collect the results. Do not show one reviewer another's answer on the first round. At most three run at once.
+When the user wants several opinions, call `sgian_consult` once with `reviewers` (two or more names) in place of `reviewer`. Every reviewer gets the same question and none sees another's answer. It returns a `group_id`; pass that to `sgian_consult_result` as the `consult_id` and call again until `state` is `finished`. You get each reviewer's answer side by side: nothing is merged or ranked for you. At most three run at once, and `model` cannot be set for a group.
 
 ## What to do with the answer
 

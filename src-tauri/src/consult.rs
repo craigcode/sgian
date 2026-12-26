@@ -84,6 +84,8 @@ pub(crate) struct ConsultRecord {
     pub(crate) answer: Option<String>,
     pub(crate) truncated: bool,
     pub(crate) error: Option<String>,
+    /// Set when this consultation was started with others by one request.
+    pub(crate) group: Option<String>,
 }
 
 impl ConsultRecord {
@@ -105,6 +107,9 @@ impl ConsultRecord {
         if let Some(error) = &self.error {
             out["error"] = json!(error);
         }
+        if let Some(group) = &self.group {
+            out["group_id"] = json!(group);
+        }
         out
     }
 }
@@ -117,6 +122,19 @@ pub(crate) struct ConsultStore {
 }
 
 impl ConsultStore {
+    /// A group's consultations, in the order they were started.
+    fn group_members(&self, group: &str) -> Vec<String> {
+        self.order
+            .iter()
+            .filter(|id| {
+                self.records
+                    .get(*id)
+                    .is_some_and(|record| record.group.as_deref() == Some(group))
+            })
+            .cloned()
+            .collect()
+    }
+
     fn running(&self) -> Vec<String> {
         self.order
             .iter()
@@ -373,6 +391,16 @@ fn new_consult_id() -> Result<String, String> {
     Ok(format!("c-{}", hex_encode(&bytes)))
 }
 
+/// A group's id; the prefix is how `consult_result` tells it from a
+/// consultation's.
+const CONSULT_GROUP_PREFIX: &str = "g-";
+
+fn new_consult_group_id() -> Result<String, String> {
+    let mut bytes = [0u8; 8];
+    fill_secure_random(&mut bytes)?;
+    Ok(format!("{CONSULT_GROUP_PREFIX}{}", hex_encode(&bytes)))
+}
+
 /// What `sgian_agents` answers: each reviewer, whether its CLI is installed
 /// and how it is kept read-only, and the limits. It needs a configuration
 /// and a folder, not a running daemon, so `sgian mcp` can answer it for a
@@ -468,20 +496,52 @@ impl DaemonServer {
         Ok(consult_agents_listing(&self.effective_config(), &self.cwd))
     }
 
+    /// Start one consultation (`reviewer`) or several with the same question
+    /// (`reviewers`). Several are all-or-nothing up to the point of starting:
+    /// every reviewer is checked, and room for all of them is needed, before
+    /// any pane is created. Each reviewer gets the same prompt and none sees
+    /// another's answer.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_consult_start(
         &self,
         holder: &str,
         reviewer: &str,
+        reviewers: &[String],
         question: &str,
         paths: &[String],
         model: Option<String>,
         pid: Option<u32>,
     ) -> Result<Value, String> {
         let asker = validate_holder(holder)?;
-        let backend = AgentBackendKind::parse(reviewer)
-            .ok_or_else(|| format!("unknown reviewer '{reviewer}'"))?;
-        let enforcement = consult_reviewer_enforcement(backend)
-            .map_err(|reason| format!("'{reviewer}' cannot review: {reason}"))?;
+        let grouped = !reviewers.is_empty();
+        if grouped && !reviewer.is_empty() {
+            return Err("pass either 'reviewer' or 'reviewers', not both".to_string());
+        }
+        let names: Vec<&str> = if grouped {
+            reviewers.iter().map(String::as_str).collect()
+        } else {
+            vec![reviewer]
+        };
+        let config = self.effective_config();
+        let timeout = config.consult_timeout();
+        let max_running = config.consult_max_running();
+        if grouped {
+            if names.len() < 2 {
+                return Err("'reviewers' needs at least two; use 'reviewer' for one".to_string());
+            }
+            if names.len() > max_running {
+                return Err(format!(
+                    "{} reviewers asked for, at most {max_running} consultations may run at once",
+                    names.len()
+                ));
+            }
+            if model.is_some() {
+                return Err(
+                    "'model' cannot be set with 'reviewers': a model name belongs to one provider"
+                        .to_string(),
+                );
+            }
+        }
         if question.trim().is_empty() {
             return Err("the question cannot be empty".to_string());
         }
@@ -491,12 +551,29 @@ impl DaemonServer {
             ));
         }
         validate_consult_paths(paths)?;
-        let mut spec = AgentPaneSpec::normalized(Some(backend), model)?;
-        spec.consult = true;
+        let agent_config = config.agent_config();
+        let mut planned: Vec<(AgentBackendKind, &'static str, AgentPaneSpec)> = Vec::new();
+        for name in &names {
+            let backend = AgentBackendKind::parse(name)
+                .ok_or_else(|| format!("unknown reviewer '{name}'"))?;
+            let enforcement = consult_reviewer_enforcement(backend)
+                .map_err(|reason| format!("'{name}' cannot review: {reason}"))?;
+            if planned.iter().any(|(other, _, _)| *other == backend) {
+                return Err(format!(
+                    "'{}' is listed twice; each reviewer is asked once",
+                    backend.as_str()
+                ));
+            }
+            if grouped {
+                // One missing CLI must not leave the others running alone.
+                consult_reviewer_installed(&agent_config, backend, &self.cwd)
+                    .map_err(|reason| format!("'{name}' cannot review: {reason}"))?;
+            }
+            let mut spec = AgentPaneSpec::normalized(Some(backend), model.clone())?;
+            spec.consult = true;
+            planned.push((backend, enforcement, spec));
+        }
 
-        let config = self.effective_config();
-        let timeout = config.consult_timeout();
-        let max_running = config.consult_max_running();
         let _gate = self
             .consult_start_gate
             .lock()
@@ -504,16 +581,82 @@ impl DaemonServer {
         // A reviewer that has just finished frees its slot before the count.
         self.reap_consults();
         let running = self.lock_consults()?.running().len();
-        if running >= max_running {
-            return Err(format!(
-                "consultation limit reached ({running} running, at most {max_running}); \
-                 wait for one to finish"
-            ));
+        if running + planned.len() > max_running {
+            return Err(if grouped {
+                format!(
+                    "consultation limit reached ({running} running, {} asked for, at most \
+                     {max_running}); wait for one to finish",
+                    planned.len()
+                )
+            } else {
+                format!(
+                    "consultation limit reached ({running} running, at most {max_running}); \
+                     wait for one to finish"
+                )
+            });
         }
 
+        let group = if grouped {
+            Some(new_consult_group_id()?)
+        } else {
+            None
+        };
+        let prompt = consult_prompt(question, paths);
+        let question_hash = notes::note_hash(question.as_bytes());
+        let mut started = Vec::new();
+        for (backend, enforcement, spec) in planned {
+            let one = self.start_one_consult(
+                &asker,
+                backend,
+                enforcement,
+                spec,
+                &prompt,
+                &question_hash,
+                paths,
+                pid,
+                timeout,
+                group.as_deref(),
+            );
+            match (one, grouped) {
+                (Ok(entry), _) => started.push(entry),
+                (Err(error), false) => return Err(error),
+                // The others were asked the same question and still answer.
+                (Err(error), true) => started.push(json!({
+                    "reviewer": backend.as_str(),
+                    "state": ConsultState::Failed.as_str(),
+                    "error": error,
+                })),
+            }
+        }
+        match group {
+            None => started
+                .pop()
+                .ok_or_else(|| "no consultation was started".to_string()),
+            Some(group) => Ok(json!({
+                "group_id": group,
+                "consults": started,
+                "timeout_ms": timeout.as_millis() as u64,
+            })),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_one_consult(
+        &self,
+        asker: &str,
+        backend: AgentBackendKind,
+        enforcement: &'static str,
+        spec: AgentPaneSpec,
+        prompt: &str,
+        question_hash: &str,
+        paths: &[String],
+        pid: Option<u32>,
+        timeout: Duration,
+        group: Option<&str>,
+    ) -> Result<Value, String> {
         let id = new_consult_id()?;
         let pane = self.handle_create_agent_pane(
-            Some(format!("consult: {reviewer}")),
+            Some(format!("consult: {}", backend.as_str())),
             spec.clone(),
             // A reviewer reads the workspace itself, not a worktree.
             None,
@@ -526,36 +669,34 @@ impl DaemonServer {
         if let Some(pid) = pid {
             self.file_consult_under_asker_project(&pane_id, pid);
         }
-        self.ledger_record(
-            &pane_id,
-            "consult.started",
-            json!({
-                "consult": id,
-                "asker": asker,
-                "reviewer": backend.as_str(),
-                "enforcement": enforcement,
-                "model": spec.model,
-                "question_hash": notes::note_hash(question.as_bytes()),
-                "paths": paths,
-            }),
-        )?;
-        let started = Instant::now();
+        let mut payload = json!({
+            "consult": id,
+            "asker": asker,
+            "reviewer": backend.as_str(),
+            "enforcement": enforcement,
+            "model": spec.model,
+            "question_hash": question_hash,
+            "paths": paths,
+        });
+        if let Some(group) = group {
+            payload["group"] = json!(group);
+        }
+        self.ledger_record(&pane_id, "consult.started", payload)?;
         let mut record = ConsultRecord {
             id: id.clone(),
             pane_id: pane_id.clone(),
             reviewer: backend,
             enforcement,
-            started,
+            started: Instant::now(),
             timeout,
             state: ConsultState::Running,
             elapsed_ms: None,
             answer: None,
             truncated: false,
             error: None,
+            group: group.map(str::to_string),
         };
-        if let Err(error) =
-            self.handle_send_agent_message(&pane_id, &consult_prompt(question, paths), None)
-        {
+        if let Err(error) = self.handle_send_agent_message(&pane_id, prompt, None) {
             // The pane stays, with its ledger, as the record of the attempt.
             record.state = ConsultState::Failed;
             record.elapsed_ms = Some(0);
@@ -564,13 +705,15 @@ impl DaemonServer {
             self.lock_consults()?.insert(record);
             return Err(format!("the reviewer could not be started: {error}"));
         }
-        let out = json!({
+        let mut out = json!({
             "consult_id": id,
             "pane_id": pane_id,
             "reviewer": backend.as_str(),
             "enforcement": enforcement,
-            "timeout_ms": timeout.as_millis() as u64,
         });
+        if group.is_none() {
+            out["timeout_ms"] = json!(timeout.as_millis() as u64);
+        }
         self.lock_consults()?.insert(record);
         Ok(out)
     }
@@ -794,6 +937,9 @@ impl DaemonServer {
     ) -> Result<Value, String> {
         let deadline =
             Instant::now() + Duration::from_millis(wait_ms.unwrap_or(0).min(CONSULT_WAIT_MAX_MS));
+        if consult_id.starts_with(CONSULT_GROUP_PREFIX) {
+            return self.consult_group_result(consult_id, deadline);
+        }
         loop {
             let record = self.settle_consult(consult_id)?;
             if record.state != ConsultState::Running
@@ -801,6 +947,35 @@ impl DaemonServer {
                 || self.should_shutdown()
             {
                 return Ok(record.to_json());
+            }
+            thread::sleep(CONSULT_POLL);
+        }
+    }
+
+    /// Every consultation of a group, waiting until all have finished or the
+    /// deadline. Answers are returned side by side; comparing them is the
+    /// asker's job.
+    fn consult_group_result(&self, group: &str, deadline: Instant) -> Result<Value, String> {
+        let members = self.lock_consults()?.group_members(group);
+        if members.is_empty() {
+            return Err(format!("unknown consultation group '{group}'"));
+        }
+        loop {
+            let records = members
+                .iter()
+                .map(|id| self.settle_consult(id))
+                .collect::<Result<Vec<_>, _>>()?;
+            let running = records
+                .iter()
+                .filter(|record| record.state == ConsultState::Running)
+                .count();
+            if running == 0 || Instant::now() >= deadline || self.should_shutdown() {
+                return Ok(json!({
+                    "group_id": group,
+                    "state": if running == 0 { "finished" } else { "running" },
+                    "running": running,
+                    "consults": records.iter().map(ConsultRecord::to_json).collect::<Vec<_>>(),
+                }));
             }
             thread::sleep(CONSULT_POLL);
         }
