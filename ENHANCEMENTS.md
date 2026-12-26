@@ -450,8 +450,10 @@ steer when the provider supports it mid-turn, queue otherwise.
   The prompt queue: a prompt sent during a turn is steered into it (Codex
   over the app-server) or waits its turn (every backend), with the queue
   shown, and removable, in the web, macOS and Windows clients.
-- Open: Codex usage in the usage badge; the ACP client; making the
-  app-server the default once it has had real use.
+  Codex usage: an app-server pane's model, context fill and rate-limit
+  windows show in the usage badge, as Claude's do.
+- Open: the ACP client; making the app-server the default once it has had
+  real use.
 
 **Phase 4: `sgian mcp`.** An MCP server exposing pane control under the
 existing identity scopes and ledger, with an installer per agent and app.

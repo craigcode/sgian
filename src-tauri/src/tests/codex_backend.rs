@@ -58,6 +58,15 @@ while IFS= read -r line; do
     printf '%s\n' '{"method":"item/started","params":{"item":{"type":"commandExecution","id":"exec-1","command":"touch a.txt","cwd":"/tmp","status":"inProgress"},"turnId":"turn_1"}}'
     printf '%s\n' '{"id":0,"method":"item/commandExecution/requestApproval","params":{"kind":"command","threadId":"thr_fake_1","turnId":"turn_1","itemId":"exec-1","command":"touch a.txt","cwd":"/tmp","reason":"read-only"}}'
     ;;
+  *USAGE*)
+    # Sparse updates, as Codex sends them: context, then the account's
+    # windows, then another quota that is not the account's.
+    printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"threadId":"thr_fake_1","turnId":"turn_1","tokenUsage":{"total":{"totalTokens":9000,"inputTokens":8000,"cachedInputTokens":0,"outputTokens":1000,"reasoningOutputTokens":0},"last":{"totalTokens":51000,"inputTokens":50000,"cachedInputTokens":0,"outputTokens":1000,"reasoningOutputTokens":0},"modelContextWindow":200000}}}'
+    printf '%s\n' '{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1900000000},"secondary":{"usedPercent":41,"windowDurationMins":10080},"credits":{"hasCredits":true,"balance":"99.00"},"planType":"pro"}}}'
+    printf '%s\n' '{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"other-quota","primary":{"usedPercent":97,"windowDurationMins":300}}}}'
+    printf '%s\n' '{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":13,"windowDurationMins":300,"resetsAt":1900000000}}}}'
+    reply "usage reply"
+    ;;
   *) reply "codex reply" ;;
   esac
   ;;
@@ -848,6 +857,112 @@ fn the_prompt_queue_is_bounded_and_goes_with_the_pane() {
     daemon.shutdown();
 }
 
+#[cfg(unix)]
+#[test]
+fn codex_app_server_usage_reaches_the_usage_badge() {
+    let fake = FakeCodex::install("ok");
+    let (daemon, _cwd) = fake.daemon();
+    let client = daemon.client();
+    let pane = codex_pane(&client);
+    let usage_of = |client: &DaemonClient| -> Option<AgentUsage> {
+        let snapshot: WorkspaceSnapshot = client
+            .request(DaemonRequest::BootstrapWorkspace)
+            .expect("bootstrap");
+        snapshot.agent_usage.get(&pane.id).cloned()
+    };
+
+    // The thread names the model before any turn.
+    let usage = usage_of(&client).expect("usage from the handshake");
+    assert_eq!(usage.model.as_deref(), Some("fake-gpt"));
+    assert_eq!(usage.context_used_percentage, None);
+    assert!(usage.updated_at_ms > 0);
+
+    send(&client, &pane.id, "USAGE please");
+    wait_for_events(&client, &pane.id, "turn_complete", 1);
+    let usage = usage_of(&client).expect("usage after the turn");
+    // Each sparse update was merged into the last reading.
+    assert_eq!(usage.model.as_deref(), Some("fake-gpt"));
+    assert_eq!(usage.context_used_percentage, Some(25));
+    assert_eq!(usage.context_window_size, Some(200000));
+    assert_eq!(
+        usage.five_hour,
+        Some(RateLimitWindow {
+            used_percentage: 13,
+            resets_at: Some(1900000000)
+        })
+    );
+    assert_eq!(
+        usage.seven_day,
+        Some(RateLimitWindow {
+            used_percentage: 41,
+            resets_at: None
+        })
+    );
+    // Sgian does not read the balance.
+    assert_eq!(usage.total_cost_cents, None);
+    // Nothing about usage is written into the conversation.
+    let events = pane_events(&client, &pane.id);
+    assert_eq!(texts(&events).concat(), "usage reply");
+
+    // Closing the pane drops its reading.
+    let after_close: WorkspaceSnapshot = client
+        .request(DaemonRequest::ClosePane {
+            pane_id: pane.id.clone(),
+        })
+        .expect("close pane");
+    assert!(!after_close.agent_usage.contains_key(&pane.id));
+    assert!(usage_of(&client).is_none());
+    daemon.shutdown();
+}
+
+#[test]
+fn codex_usage_readings_fill_the_fields_the_clients_show() {
+    use crate::codex_app_server::Usage;
+    let mut usage = AgentUsage::default();
+    // No window size, no percentage: nothing to show.
+    apply_codex_usage(
+        &mut usage,
+        &Usage::Context {
+            used: 5000,
+            window: None,
+        },
+    );
+    assert_eq!(usage, AgentUsage::default());
+    apply_codex_usage(
+        &mut usage,
+        &Usage::Context {
+            used: 999_999,
+            window: Some(1000),
+        },
+    );
+    assert_eq!(usage.context_used_percentage, Some(100));
+
+    let window = |used_percent, window_minutes, secondary| Usage::RateLimit {
+        used_percent,
+        window_minutes,
+        resets_at: Some(-5),
+        secondary,
+    };
+    // A weekly primary (some plans have no five-hour window) is the 7d reading.
+    apply_codex_usage(&mut usage, &window(24, Some(10080), false));
+    assert_eq!(usage.five_hour, None);
+    assert_eq!(
+        usage.seven_day,
+        Some(RateLimitWindow {
+            used_percentage: 24,
+            resets_at: None
+        })
+    );
+    // No length: by position.
+    apply_codex_usage(&mut usage, &window(7, None, false));
+    apply_codex_usage(&mut usage, &window(8, None, true));
+    assert_eq!(usage.five_hour.as_ref().map(|w| w.used_percentage), Some(7));
+    assert_eq!(usage.seven_day.as_ref().map(|w| w.used_percentage), Some(8));
+    // A length the badge has no label for is left out.
+    apply_codex_usage(&mut usage, &window(90, Some(1440), false));
+    assert_eq!(usage.five_hour.as_ref().map(|w| w.used_percentage), Some(7));
+}
+
 /// Steering against the installed Codex. Not run by default (see the other
 /// `real_codex` test): `cargo test --lib real_codex -- --ignored --nocapture`
 #[cfg(unix)]
@@ -903,5 +1018,50 @@ fn real_codex_app_server_steers_a_running_turn() {
         "one turn, not two"
     );
     assert!(queued(&client, &pane.id).is_empty());
+    daemon.shutdown();
+}
+
+/// Usage against the installed Codex. Not run by default (see the other
+/// `real_codex` tests): `cargo test --lib real_codex -- --ignored --nocapture`
+#[cfg(unix)]
+#[test]
+#[ignore = "runs the installed Codex and uses its quota"]
+fn real_codex_app_server_reports_usage() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let config = Config {
+        shell: Some("/bin/cat".to_string()),
+        agent_codex_transport: Some("app-server".to_string()),
+        ..Default::default()
+    };
+    let daemon = TestDaemon::spawn_with_cwd(config, cwd.path().to_path_buf());
+    let client = daemon.client();
+    let pane = codex_pane(&client);
+    send(&client, &pane.id, "Reply with the single word OK.");
+    for _ in 0..1800 {
+        if pane_events(&client, &pane.id)
+            .iter()
+            .any(|event| event["kind"] == "turn_complete")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    // The readings can trail the end of the turn by a moment.
+    thread::sleep(Duration::from_millis(1500));
+    let snapshot: WorkspaceSnapshot = client
+        .request(DaemonRequest::BootstrapWorkspace)
+        .expect("bootstrap");
+    let usage = snapshot.agent_usage.get(&pane.id).expect("usage reading");
+    eprintln!("summary: {}", usage.summary(now_millis() / 1000));
+    eprintln!(
+        "window: {:?} five_hour: {} seven_day: {}",
+        usage.context_window_size,
+        usage.five_hour.is_some(),
+        usage.seven_day.is_some()
+    );
+    assert!(usage.model.is_some());
+    assert!(usage.context_used_percentage.is_some());
+    assert!(usage.five_hour.is_some() || usage.seven_day.is_some());
+    assert_eq!(usage.total_cost_cents, None);
     daemon.shutdown();
 }

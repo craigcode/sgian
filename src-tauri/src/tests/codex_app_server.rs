@@ -599,10 +599,10 @@ fn codex_app_server_reads_usage_and_leaves_the_balance() {
     }));
     assert_eq!(
         incoming.usage,
-        Some(Usage::Context {
+        vec![Usage::Context {
             used: 17900,
             window: Some(258400)
-        })
+        }]
     );
     assert!(incoming.events.is_empty());
 
@@ -617,12 +617,47 @@ fn codex_app_server_reads_usage_and_leaves_the_balance() {
     }));
     assert_eq!(
         incoming.usage,
-        Some(Usage::RateLimit {
+        vec![Usage::RateLimit {
             used_percent: 24,
             window_minutes: Some(10080),
             resets_at: Some(1798844052),
-        })
+            secondary: false,
+        }]
     );
+    // Both windows are read, in order.
+    let incoming = session.interpret(&json!({
+        "method": "account/rateLimits/updated",
+        "params": {"rateLimits": {
+            "primary": {"usedPercent": 12, "windowDurationMins": 300, "resetsAt": 1798800000},
+            "secondary": {"usedPercent": 40, "windowDurationMins": 10080},
+        }},
+    }));
+    assert_eq!(
+        incoming.usage,
+        vec![
+            Usage::RateLimit {
+                used_percent: 12,
+                window_minutes: Some(300),
+                resets_at: Some(1798800000),
+                secondary: false,
+            },
+            Usage::RateLimit {
+                used_percent: 40,
+                window_minutes: Some(10080),
+                resets_at: None,
+                secondary: true,
+            },
+        ]
+    );
+    // Another quota's numbers are not the account's Codex quota.
+    let incoming = session.interpret(&json!({
+        "method": "account/rateLimits/updated",
+        "params": {"rateLimits": {
+            "limitId": "some-other-model",
+            "primary": {"usedPercent": 99, "windowDurationMins": 300},
+        }},
+    }));
+    assert!(incoming.usage.is_empty());
     // Out-of-range values are clamped; a missing window is no usage at all.
     let incoming = session.interpret(&json!({
         "method": "account/rateLimits/updated",
@@ -630,17 +665,18 @@ fn codex_app_server_reads_usage_and_leaves_the_balance() {
     }));
     assert_eq!(
         incoming.usage,
-        Some(Usage::RateLimit {
+        vec![Usage::RateLimit {
             used_percent: 100,
             window_minutes: None,
-            resets_at: None
-        })
+            resets_at: None,
+            secondary: false,
+        }]
     );
     let incoming = session.interpret(&json!({
         "method": "account/rateLimits/updated",
         "params": {"rateLimits": {"credits": {"balance": "1"}}},
     }));
-    assert_eq!(incoming.usage, None);
+    assert!(incoming.usage.is_empty());
 }
 
 #[test]

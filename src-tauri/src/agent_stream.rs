@@ -1073,6 +1073,80 @@ pub(crate) fn clear_agent_queue(router: &OutputRouter, pane_id: &str, shared: &M
     }
 }
 
+/// Fold what Codex said about usage into the pane's `agent_usage` reading:
+/// the model (from the thread), how full the context window is, and the
+/// account's rate-limit windows. Codex's updates are sparse, so each is
+/// merged into the last reading. Pushed by Codex itself: nothing is read
+/// from its files and no credential is touched.
+#[cfg(any(unix, windows))]
+fn codex_record_usage(
+    router: &OutputRouter,
+    pane_id: &str,
+    events: &[Value],
+    readings: &[crate::codex_app_server::Usage],
+) {
+    let model = events.iter().find_map(|event| {
+        (event["kind"] == "session")
+            .then(|| event["model"].as_str())
+            .flatten()
+            .filter(|model| !model.is_empty())
+    });
+    if model.is_none() && readings.is_empty() {
+        return;
+    }
+    let mut usage = router
+        .agent_usage
+        .lock()
+        .ok()
+        .and_then(|table| table.get(pane_id).cloned())
+        .unwrap_or_default();
+    if let Some(model) = model {
+        let model: String = model.chars().take(64).collect();
+        usage.model = Some(model.clone());
+        usage.model_id = Some(model);
+    }
+    for reading in readings {
+        apply_codex_usage(&mut usage, reading);
+    }
+    usage.updated_at_ms = now_millis();
+    router.record_agent_usage(pane_id, &usage);
+}
+
+/// One Codex usage reading, placed in the fields the clients already show.
+/// A rate-limit window goes by its length: five hours or seven days. One
+/// with no length goes by position (primary, secondary). Any other length
+/// is left out: the badge has no honest label for it.
+pub(crate) fn apply_codex_usage(usage: &mut AgentUsage, reading: &crate::codex_app_server::Usage) {
+    use crate::codex_app_server::Usage;
+    match *reading {
+        Usage::Context { used, window } => {
+            if let Some(window) = window.filter(|window| *window > 0) {
+                let percent = (used.saturating_mul(100) + window / 2) / window;
+                usage.context_used_percentage = Some(percent.min(100) as u8);
+                usage.context_window_size = Some(window);
+            }
+        }
+        Usage::RateLimit {
+            used_percent,
+            window_minutes,
+            resets_at,
+            secondary,
+        } => {
+            let window = RateLimitWindow {
+                used_percentage: used_percent,
+                resets_at: resets_at.and_then(|at| u64::try_from(at).ok()),
+            };
+            match window_minutes {
+                Some(300) => usage.five_hour = Some(window),
+                Some(10080) => usage.seven_day = Some(window),
+                None if secondary => usage.seven_day = Some(window),
+                None => usage.five_hour = Some(window),
+                Some(_) => {}
+            }
+        }
+    }
+}
+
 /// Codex answered a `turn/steer`. Accepted: the prompt joins the
 /// conversation, returned as its `user_message` event. Refused (the turn
 /// had just ended): it goes to the front of the queue, to be sent as a turn
@@ -2798,6 +2872,7 @@ pub(crate) fn agent_reader_main(ctx: AgentReaderCtx) {
             {
                 let _ = queue_agent_stdin(&input, &pane_id, &line);
             }
+            codex_record_usage(&router, &pane_id, &incoming.events, &incoming.usage);
             let steered = codex_settle_steer(&router, &pane_id, &shared, &incoming);
             let mut events = codex_incoming_events(incoming);
             events.extend(steered);
@@ -3676,6 +3751,8 @@ impl TerminalStore {
                 shared.codex = Some(ready.session);
             }
             self.agent_dirty.store(true, Ordering::SeqCst);
+            // The thread names its model; the usage badge starts with it.
+            codex_record_usage(&self.router, pane_id, &ready.events, &[]);
             if let Ok(mut events) = events.lock() {
                 for event in ready.events {
                     events.emit(&self.router, pane_id, event);

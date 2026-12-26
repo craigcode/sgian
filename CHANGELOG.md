@@ -7,6 +7,13 @@ follow SemVer once the first public tag exists.
 
 ### Added
 
+- Codex usage in the usage badge. A Codex pane running on the app-server
+  (`agent_codex_transport = "app-server"`) now shows its model, how full
+  the context window is and the account's rate-limit windows, in the same
+  badge and `agent_usage` record that Claude Code panes use. The numbers
+  are the ones Codex reports over its own protocol; Sgian reads no Codex
+  file or credential, and does not keep the credit balance. Panes on
+  `codex exec` have no reading.
 - A prompt queue for agent panes. Sending a prompt while the agent is
   working is no longer refused: the composer stays usable, and the prompt
   waits and is sent when the turn ends, in order. Waiting prompts are
