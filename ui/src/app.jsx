@@ -818,6 +818,10 @@ function AgentChat({ paneId, state, controller }) {
   const chat = state.chats.get(paneId);
   const draft = state.chatDrafts.get(paneId) ?? "";
   const busy = chat?.busy === true;
+  const queue = state.agentQueues?.get(paneId) ?? [];
+  // While a turn runs the button interrupts it, unless there is text to
+  // send: then it adds the text to the turn or the queue.
+  const sendsWhileBusy = busy && draft.trim() !== "";
   useLayoutEffect(() => {
     controller.registerChatView(paneId, {
       root: rootRef.current,
@@ -834,7 +838,7 @@ function AgentChat({ paneId, state, controller }) {
     const text = String(rawValue || "").trim();
     // Read the controller's current chat state rather than the render closure:
     // several normalized agent events can land in one animation frame.
-    if (!text || controller.state.chats.get(paneId)?.busy) return;
+    if (!text) return;
     nearBottom.current = true;
     controller.sendAgentMessage(paneId, text);
   };
@@ -875,15 +879,34 @@ function AgentChat({ paneId, state, controller }) {
           <div className="chat-exited">agent exited — send a message to restart it</div>
         )}
       </div>
+      {queue.length > 0 && (
+        <ul className="chat-queue" aria-label="Queued prompts">
+          {queue.map((prompt, index) => (
+            <li key={prompt.id} className="chat-queue-item">
+              <span className="chat-queue-position">{index === 0 ? "Next" : `+${index}`}</span>
+              <span className="chat-queue-text" title={prompt.text}>
+                {prompt.text}
+              </span>
+              <button
+                type="button"
+                className="chat-queue-remove"
+                aria-label={`Remove queued prompt: ${prompt.text.slice(0, 80)}`}
+                onClick={() => controller.removeQueuedPrompt(paneId, prompt.id)}
+              >
+                Remove
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
       <div className="chat-composer">
         <textarea
           ref={textareaRef}
           className="chat-input"
           rows={2}
-          placeholder="Message the agent…"
+          placeholder={busy ? "Add to this turn, or queue the next prompt…" : "Message the agent…"}
           aria-label="Message the agent"
           value={draft}
-          disabled={busy}
           onChange={(event) => controller.setChatDraft(paneId, event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -895,14 +918,14 @@ function AgentChat({ paneId, state, controller }) {
         />
         <button
           type="button"
-          className={`chat-send${busy ? " chat-interrupt" : ""}`}
+          className={`chat-send${busy && !sendsWhileBusy ? " chat-interrupt" : ""}`}
           onClick={() =>
-            controller.state.chats.get(paneId)?.busy
+            controller.state.chats.get(paneId)?.busy && !textareaRef.current?.value.trim()
               ? controller.interruptAgent(paneId)
               : send()
           }
         >
-          {busy ? "Interrupt" : "Send"}
+          {!busy ? "Send" : sendsWhileBusy ? "Queue" : "Interrupt"}
         </button>
       </div>
     </div>

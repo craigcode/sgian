@@ -1,5 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -540,6 +540,10 @@ pub struct WorkspaceSnapshot {
     /// model, context fill, rate-limit windows. Additive.
     #[serde(default)]
     pub agent_usage: HashMap<String, AgentUsage>,
+    /// Prompts waiting for an agent pane's running turn to end, oldest
+    /// first, for panes that have any. Additive.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub agent_queues: HashMap<String, Vec<QueuedPrompt>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1922,6 +1926,13 @@ enum DaemonRequest {
     InterruptAgent {
         pane_id: String,
     },
+    /// Take one waiting prompt off an agent pane's queue, by the `id` the
+    /// `agent_queue` event gave it. Fails if it is no longer waiting (it was
+    /// sent, or removed already).
+    RemoveQueuedAgentMessage {
+        pane_id: String,
+        id: String,
+    },
     /// (ENHANCEMENTS §3) Run argv directly in the daemon (non-PTY) with exact
     /// exit-code semantics for automation. Does not touch interactive panes.
     RunProcess {
@@ -2039,6 +2050,13 @@ enum DaemonEvent {
     AgentUsage {
         pane_id: String,
         usage: AgentUsage,
+    },
+    /// The prompts waiting for an agent pane's running turn to end, oldest
+    /// first, after any change (one queued, sent or removed). The whole
+    /// list each time; empty when nothing waits. Old clients skip the tag.
+    AgentQueue {
+        pane_id: String,
+        queue: Vec<QueuedPrompt>,
     },
     /// The project table after a change (create, delete, assign, unassign,
     /// or a member pane closing): the whole map, small and idempotent, so a
@@ -2380,6 +2398,7 @@ impl PaneRegistry {
             projects: HashMap::new(),
             output_warnings: HashMap::new(),
             agent_usage: HashMap::new(),
+            agent_queues: HashMap::new(),
         }
     }
 
@@ -2869,6 +2888,9 @@ struct DaemonServer {
     /// Per-pane usage from status-line payloads (`ctl statusline`). Not
     /// persisted: a fresh daemon waits for the next turn. Leaf lock.
     agent_usage: Mutex<HashMap<String, AgentUsage>>,
+    /// Set while a pass over the agent prompt queues is running, so the
+    /// daemon loop starts one at a time.
+    agent_queue_draining: AtomicBool,
     /// (M6) Issued client credentials, mirrored to `clients.json`. Leaf lock.
     clients: Mutex<ClientsFile>,
     clients_path: PathBuf,
@@ -3130,6 +3152,7 @@ impl DaemonServer {
             kranz_bindings: Mutex::new(HashMap::new()),
             grants,
             agent_usage: Mutex::new(HashMap::new()),
+            agent_queue_draining: AtomicBool::new(false),
             clients: Mutex::new(clients),
             clients_path,
             credential_subscribers: Mutex::new(HashMap::new()),
@@ -5741,6 +5764,9 @@ impl DaemonServer {
                 message,
             } => self.handle_agent_approval(&pane_id, &request_id, allow, message),
             DaemonRequest::InterruptAgent { pane_id } => self.handle_interrupt_agent(&pane_id),
+            DaemonRequest::RemoveQueuedAgentMessage { pane_id, id } => {
+                self.handle_remove_queued_agent_message(&pane_id, &id)
+            }
             DaemonRequest::ConsultAgents => self.handle_consult_agents(),
             DaemonRequest::ConsultStart {
                 holder,
@@ -6875,6 +6901,10 @@ impl DaemonServer {
         snapshot.projects = self.projects_snapshot();
         snapshot.output_warnings = self.router.output_warnings();
         snapshot.agent_usage = self.agent_usage_snapshot();
+        #[cfg(any(unix, windows))]
+        if let Ok(terminals) = self.lock_terminals() {
+            snapshot.agent_queues = terminals.agent_queues();
+        }
         // (T2) Bounded conversation replay for agent panes, read back from the
         // per-pane JSONL log (covers live, ended, and not-yet-respawned panes).
         for pane in &snapshot.panes {
@@ -7219,7 +7249,8 @@ impl DaemonServer {
         if identity.credential.is_some() {
             if let DaemonRequest::SendAgentMessage { pane_id, .. }
             | DaemonRequest::AgentApproval { pane_id, .. }
-            | DaemonRequest::InterruptAgent { pane_id } = &request
+            | DaemonRequest::InterruptAgent { pane_id }
+            | DaemonRequest::RemoveQueuedAgentMessage { pane_id, .. } = &request
             {
                 self.check_lease_write(pane_id, identity.holder.as_deref(), None)?;
             }
@@ -7758,7 +7789,38 @@ impl DaemonServer {
             return Err("agent message id must contain 1 to 128 bytes".to_string());
         }
         self.ensure_agent_session(pane_id)?;
-        self.auto_checkpoint_before_message(pane_id, text);
+        // A pane with a turn running, or with prompts already waiting, takes
+        // this one after them: steered into the turn where the provider can,
+        // queued otherwise.
+        let waiting = {
+            let terminals = self.lock_terminals()?;
+            let (_, _, _, _, shared, _) = terminals
+                .agent_session_handles(pane_id)
+                .ok_or_else(|| format!("agent session not found: {pane_id}"))?;
+            let shared = shared
+                .lock()
+                .map_err(|_| "agent session lock poisoned".to_string())?;
+            shared.turn_running || !shared.queue.is_empty()
+        };
+        if !waiting {
+            self.auto_checkpoint_before_message(pane_id, text);
+            // `false`: another prompt started a turn in the meantime.
+            if self.start_agent_turn(pane_id, text, message_id)? {
+                return Ok(json!(CommandOk { ok: true }));
+            }
+        }
+        self.steer_or_queue_agent_prompt(pane_id, text, message_id)
+    }
+
+    /// Start a turn with this prompt. `Ok(false)` when a turn is already
+    /// running, with nothing sent.
+    #[cfg(any(unix, windows))]
+    fn start_agent_turn(
+        &self,
+        pane_id: &str,
+        text: &str,
+        message_id: Option<&str>,
+    ) -> Result<bool, String> {
         let (backend, generation, input, killer_slot, shared, events, turn_plan, liveness, dirty) = {
             let terminals = self.lock_terminals()?;
             if !terminals.is_live(pane_id) {
@@ -7785,13 +7847,10 @@ impl DaemonServer {
                 dirty,
             )
         };
-        // One in-flight turn per pane (rejected, not queued — see
-        // agent_try_begin_turn). The turn flag clears when the reader sees the
-        // turn's `result` event or the process exits.
+        // One in-flight turn per pane. The turn flag clears when the reader
+        // sees the turn's `result` event or the process exits.
         if !agent_try_begin_turn(&shared) {
-            return Err(format!(
-                "agent turn already in progress: {pane_id} (wait for turn_complete or interrupt)"
-            ));
+            return Ok(false);
         }
 
         if let Some(plan) = turn_plan {
@@ -7859,7 +7918,7 @@ impl DaemonServer {
                 events,
                 dirty,
             );
-            return Ok(json!(CommandOk { ok: true }));
+            return Ok(true);
         }
 
         let Some(input) = input else {
@@ -7905,7 +7964,181 @@ impl DaemonServer {
                 "kind": "user_message", "text": text, "message_id": message_id,
             }),
         );
+        Ok(true)
+    }
+
+    /// A prompt for a pane that is busy. Codex over the app-server takes it
+    /// into the running turn (`turn/steer`) when nothing is waiting ahead
+    /// of it; otherwise it joins the pane's queue, which holds
+    /// `AGENT_QUEUE_MAX` prompts.
+    #[cfg(any(unix, windows))]
+    fn steer_or_queue_agent_prompt(
+        &self,
+        pane_id: &str,
+        text: &str,
+        message_id: Option<&str>,
+    ) -> Result<Value, String> {
+        let (backend, _, input, _, shared, _) = self
+            .lock_terminals()?
+            .agent_session_handles(pane_id)
+            .ok_or_else(|| format!("agent session not found: {pane_id}"))?;
+        let mut guard = shared
+            .lock()
+            .map_err(|_| "agent session lock poisoned".to_string())?;
+        guard.next_queue_id += 1;
+        let prompt = QueuedPrompt {
+            id: format!("q{}", guard.next_queue_id),
+            text: text.to_string(),
+            message_id: message_id.map(str::to_string),
+        };
+        if backend == AgentBackendKind::CodexAppServer
+            && guard.turn_running
+            && guard.queue.is_empty()
+        {
+            let seq = AGENT_INTERRUPT_SEQ.fetch_add(1, Ordering::SeqCst);
+            let steer = guard
+                .codex
+                .as_ref()
+                .and_then(|codex| codex.turn_steer(seq, text, message_id))
+                .and_then(|payload| serde_json::to_string(&payload).ok());
+            // No turn id yet, or stdin is backlogged: queue it instead.
+            if let (Some(line), Some(input)) = (steer, input.as_ref()) {
+                if queue_agent_stdin(input, pane_id, &line).is_ok() {
+                    guard.steers.insert(seq, prompt);
+                    drop(guard);
+                    self.auto_checkpoint_before_message(pane_id, text);
+                    return Ok(json!({"ok": true, "steered": true}));
+                }
+            }
+        }
+        if guard.queue.len() >= AGENT_QUEUE_MAX {
+            return Err(format!(
+                "prompt queue is full: {pane_id} ({AGENT_QUEUE_MAX} waiting; remove one, or wait for the turn to end)"
+            ));
+        }
+        let id = prompt.id.clone();
+        guard.queue.push_back(prompt);
+        let queue = guard.queue.iter().cloned().collect();
+        drop(guard);
+        broadcast_agent_queue(&self.router, pane_id, queue);
+        Ok(json!({"ok": true, "queued": true, "queue_id": id}))
+    }
+
+    /// Send the next waiting prompt of every pane whose turn has ended. One
+    /// prompt a pane each pass: its turn then runs, and the pass after that
+    /// turn ends sends the next.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn drain_agent_queues(&self) {
+        let ready = match self.lock_terminals() {
+            Ok(terminals) => terminals.agent_queues_ready(),
+            Err(_) => return,
+        };
+        for pane_id in ready {
+            let Some((_, _, _, _, shared, events)) = self
+                .lock_terminals()
+                .ok()
+                .and_then(|terminals| terminals.agent_session_handles(&pane_id))
+            else {
+                continue;
+            };
+            let taken = shared.lock().ok().and_then(|mut guard| {
+                if guard.turn_running {
+                    return None;
+                }
+                let prompt = guard.queue.pop_front()?;
+                Some((prompt, guard.queue.iter().cloned().collect::<Vec<_>>()))
+            });
+            let Some((prompt, queue)) = taken else {
+                continue;
+            };
+            broadcast_agent_queue(&self.router, &pane_id, queue);
+            self.auto_checkpoint_before_message(&pane_id, &prompt.text);
+            match self.start_agent_turn(&pane_id, &prompt.text, prompt.message_id.as_deref()) {
+                Ok(true) => {}
+                // A prompt sent directly got in first: this one waits again,
+                // still at the front.
+                Ok(false) => {
+                    let queue = shared.lock().ok().map(|mut guard| {
+                        guard.queue.push_front(prompt);
+                        guard.queue.iter().cloned().collect::<Vec<_>>()
+                    });
+                    if let Some(queue) = queue {
+                        broadcast_agent_queue(&self.router, &pane_id, queue);
+                    }
+                }
+                // It cannot be sent (the CLI would not start, say). Dropping
+                // it with a notice beats retrying it forever.
+                Err(error) => append_and_emit_agent_event(
+                    &self.router,
+                    &events,
+                    &pane_id,
+                    json!({
+                        "kind": "error",
+                        "message": format!("A queued prompt could not be sent: {error}"),
+                    }),
+                ),
+            }
+        }
+    }
+
+    /// Run `drain_agent_queues` off the daemon loop when a pane is ready
+    /// for its next prompt: sending one can take a checkpoint first.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn drain_agent_queues_in_background(self: &Arc<Self>) {
+        let any_ready = self
+            .lock_terminals()
+            .is_ok_and(|terminals| !terminals.agent_queues_ready().is_empty());
+        if !any_ready || self.agent_queue_draining.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let server = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name("agent-queue".to_string())
+            .spawn(move || {
+                let _guard = tracing::dispatcher::set_default(&server.log_dispatch);
+                server.drain_agent_queues();
+                server.agent_queue_draining.store(false, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            self.agent_queue_draining.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub(crate) fn drain_agent_queues_in_background(self: &Arc<Self>) {}
+
+    /// Take one waiting prompt off a pane's queue.
+    #[cfg(any(unix, windows))]
+    fn handle_remove_queued_agent_message(&self, pane_id: &str, id: &str) -> Result<Value, String> {
+        self.ensure_agent_pane(pane_id)?;
+        let (_, _, _, _, shared, _) = self
+            .lock_terminals()?
+            .agent_session_handles(pane_id)
+            .ok_or_else(|| format!("agent session not found: {pane_id}"))?;
+        let queue = {
+            let mut guard = shared
+                .lock()
+                .map_err(|_| "agent session lock poisoned".to_string())?;
+            let before = guard.queue.len();
+            guard.queue.retain(|prompt| prompt.id != id);
+            if guard.queue.len() == before {
+                return Err(format!(
+                    "queued prompt not found: {id} (it may have been sent)"
+                ));
+            }
+            guard.queue.iter().cloned().collect::<Vec<_>>()
+        };
+        broadcast_agent_queue(&self.router, pane_id, queue);
         Ok(json!(CommandOk { ok: true }))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn handle_remove_queued_agent_message(
+        &self,
+        _pane_id: &str,
+        _id: &str,
+    ) -> Result<Value, String> {
+        Err(AGENT_UNSUPPORTED.to_string())
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -9107,6 +9340,18 @@ fn agent_approval(
     })
 }
 
+/// Take one waiting prompt off an agent pane's queue.
+#[tauri::command]
+fn remove_queued_agent_message(
+    pane_id: String,
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<CommandOk, String> {
+    state
+        .client()?
+        .request(DaemonRequest::RemoveQueuedAgentMessage { pane_id, id })
+}
+
 /// (T2) Interrupt the agent's current turn.
 #[tauri::command]
 fn interrupt_agent(pane_id: String, state: State<'_, AppState>) -> Result<CommandOk, String> {
@@ -9282,6 +9527,7 @@ pub fn run() {
             send_agent_message,
             agent_approval,
             interrupt_agent,
+            remove_queued_agent_message,
             client_holder,
             take_lease,
             release_lease,

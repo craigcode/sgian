@@ -83,6 +83,25 @@ public sealed class AgentChatState
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
+    /// <summary>
+    /// Drop the local bubbles of prompts the daemon queued. A prompt sent while this client thought the
+    /// pane idle is shown at once; if the daemon queued it, it belongs in the queue list until it is sent,
+    /// when its <c>user_message</c> event puts it in the conversation in order.
+    /// </summary>
+    public void DropQueuedBubbles(IReadOnlyList<QueuedPrompt> queue)
+    {
+        var queued = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var prompt in queue)
+        {
+            if (prompt.MessageId is not null) queued.Add(prompt.MessageId);
+        }
+        if (queued.Count == 0) return;
+        var removed = Messages.RemoveAll(message =>
+            message.Kind == ChatMessageKind.User && message.IsPending &&
+            message.ClientMessageId is not null && queued.Contains(message.ClientMessageId));
+        if (removed > 0) Changed?.Invoke(this, EventArgs.Empty);
+    }
+
     public void RemoveLastUserMessage(string text, string? messageId = null)
     {
         var index = Messages.FindLastIndex(message =>

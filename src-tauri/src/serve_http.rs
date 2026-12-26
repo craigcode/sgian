@@ -189,6 +189,10 @@ pub(crate) fn frontend_command(
         "interrupt_agent" => DaemonRequest::InterruptAgent {
             pane_id: text(args, "paneId")?,
         },
+        "remove_queued_agent_message" => DaemonRequest::RemoveQueuedAgentMessage {
+            pane_id: text(args, "paneId")?,
+            id: text(args, "id")?,
+        },
         "take_lease" => DaemonRequest::TakeLease {
             pane_id: text(args, "paneId")?,
             holder: holder.to_string(),
@@ -858,7 +862,9 @@ fn handle_connection(mut stream: std::net::TcpStream, session: &ServeSession) {
                     } else {
                         if let DaemonRequest::SendAgentMessage { pane_id, .. }
                         | DaemonRequest::AgentApproval { pane_id, .. }
-                        | DaemonRequest::InterruptAgent { pane_id } = &daemon_request
+                        | DaemonRequest::InterruptAgent { pane_id }
+                        | DaemonRequest::RemoveQueuedAgentMessage { pane_id, .. } =
+                            &daemon_request
                         {
                             if let Err(err) = check_served_agent_lease(client, pane_id, holder) {
                                 let _ = write_json(

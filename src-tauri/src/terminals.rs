@@ -640,7 +640,10 @@ impl TerminalStore {
         // TerminateProcess on Windows).
         #[cfg(any(unix, windows))]
         {
-            self.agent_sessions.remove(pane_id);
+            if let Some(session) = self.agent_sessions.remove(pane_id) {
+                // Prompts still waiting go with the session.
+                clear_agent_queue(&self.router, pane_id, &session.shared);
+            }
             self.agent_resume.remove(pane_id);
             self.codex_exec_only.remove(pane_id);
         }

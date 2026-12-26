@@ -5166,6 +5166,9 @@ pub(crate) fn format_watch_event(event: &DaemonEvent, json_output: bool) -> Opti
             "{pane_id}\tagent_usage\t{}",
             usage.summary(now_millis() / 1000)
         ),
+        DaemonEvent::AgentQueue { pane_id, queue } => {
+            format!("{pane_id}\tagent_queue\t{} waiting", queue.len())
+        }
         _ => return None,
     };
     if json_output {
@@ -5196,6 +5199,7 @@ pub(crate) fn watch_event_pane(event: &DaemonEvent) -> Option<&str> {
     match event {
         DaemonEvent::OutputWarning { pane_id, .. }
         | DaemonEvent::AgentUsage { pane_id, .. }
+        | DaemonEvent::AgentQueue { pane_id, .. }
         | DaemonEvent::AgentState { pane_id, .. }
         | DaemonEvent::LeaseState { pane_id, .. }
         | DaemonEvent::PaneEnded { pane_id, .. }

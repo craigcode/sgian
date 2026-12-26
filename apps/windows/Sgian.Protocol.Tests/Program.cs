@@ -34,6 +34,7 @@ var tests = new (string Name, Action Body)[]
     ("Agent permission mode", AgentPermissionMode),
     ("Project board model", ProjectBoardModel),
     ("Agent usage from the status line", AgentUsageModel),
+    ("Prompt queue from the snapshot and events", PromptQueueModel),
     ("A program's own status report", AgentStatusModel),
     ("Agent notification rules", AgentNotificationRules),
     ("Workspace startup resolution", WorkspaceStartupResolution),
@@ -366,6 +367,40 @@ static void AgentUsageModel()
     Equal(true, AgentUsage.Apply(Json("""{"pane_id":"p1"}"""), table) is null);
     Equal("p1", AgentUsage.Apply(Json("""{"pane_id":"p1","usage":{"updated_at_ms":1}}"""), table));
     Equal(0, table.Count);
+}
+
+static void PromptQueueModel()
+{
+    var snapshot = JsonSerializer.Deserialize<WorkspaceSnapshot>("""
+        {"panes":[],"cwd":"C:\\w","agent_queues":{"p1":[{"id":"q1","text":"first"},{"id":"q2","text":"second","message_id":"m-2"},{"text":"no id"},7],"p2":[]}}
+        """) ?? throw new Exception("snapshot did not deserialize");
+    var queues = snapshot.AgentQueues;
+    Equal(1, queues.Count);
+    Equal(2, queues["p1"].Count);
+    Equal(new QueuedPrompt("q1", "first"), queues["p1"][0]);
+    Equal(new QueuedPrompt("q2", "second", "m-2"), queues["p1"][1]);
+    Equal(0, JsonSerializer.Deserialize<WorkspaceSnapshot>("""{"panes":[],"cwd":"C:\\w"}""")!.AgentQueues.Count);
+
+    // Each event carries the pane's whole queue; an empty one clears it.
+    var table = new Dictionary<string, IReadOnlyList<QueuedPrompt>>(queues, StringComparer.Ordinal);
+    Equal("p1", QueuedPrompt.Apply(Json("""{"pane_id":"p1","queue":[{"id":"q2","text":"second"}]}"""), table));
+    Equal(1, table["p1"].Count);
+    Equal("q2", table["p1"][0].Id);
+    Equal(true, QueuedPrompt.Apply(Json("""{"pane_id":"p1"}"""), table) is null);
+    Equal(1, table["p1"].Count);
+    Equal("p1", QueuedPrompt.Apply(Json("""{"pane_id":"p1","queue":[]}"""), table));
+    Equal(0, table.Count);
+
+    // A prompt shown at once, which the daemon queued, leaves the conversation until it is sent.
+    var chat = new AgentChatState();
+    chat.AppendUserMessage("shown early", "m-2");
+    chat.AppendUserMessage("sent for real", "m-3");
+    chat.DropQueuedBubbles(queues["p1"]);
+    Equal(1, chat.Messages.Count);
+    Equal("sent for real", chat.Messages[0].Text);
+    chat.Apply(Json("""{"kind":"user_message","text":"shown early","message_id":"m-2","seq":1}"""));
+    Equal(2, chat.Messages.Count);
+    Equal("shown early", chat.Messages[1].Text);
 }
 
 static void AgentStatusModel()

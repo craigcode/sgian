@@ -28,6 +28,7 @@ fn main() {
             "send_agent_message",
             "agent_approval",
             "interrupt_agent",
+            "remove_queued_agent_message",
             "client_holder",
             "take_lease",
             "release_lease",

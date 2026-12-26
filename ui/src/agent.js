@@ -314,6 +314,54 @@ export function replayAgentEvents(chat, events) {
 }
 
 /**
+ * A pane's waiting prompts from the wire (`agent_queues` in the snapshot,
+ * `agent-queue` events): `[{ id, text, messageId }]`, oldest first.
+ * Entries without an id or text are dropped.
+ */
+export function normalizeAgentQueue(value) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((entry) => entry && typeof entry.id === "string" && typeof entry.text === "string")
+    .map((entry) => ({
+      id: entry.id,
+      text: entry.text,
+      messageId: typeof entry.message_id === "string" ? entry.message_id : null,
+    }));
+}
+
+export function agentQueueEquals(a, b) {
+  const left = a ?? [];
+  const right = b ?? [];
+  return (
+    left.length === right.length &&
+    left.every((entry, index) => entry.id === right[index].id && entry.text === right[index].text)
+  );
+}
+
+/**
+ * Drop the local bubbles of prompts the daemon queued. A prompt sent while
+ * this client thought the pane idle gets a bubble at once; if the daemon
+ * queued it instead, it belongs in the queue list until it is sent, when
+ * its `user_message` event puts it in the conversation at the right place.
+ * Returns true when a bubble was removed.
+ */
+export function dropQueuedBubbles(chat, queue) {
+  if (!chat) return false;
+  let removed = false;
+  for (const entry of queue ?? []) {
+    if (!entry.messageId) continue;
+    const index = chat.messages.findIndex(
+      (m) => m.type === "user" && m.pending && m.clientMessageId === entry.messageId,
+    );
+    if (index >= 0) {
+      chat.messages.splice(index, 1);
+      removed = true;
+    }
+  }
+  return removed;
+}
+
+/**
  * Append a locally-composed user message and mark the chat busy (a turn is
  * now expected). Called by the composer BEFORE the send_agent_message invoke
  * resolves so the UI disables immediately.

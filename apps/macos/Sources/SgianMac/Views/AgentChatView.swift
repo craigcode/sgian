@@ -11,6 +11,16 @@ struct AgentChatView: View {
 
     private var chat: AgentChatState { model.chats[pane.id] ?? AgentChatState() }
 
+    private var queue: [QueuedPrompt] { model.queuedPrompts(for: pane.id) }
+
+    private var draftIsEmpty: Bool {
+        draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// While a turn runs the button stops it, unless there is text to send:
+    /// then it adds the text to the turn or the queue.
+    private var buttonInterrupts: Bool { chat.busy && draftIsEmpty }
+
     var body: some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
@@ -51,14 +61,48 @@ struct AgentChatView: View {
             }
 
             Divider()
+            if !queue.isEmpty { queueList }
             composer
         }
         .background(Color(nsColor: .textBackgroundColor).opacity(0.35))
     }
 
+    private var queueList: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(queue.enumerated()), id: \.element.id) { index, prompt in
+                HStack(spacing: 8) {
+                    Text(index == 0 ? "Next" : "+\(index)")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, alignment: .leading)
+                    Text(prompt.text)
+                        .font(.callout)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(prompt.text)
+                    Spacer(minLength: 8)
+                    Button {
+                        model.removeQueuedPrompt(paneID: pane.id, id: prompt.id)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Remove this queued prompt")
+                    .accessibilityLabel("Remove queued prompt: \(prompt.text.prefix(80))")
+                }
+                .accessibilityElement(children: .contain)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Queued prompts")
+    }
+
     private var composer: some View {
         HStack(alignment: .bottom, spacing: 10) {
-            TextField("Message the agent…", text: draft, axis: .vertical)
+            TextField(chat.busy ? "Add to this turn, or queue the next prompt…" : "Message the agent…", text: draft, axis: .vertical)
                 .textFieldStyle(.plain)
                 .lineLimit(1...6)
                 .padding(.horizontal, 12)
@@ -69,21 +113,20 @@ struct AgentChatView: View {
                         .stroke(.separator.opacity(0.55), lineWidth: 1)
                 }
                 .accessibilityLabel("Message the agent")
-                .disabled(chat.busy)
                 .onSubmit(send)
 
             Button {
-                if chat.busy { interrupt() } else { send() }
+                if buttonInterrupts { interrupt() } else { send() }
             } label: {
-                Image(systemName: chat.busy ? "stop.fill" : "arrow.up")
+                Image(systemName: buttonInterrupts ? "stop.fill" : "arrow.up")
                     .font(.system(size: 13, weight: .bold))
                     .frame(width: 28, height: 28)
             }
             .buttonStyle(.borderedProminent)
-            .tint(chat.busy ? .red : .accentColor)
-            .disabled(!chat.busy && draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .help(chat.busy ? "Interrupt agent" : "Send message")
-            .accessibilityLabel(chat.busy ? "Interrupt agent" : "Send message")
+            .tint(buttonInterrupts ? .red : .accentColor)
+            .disabled(!chat.busy && draftIsEmpty)
+            .help(buttonLabel)
+            .accessibilityLabel(buttonLabel)
         }
         .padding(14)
     }
@@ -94,12 +137,17 @@ struct AgentChatView: View {
 
     private func send() {
         let text = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !chat.busy else { return }
+        guard !text.isEmpty else { return }
         draft.wrappedValue = ""
         model.sendAgentMessage(paneID: pane.id, text: text)
     }
 
     private func interrupt() { model.interruptAgent(pane.id) }
+
+    private var buttonLabel: String {
+        if buttonInterrupts { return "Interrupt agent" }
+        return chat.busy ? "Queue message" : "Send message"
+    }
 }
 
 private struct EmptyChatView: View {

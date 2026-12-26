@@ -830,6 +830,9 @@ pub(crate) fn frontend_event(event: DaemonEvent) -> Option<(&'static str, Value)
         DaemonEvent::AgentUsage { pane_id, usage } => {
             ("agent-usage", json!({ "pane_id": pane_id, "usage": usage }))
         }
+        DaemonEvent::AgentQueue { pane_id, queue } => {
+            ("agent-queue", json!({ "pane_id": pane_id, "queue": queue }))
+        }
         // The whole project table after a change; the overview groups by it.
         DaemonEvent::ProjectNotesChanged {
             project,

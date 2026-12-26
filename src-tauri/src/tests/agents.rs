@@ -1322,6 +1322,27 @@ done
 exit 0
 "#;
 
+/// A prompt sent while a turn runs waits in the pane's queue: the proof
+/// that the daemon still counts the turn as running. The prompt is taken
+/// off again so the test's own turns are the only ones.
+#[cfg(unix)]
+pub(crate) fn assert_queued_while_busy(client: &DaemonClient, pane_id: &str, text: &str) {
+    let reply: Value = client
+        .request(DaemonRequest::SendAgentMessage {
+            message_id: None,
+            pane_id: pane_id.to_string(),
+            text: text.to_string(),
+        })
+        .expect("a send during a turn is queued");
+    assert_eq!(reply["queued"], json!(true), "{reply}");
+    client
+        .request::<CommandOk>(DaemonRequest::RemoveQueuedAgentMessage {
+            pane_id: pane_id.to_string(),
+            id: reply["queue_id"].as_str().expect("queue id").to_string(),
+        })
+        .expect("remove the queued prompt");
+}
+
 #[cfg(unix)]
 pub(crate) struct FakeDroid {
     pub(crate) _dir: tempfile::TempDir,
@@ -1646,18 +1667,8 @@ fn agent_permission_blocks_until_allow_and_deny() {
     assert_eq!(request["input"], json!({ "cmd": "probe" }));
 
     // While the permission request is pending, the turn is still running:
-    // a concurrent message is REJECTED, not queued.
-    let busy = client
-        .request::<CommandOk>(DaemonRequest::SendAgentMessage {
-            message_id: None,
-            pane_id: pane.id.clone(),
-            text: "meanwhile".to_string(),
-        })
-        .expect_err("concurrent send must be rejected");
-    assert!(
-        busy.contains("turn already in progress"),
-        "unexpected error: {busy}"
-    );
+    // a concurrent message waits in the queue.
+    assert_queued_while_busy(&client, &pane.id, "meanwhile");
 
     client
         .request::<CommandOk>(DaemonRequest::AgentApproval {
@@ -2421,19 +2432,9 @@ fn agent_reinit_same_session_keeps_turn_state() {
         "seq continues across a re-init: {reinit}"
     );
 
-    // The re-init must not reset turn state: a concurrent send is
-    // still rejected while the turn hangs open.
-    let busy = client
-        .request::<CommandOk>(DaemonRequest::SendAgentMessage {
-            message_id: None,
-            pane_id: pane.id.clone(),
-            text: "meanwhile".to_string(),
-        })
-        .expect_err("concurrent send must be rejected");
-    assert!(
-        busy.contains("turn already in progress"),
-        "unexpected error: {busy}"
-    );
+    // The re-init must not reset turn state: a concurrent send
+    // still waits while the turn hangs open.
+    assert_queued_while_busy(&client, &pane.id, "meanwhile");
 
     // Clean up: interrupt ends the hung turn.
     client
@@ -2471,17 +2472,7 @@ fn agent_interrupt_recovers_turn_when_result_lost() {
         .expect("send hang-noresult");
     let delta = read_agent_event(&mut reader, &pane.id, "text_delta");
     assert_eq!(delta["text"], json!("working"));
-    let busy = client
-        .request::<CommandOk>(DaemonRequest::SendAgentMessage {
-            message_id: None,
-            pane_id: pane.id.clone(),
-            text: "still busy".to_string(),
-        })
-        .expect_err("send while running must be rejected");
-    assert!(
-        busy.contains("turn already in progress"),
-        "unexpected error: {busy}"
-    );
+    assert_queued_while_busy(&client, &pane.id, "still busy");
 
     client
         .request::<CommandOk>(DaemonRequest::InterruptAgent {

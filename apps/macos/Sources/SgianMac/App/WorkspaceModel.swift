@@ -34,6 +34,8 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var outputWarnings: [String: OutputTricks] = [:]
     /// Per-pane usage from Claude Code's status line (`sgian ctl statusline`).
     @Published private(set) var agentUsage: [String: AgentUsage] = [:]
+    /// Prompts waiting for a pane's running turn to end, oldest first.
+    @Published private(set) var agentQueues: [String: [QueuedPrompt]] = [:]
     /// A transient "read-only: held by …" notice for one pane after a refused keystroke.
     @Published private(set) var leaseNotice: LeaseNotice?
     @Published var leaseDialog: LeaseDialog?
@@ -240,6 +242,7 @@ final class WorkspaceModel: ObservableObject {
         notes = [:]
         outputWarnings = [:]
         agentUsage = [:]
+        agentQueues = [:]
         agentSpecs = [:]
         profiles = []
         permissionMode = "manual"
@@ -520,11 +523,17 @@ final class WorkspaceModel: ObservableObject {
 
     func sendAgentMessage(paneID: String, text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, chats[paneID]?.busy != true else { return }
+        guard !trimmed.isEmpty else { return }
         let messageID = UUID().uuidString
-        var chat = chats[paneID] ?? AgentChatState()
-        chat.appendUserMessage(trimmed, messageID: messageID)
-        chats[paneID] = chat
+        // During a turn the daemon steers the prompt into it or queues it.
+        // It joins the conversation when the daemon says so (its
+        // `user_message` event); until then it shows in the queue list.
+        let wasBusy = chats[paneID]?.busy == true
+        if !wasBusy {
+            var chat = chats[paneID] ?? AgentChatState()
+            chat.appendUserMessage(trimmed, messageID: messageID)
+            chats[paneID] = chat
+        }
         perform { client in
             do {
                 let _: CommandOK = try await client.request([
@@ -535,11 +544,30 @@ final class WorkspaceModel: ObservableObject {
                 ], as: CommandOK.self)
             } catch {
                 guard self.client === client else { return }
-                var failed = self.chats[paneID] ?? AgentChatState()
-                failed.removeLastUserMessage(matching: trimmed, messageID: messageID)
-                self.chats[paneID] = failed
+                if wasBusy {
+                    // Nothing was shown for it: give the text back (a full
+                    // queue, or a daemon too old to queue).
+                    if (self.chatDrafts[paneID] ?? "").isEmpty { self.chatDrafts[paneID] = trimmed }
+                } else {
+                    var failed = self.chats[paneID] ?? AgentChatState()
+                    failed.removeLastUserMessage(matching: trimmed, messageID: messageID)
+                    self.chats[paneID] = failed
+                }
                 throw error
             }
+        }
+    }
+
+    func queuedPrompts(for paneID: String) -> [QueuedPrompt] { agentQueues[paneID] ?? [] }
+
+    /// Take one waiting prompt off a pane's queue.
+    func removeQueuedPrompt(paneID: String, id: String) {
+        perform { client in
+            let _: CommandOK = try await client.request([
+                "command": .string("remove_queued_agent_message"),
+                "pane_id": .string(paneID),
+                "id": .string(id),
+            ], as: CommandOK.self)
         }
     }
 
@@ -901,6 +929,7 @@ final class WorkspaceModel: ObservableObject {
         syncNotes(force: rebuildTerminals)
         outputWarnings = snapshot.outputWarnings
         agentUsage = snapshot.agentUsage
+        agentQueues = snapshot.agentQueues
         agentSpecs = snapshot.agentSpecs
         layout = PaneLayout.reconcile(PaneLayout.parse(snapshot.layout), paneIDs: snapshot.panes.map(\.id))
 
@@ -994,6 +1023,13 @@ final class WorkspaceModel: ObservableObject {
 
         case "agent_usage":
             AgentUsage.apply(event: .object(event.payload), to: &agentUsage)
+
+        case "agent_queue":
+            if QueuedPrompt.apply(event: .object(event.payload), to: &agentQueues),
+               let paneID = event.payload["pane_id"]?.stringValue,
+               let queue = agentQueues[paneID] {
+                chats[paneID]?.dropQueuedBubbles(queue)
+            }
 
         case "agent_event":
             guard let paneID = event["pane_id"]?.stringValue,
@@ -1239,6 +1275,7 @@ final class WorkspaceModel: ObservableObject {
         leases.removeValue(forKey: paneID)
         outputWarnings.removeValue(forKey: paneID)
         agentUsage.removeValue(forKey: paneID)
+        agentQueues.removeValue(forKey: paneID)
         for name in projects.keys { projects[name]?.panes.removeAll { $0 == paneID } }
         agentSpecs.removeValue(forKey: paneID)
         terminals.removeValue(forKey: paneID)

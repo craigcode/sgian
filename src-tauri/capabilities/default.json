@@ -25,6 +25,7 @@
     "allow-send-agent-message",
     "allow-agent-approval",
     "allow-interrupt-agent",
+    "allow-remove-queued-agent-message",
     "allow-client-holder",
     "allow-take-lease",
     "allow-release-lease",

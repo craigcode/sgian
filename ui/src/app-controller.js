@@ -36,6 +36,7 @@ import {
   handleProjectsChanged,
   handleProjectNotesChanged,
   handleAgentUsage,
+  handleAgentQueue,
 } from "./events.js";
 import {
   normalizeOutputWarning,
@@ -55,6 +56,9 @@ import {
   removeUserMessage,
   clearAgentPermission,
   clampAgentChatToPaneEnded,
+  normalizeAgentQueue,
+  agentQueueEquals,
+  dropQueuedBubbles,
 } from "./agent.js";
 import {
   populateFormFromConfig,
@@ -121,6 +125,9 @@ function initialState() {
     // Usage per pane from Claude Code's status line (model, context fill,
     // rate-limit windows); absent until a session under the pane reports.
     agentUsage: new Map(),
+    // Prompts waiting for a pane's running turn to end (pane id →
+    // [{ id, text, messageId }]); absent when nothing waits.
+    agentQueues: new Map(),
     // Projects (name → { name, goal, repo, panes }) for the overview board.
     projects: new Map(),
     // Shared context notes per project (docs/design/shared-context-notes.md).
@@ -327,6 +334,7 @@ export function createAppController({
       "send_agent_message",
       "agent_approval",
       "interrupt_agent",
+      "remove_queued_agent_message",
       "close_pane",
       "write_to_pane",
       "ensure_pane_terminal",
@@ -457,10 +465,13 @@ export function createAppController({
     const text = String(rawText || "").trim();
     if (!paneId || !text || !paneIsAgent(paneId)) return;
     const chat = getOrCreateChat(paneId);
-    if (chat.busy) return;
     state.chatDrafts.set(paneId, "");
     const messageId = crypto.randomUUID();
-    appendUserMessage(chat, text, messageId);
+    // During a turn the daemon steers the prompt into it or queues it. It
+    // joins the conversation when the daemon says so (its `user_message`
+    // event); until then it shows in the queue list, not as a bubble.
+    const wasBusy = chat.busy;
+    if (!wasBusy) appendUserMessage(chat, text, messageId);
     notify();
     invokeWithTimeout(
       "send_agent_message",
@@ -469,13 +480,31 @@ export function createAppController({
     ).catch((error) => {
       if (!state.panes.has(paneId) || !paneIsAgent(paneId)) return;
       const live = getOrCreateChat(paneId);
-      if (!isInvokeTimeout(error) && removeUserMessage(live, text, messageId)) {
+      if (wasBusy) {
+        // Nothing was shown for it: give the text back (a full queue, say).
+        if (!isInvokeTimeout(error) && !state.chatDrafts.get(paneId)) {
+          state.chatDrafts.set(paneId, text);
+        }
+      } else if (!isInvokeTimeout(error) && removeUserMessage(live, text, messageId)) {
         if (!state.chatDrafts.get(paneId)) state.chatDrafts.set(paneId, text);
         live.busy = false;
       }
       applyAgentEvent(live, {
         kind: "error",
         message: `send failed: ${formatError(error)}`,
+      });
+      notify();
+    });
+  }
+
+  /** Take one waiting prompt off a pane's queue. */
+  function removeQueuedPrompt(paneId, id) {
+    if (!paneId || !id || !paneIsAgent(paneId)) return;
+    invokeWithTimeout("remove_queued_agent_message", { paneId, id }).catch((error) => {
+      if (!state.panes.has(paneId) || !paneIsAgent(paneId)) return;
+      applyAgentEvent(getOrCreateChat(paneId), {
+        kind: "error",
+        message: `could not remove the queued prompt: ${formatError(error)}`,
       });
       notify();
     });
@@ -628,6 +657,16 @@ export function createAppController({
       changed = true;
     }
 
+    const snapshotQueues = snapshot.agent_queues || {};
+    for (const paneId of snapshotIds) {
+      const next = normalizeAgentQueue(snapshotQueues[paneId]);
+      const dropped = dropQueuedBubbles(state.chats.get(paneId), next);
+      if (!dropped && agentQueueEquals(state.agentQueues.get(paneId), next)) continue;
+      if (next.length) state.agentQueues.set(paneId, next);
+      else state.agentQueues.delete(paneId);
+      changed = true;
+    }
+
     const snapshotProjects = normalizeProjects(snapshot.projects);
     if (!projectsEqual(state.projects, snapshotProjects)) {
       state.projects = snapshotProjects;
@@ -683,6 +722,7 @@ export function createAppController({
         state.leases.delete(paneId);
         state.outputWarnings.delete(paneId);
         state.agentUsage.delete(paneId);
+        state.agentQueues.delete(paneId);
         changed = true;
       }
     }
@@ -904,6 +944,7 @@ export function createAppController({
     state.leaseDialog = null;
     state.outputWarnings = new Map();
     state.agentUsage = new Map();
+    state.agentQueues = new Map();
     state.projects = new Map();
     state.notes = new Map();
     state.agentSpecs = new Map();
@@ -1276,6 +1317,7 @@ export function createAppController({
     state.leases.delete(paneId);
     state.outputWarnings.delete(paneId);
     state.agentUsage.delete(paneId);
+    state.agentQueues.delete(paneId);
     state.agentSpecs.delete(paneId);
     state.lastActivityMs.delete(paneId);
     state.layout = pruneLeaf(state.layout, paneId);
@@ -1854,6 +1896,9 @@ export function createAppController({
     await listen("agent-usage", (event) => {
       handleAgentUsage(state, event.payload || {}, callbacks);
     });
+    await listen("agent-queue", (event) => {
+      handleAgentQueue(state, event.payload || {}, callbacks);
+    });
     await listen("agent-event", (event) => {
       const payload = event.payload || {};
       const paneId = payload.pane_id || payload.paneId;
@@ -2113,6 +2158,7 @@ export function createAppController({
     setSplitRatio,
     setDragging,
     sendAgentMessage,
+    removeQueuedPrompt,
     interruptAgent,
     sendAgentApproval,
     registerChatView,
