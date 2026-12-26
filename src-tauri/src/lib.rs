@@ -2674,6 +2674,7 @@ use grants::*;
 mod consult;
 use consult::*;
 mod mcp;
+mod mcp_install;
 struct DaemonServer {
     registry: Mutex<PaneRegistry>,
     terminals: Mutex<TerminalStore>,

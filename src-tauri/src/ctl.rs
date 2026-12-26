@@ -788,19 +788,30 @@ pub(crate) fn run_control_cli_from_args(args: &[String]) -> Result<(), String> {
             let client = connect_existing()?;
             control_list_panes(&client, options.json)
         }
-        "mcp" => {
-            ensure_no_extra_args("mcp", &sub_args)?;
-            // No daemon yet: the server starts one for a consultation, and
-            // lists reviewers without one. A remote workspace's listing is
-            // its own daemon's to give, never this machine's configuration.
-            let listing = || -> Result<Value, String> {
-                match effective_machine.as_deref() {
-                    Some(_) => connect_existing()?.request(DaemonRequest::ConsultAgents),
-                    None => consult_agents_listing_from_disk(&options.workspace),
-                }
-            };
-            mcp::control_mcp(&connect_or_spawn, &connect_existing, &listing)
-        }
+        "mcp" => match sub_args.first().map(String::as_str) {
+            Some("install") => {
+                reject_remote("mcp install")?;
+                mcp_install::control_mcp_install(&sub_args[1..], options.json)
+            }
+            Some("skill") => {
+                ensure_no_extra_args("mcp skill", &sub_args[1..])?;
+                mcp_install::control_mcp_skill()
+            }
+            _ => {
+                ensure_no_extra_args("mcp", &sub_args)?;
+                // No daemon yet: the server starts one for a consultation,
+                // and lists reviewers without one. A remote workspace's
+                // listing is its own daemon's to give, never this machine's
+                // configuration.
+                let listing = || -> Result<Value, String> {
+                    match effective_machine.as_deref() {
+                        Some(_) => connect_existing()?.request(DaemonRequest::ConsultAgents),
+                        None => consult_agents_listing_from_disk(&options.workspace),
+                    }
+                };
+                mcp::control_mcp(&connect_or_spawn, &connect_existing, &listing)
+            }
+        },
         "new" => {
             let client = connect_or_spawn()?;
             control_new_pane(
@@ -6434,6 +6445,14 @@ Commands (PANE is a pane id or title; defaults to the active pane):
                                 Block until the grant process exits or times out
   grant kill <TERMINAL_ID>      SIGTERM then SIGKILL after grace (pane stays)
   grant release <TERMINAL_ID>   Drop the grant handle; pane and ledger stay
+  mcp                           Serve the consult tools to an agent as an MCP
+                                server over stdio (also `sgian mcp`): sgian_agents,
+                                sgian_consult, sgian_consult_result
+  mcp install <claude|codex|antigravity> [--apply] [--no-skill] [--scope S]
+                                Print the agent's own command that registers
+                                `sgian mcp`, and where the consult skill goes;
+                                --apply runs it and writes the skill
+  mcp skill                     Print the consult skill
   search <PANE> [-i] [-n N] [--] <NEEDLE...>
                                 Substring search over a pane's whole scrollback
                                   (control sequences stripped): `line<TAB>text`.

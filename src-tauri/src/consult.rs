@@ -389,6 +389,7 @@ pub(crate) fn consult_agents_listing(config: &Config, cwd: &Path) -> Value {
     })
     .collect();
     json!({
+        "workspace": cwd.to_string_lossy(),
         "reviewers": reviewers,
         "timeout_ms": config.consult_timeout().as_millis() as u64,
         "max_running": config.consult_max_running(),

@@ -119,6 +119,14 @@ Windows client does not show worktrees, diffs or checkpoints yet.
   daemon denies any approval it asks for and stops its process when its one
   turn ends. A reviewer whose CLI is not signed in fails the consultation
   with the CLI's own message. An Antigravity reviewer is a later step.
+- `sgian mcp install <claude|codex|antigravity>` (step 3). It prints the
+  agent's own command that registers `sgian mcp` and changes nothing;
+  `--apply` runs it and writes the `sgian-consult` skill into Claude Code's
+  or Codex's skill folder. The skill tells the asking agent when a second
+  opinion is worth it, how to ask without leading the reviewer, and to
+  settle disagreements by checking, not by vote. The install approves no
+  tool and edits no agent's settings itself. `sgian mcp skill` prints the
+  skill, and `sgian ctl help` now lists the `mcp` commands.
 
 ## 0.2.0 - Unreleased
 
