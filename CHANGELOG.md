@@ -104,6 +104,9 @@ Windows client does not show worktrees, diffs or checkpoints yet.
 
 ### Fixes
 
+- A full terminal reset (`ESC c`, as `reset` sends) now clears a pane's
+  OSC 7501 records, as the spec requires, so a finished or failed report no
+  longer outlasts it. A soft reset (`DECSTR`) still leaves them.
 - On macOS, a command that wrote and exited quickly could lose all its
   output while its exit code still arrived, for example an empty
   `grant_output` after a clean `grant_wait`. It happened when another daemon
