@@ -215,6 +215,13 @@ backend of an agent pane's spec, a `reviewer`), may now be `antigravity`
 beside `claude`, `droid`, `codex` and `gemini`; a client that decodes the
 backend as a closed set must add it, since a consultation can put such a
 pane in any workspace's snapshot. Config gains `agent_antigravity_bin`.
+Config gains `agent_codex_transport`: `"exec"`, `"app-server"`, or absent
+(the daemon then reads `SGIAN_CODEX_TRANSPORT`, else uses `exec`); any other
+value is refused. It changes how the daemon runs Codex, not the wire: a
+Codex pane's backend is `codex` either way and its events keep their shapes.
+With `app-server`, a Codex pane can send `permission_request` (request ids
+look like `n:0`; treat them as opaque), and `permission_resolved` may carry
+the reason `interrupted` when an interrupt declined an open request.
 `sgian mcp install <claude|codex|antigravity> [--apply] [--no-skill]
 [--scope local|user|project]` and `sgian mcp skill` are local commands that
 make no daemon request: the first prints (and with `--apply` runs) the

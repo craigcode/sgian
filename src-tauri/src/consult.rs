@@ -183,7 +183,9 @@ pub(crate) fn consult_reviewer_enforcement(
     backend: AgentBackendKind,
 ) -> Result<&'static str, &'static str> {
     match backend {
-        AgentBackendKind::Codex => Ok("sandboxed"),
+        // A reviewer always runs `codex exec`; the app-server variant is a
+        // running session's transport and never a pane's spec.
+        AgentBackendKind::Codex | AgentBackendKind::CodexAppServer => Ok("sandboxed"),
         AgentBackendKind::Claude => Ok("tool-restricted"),
         AgentBackendKind::Antigravity => Ok("deny-rules"),
         AgentBackendKind::Gemini => {
@@ -472,6 +474,7 @@ fn consult_reviewer_installed(
         command_str: String::new(),
         cwd_str: String::new(),
         initial_input: None,
+        codex_fresh_thread: None,
     };
     verify_agent_bin_exists(&plan)
 }

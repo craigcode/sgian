@@ -11,10 +11,6 @@
 //! before they are stored or echoed, and an unknown request always gets an
 //! answer so Codex is never left waiting.
 
-// Not wired into a backend yet: the long-lived Codex backend that uses this
-// is the next step in the design note's build order.
-#![allow(dead_code)]
-
 use crate::agent_stream::is_safe_cli_token;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -69,10 +65,8 @@ pub(crate) struct ThreadOptions<'a> {
     pub(crate) resume_thread_id: Option<&'a str>,
 }
 
-/// The three lines written when the process starts: `initialize`, the
-/// `initialized` notification, and `thread/start` or `thread/resume`. Codex
-/// accepts them written together.
-pub(crate) fn handshake(client_version: &str, options: ThreadOptions<'_>) -> String {
+/// The `thread/start` or `thread/resume` request for a session.
+fn thread_request(options: ThreadOptions<'_>) -> Value {
     let policy = policy(options.permission_mode);
     let mut params = json!({
         "cwd": options.cwd.to_string_lossy(),
@@ -82,13 +76,19 @@ pub(crate) fn handshake(client_version: &str, options: ThreadOptions<'_>) -> Str
     if let Some(model) = options.model.filter(|model| is_safe_cli_token(model)) {
         params["model"] = json!(model);
     }
-    let thread = match options.resume_thread_id.filter(|id| is_safe_id(id)) {
+    match options.resume_thread_id.filter(|id| is_safe_id(id)) {
         Some(thread_id) => {
             params["threadId"] = json!(thread_id);
             json!({"id": THREAD_ID, "method": "thread/resume", "params": params})
         }
         None => json!({"id": THREAD_ID, "method": "thread/start", "params": params}),
-    };
+    }
+}
+
+/// The three lines written when the process starts: `initialize`, the
+/// `initialized` notification, and `thread/start` or `thread/resume`. Codex
+/// accepts them written together.
+pub(crate) fn handshake(client_version: &str, options: ThreadOptions<'_>) -> String {
     let lines = [
         json!({
             "id": INIT_ID,
@@ -96,13 +96,23 @@ pub(crate) fn handshake(client_version: &str, options: ThreadOptions<'_>) -> Str
             "params": {"clientInfo": {"name": "sgian", "title": "Sgian", "version": client_version}},
         }),
         json!({"method": "initialized"}),
-        thread,
+        thread_request(options),
     ];
     lines
         .iter()
         .map(Value::to_string)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// A `thread/start` line on its own, ignoring any saved thread: what to send
+/// when Codex refuses to resume one.
+pub(crate) fn fresh_thread_line(options: ThreadOptions<'_>) -> String {
+    thread_request(ThreadOptions {
+        resume_thread_id: None,
+        ..options
+    })
+    .to_string()
 }
 
 /// The Codex version inside an `initialize` result's `userAgent`
@@ -204,6 +214,7 @@ impl Session {
         self.thread_id.as_deref()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn turn_id(&self) -> Option<&str> {
         self.turn_id.as_deref()
     }
@@ -227,7 +238,8 @@ impl Session {
     }
 
     /// `turn/steer` to add a prompt to the running turn, or `None` when no
-    /// turn is running.
+    /// turn is running. Not sent yet: steering comes with the prompt queue.
+    #[allow(dead_code)]
     pub(crate) fn turn_steer(
         &self,
         seq: u64,

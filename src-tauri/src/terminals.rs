@@ -33,6 +33,9 @@ pub(crate) struct TerminalStore {
     /// no live session to take the id from.
     #[cfg(any(unix, windows))]
     pub(crate) agent_resume: HashMap<String, String>,
+    /// Codex panes whose app-server failed to start: they run `codex exec`
+    /// until the pane is closed or restarted.
+    pub(crate) codex_exec_only: HashSet<String>,
     /// Immutable provider/model identity for agent panes, including restored
     /// panes whose process has not been started yet.
     pub(crate) agent_specs: HashMap<String, AgentPaneSpec>,
@@ -289,6 +292,7 @@ impl TerminalStore {
             agent_sessions: HashMap::new(),
             #[cfg(any(unix, windows))]
             agent_resume: HashMap::new(),
+            codex_exec_only: HashSet::new(),
             agent_specs,
             agent_config,
             agents_dir,
@@ -638,6 +642,7 @@ impl TerminalStore {
         {
             self.agent_sessions.remove(pane_id);
             self.agent_resume.remove(pane_id);
+            self.codex_exec_only.remove(pane_id);
         }
         self.agent_specs.remove(pane_id);
         self.sizes.remove(pane_id);

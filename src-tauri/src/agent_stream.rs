@@ -80,6 +80,7 @@ pub(crate) const SGIAN_CLAUDE_BIN_ENV: &str = "SGIAN_CLAUDE_BIN";
 pub(crate) const SGIAN_DROID_BIN_ENV: &str = "SGIAN_DROID_BIN";
 #[cfg(any(unix, windows))]
 pub(crate) const SGIAN_CODEX_BIN_ENV: &str = "SGIAN_CODEX_BIN";
+pub(crate) const SGIAN_CODEX_TRANSPORT_ENV: &str = "SGIAN_CODEX_TRANSPORT";
 #[cfg(any(unix, windows))]
 pub(crate) const SGIAN_GEMINI_BIN_ENV: &str = "SGIAN_GEMINI_BIN";
 #[cfg(any(unix, windows))]
@@ -138,6 +139,8 @@ pub(crate) struct AgentSpawnConfig {
     pub(crate) claude_bin: Option<String>,
     pub(crate) droid_bin: Option<String>,
     pub(crate) codex_bin: Option<String>,
+    /// Run Codex panes through `codex app-server` (`agent_codex_transport`).
+    pub(crate) codex_app_server: bool,
     pub(crate) gemini_bin: Option<String>,
     pub(crate) antigravity_bin: Option<String>,
     pub(crate) permission_mode: String,
@@ -900,11 +903,64 @@ pub(crate) static ANTIGRAVITY_BACKEND_ADAPTER: AgentBackendAdapter = AgentBacken
 };
 
 #[cfg(any(unix, windows))]
+fn codex_app_server_spawn_args(
+    _permission_mode: &str,
+    _model: Option<&str>,
+    _resume_session_id: Option<&str>,
+) -> Vec<String> {
+    crate::codex_app_server::spawn_args()
+}
+
+/// Accept or decline one Codex approval. `Null` (never written) when the
+/// request id is not one the protocol module issued.
+#[cfg(any(unix, windows))]
+fn codex_app_server_encode_approval_response(
+    request_id: &str,
+    _tool_input: Option<Value>,
+    allow: bool,
+    _message: Option<String>,
+) -> Value {
+    crate::codex_app_server::approval_reply(request_id, allow).unwrap_or(Value::Null)
+}
+
+#[cfg(any(unix, windows))]
+fn codex_app_server_normalize_event(_raw: &Value) -> Vec<Value> {
+    // The reader interprets app-server lines through the session's
+    // `codex_app_server::Session`, which needs state this table cannot hold.
+    Vec::new()
+}
+
+/// Codex over `codex app-server` (docs/design/codex-app-server.md). The
+/// handshake, prompts and interrupts need the thread and turn ids, so they
+/// are built from the session's `codex_app_server::Session` where they are
+/// sent, not through this table's stateless encoders.
+#[cfg(any(unix, windows))]
+pub(crate) static CODEX_APP_SERVER_BACKEND_ADAPTER: AgentBackendAdapter = AgentBackendAdapter {
+    kind: AgentBackendKind::CodexAppServer,
+    default_bin: "codex",
+    env_override: SGIAN_CODEX_BIN_ENV,
+    per_turn_process: false,
+    suppress_idle_turn_complete: false,
+    configured_bin: codex_configured_bin,
+    effective_permission_mode: codex_effective_permission_mode,
+    spawn_args: codex_app_server_spawn_args,
+    per_turn_spawn_args: None,
+    prompt_arg: None,
+    initial_stdin: claude_initial_stdin,
+    encode_user_message: noop_encode_user_message,
+    encode_approval_response: codex_app_server_encode_approval_response,
+    encode_interrupt_request: noop_encode_interrupt_request,
+    immediate_reply: claude_immediate_reply,
+    normalize_event: codex_app_server_normalize_event,
+};
+
+#[cfg(any(unix, windows))]
 pub(crate) fn agent_backend_adapter(backend: AgentBackendKind) -> &'static AgentBackendAdapter {
     match backend {
         AgentBackendKind::Claude => &CLAUDE_BACKEND_ADAPTER,
         AgentBackendKind::Droid => &DROID_BACKEND_ADAPTER,
         AgentBackendKind::Codex => &CODEX_BACKEND_ADAPTER,
+        AgentBackendKind::CodexAppServer => &CODEX_APP_SERVER_BACKEND_ADAPTER,
         AgentBackendKind::Gemini => &GEMINI_BACKEND_ADAPTER,
         AgentBackendKind::Antigravity => &ANTIGRAVITY_BACKEND_ADAPTER,
     }
@@ -958,6 +1014,9 @@ pub(crate) struct AgentShared {
     /// Set by `InterruptAgent` on per-turn providers so the turn reader emits
     /// `subtype: "interrupted"` rather than surfacing SIGTERM exit as a crash.
     pub(crate) interrupted: bool,
+    /// The app-server protocol state (thread and turn ids) of a
+    /// `CodexAppServer` session; `None` for every other backend.
+    pub(crate) codex: Option<crate::codex_app_server::Session>,
 }
 
 /// (T2) The daemon's answer to a permission request.
@@ -979,6 +1038,7 @@ pub(crate) struct AgentApprovalDecision {
 pub(crate) fn deny_agent_pending(shared: &Arc<Mutex<AgentShared>>, reason: &'static str) {
     let message = match reason {
         "closed" => "agent session closed",
+        "interrupted" => "turn interrupted",
         _ => "agent process exited",
     };
     let pending = shared
@@ -1155,6 +1215,9 @@ pub(crate) struct AgentSpawnPlan {
     /// stdin writer starts. Claude initializes itself; Droid JSON-RPC needs an
     /// explicit initialize/load request.
     pub(crate) initial_input: Option<String>,
+    /// For a Codex app-server session that resumes a saved thread: the
+    /// `thread/start` line to send if Codex refuses the resume.
+    pub(crate) codex_fresh_thread: Option<String>,
 }
 
 /// (T2) A spawned-but-not-yet-committed agent child (M7), mirroring
@@ -1172,6 +1235,233 @@ pub(crate) struct PreparedAgentSpawn {
     pub(crate) command_str: String,
     pub(crate) cwd_str: String,
     pub(crate) initial_input: Option<String>,
+    /// Set by `codex_app_server_handshake` once Codex has opened its thread.
+    pub(crate) codex: Option<CodexReady>,
+}
+
+/// A Codex app-server connection whose handshake has completed.
+#[cfg(any(unix, windows))]
+pub(crate) struct CodexReady {
+    pub(crate) session: crate::codex_app_server::Session,
+    /// Events the handshake produced (the `session` event, and a notice
+    /// when a saved thread could not be resumed).
+    pub(crate) events: Vec<Value>,
+}
+
+/// How long Codex gets to answer the handshake before the pane falls back
+/// to `codex exec`. A healthy start answers in about a second.
+#[cfg(any(unix, windows))]
+pub(crate) const CODEX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Read one line a byte at a time, so nothing past the newline is consumed:
+/// the session's reader thread takes over the same pipe afterwards. Lines
+/// over `cap` are read to their end and reported as `Some(true)`.
+#[cfg(any(unix, windows))]
+fn read_line_unbuffered<R: Read>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<Option<bool>> {
+    out.clear();
+    let mut truncated = false;
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => {
+                return Ok(if out.is_empty() && !truncated {
+                    None
+                } else {
+                    Some(truncated)
+                })
+            }
+            Ok(_) if byte[0] == b'\n' => return Ok(Some(truncated)),
+            Ok(_) if out.len() < cap => out.push(byte[0]),
+            Ok(_) => truncated = true,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Run the Codex app-server handshake on a freshly spawned process, before
+/// the session is committed: write `initialize`, `initialized` and the
+/// thread request, then wait for Codex to open the thread.
+///
+/// If Codex refuses to resume a saved thread, `fresh_thread` (a
+/// `thread/start` line) is sent once and the pane continues on a new thread.
+/// Any other failure, an early exit or a timeout ends the process and
+/// returns the reason, so the caller can fall back to `codex exec`.
+#[cfg(any(unix, windows))]
+pub(crate) fn codex_app_server_handshake(
+    prepared: PreparedAgentSpawn,
+    mut fresh_thread: Option<String>,
+    timeout: Duration,
+) -> Result<PreparedAgentSpawn, String> {
+    use crate::codex_app_server::{RequestKind, Session};
+    let PreparedAgentSpawn {
+        backend,
+        child,
+        #[cfg(windows)]
+        job,
+        mut stdin,
+        stdout,
+        stderr,
+        command_str,
+        cwd_str,
+        initial_input,
+        codex: _,
+    } = prepared;
+    let fail = |mut child: std::process::Child, reason: String| -> String {
+        let _ = child.kill();
+        let _ = child.wait();
+        reason
+    };
+    let Some(handshake) = initial_input else {
+        return Err(fail(child, "no handshake was planned".to_string()));
+    };
+    if let Err(error) = stdin
+        .write_all(handshake.as_bytes())
+        .and_then(|()| stdin.write_all(b"\n"))
+        .and_then(|()| stdin.flush())
+    {
+        return Err(fail(child, format!("could not write to it: {error}")));
+    }
+
+    // The reader reports each thread answer and returns the pipe once the
+    // thread is open (or at end of file).
+    let (report, answers) = std::sync::mpsc::channel::<Result<(), String>>();
+    let reader = thread::spawn(move || {
+        let mut stdout = stdout;
+        let mut session = Session::default();
+        let mut events = Vec::new();
+        let mut line = Vec::new();
+        while let Ok(Some(truncated)) =
+            read_line_unbuffered(&mut stdout, &mut line, AGENT_OUTPUT_LINE_MAX)
+        {
+            if truncated {
+                continue;
+            }
+            let Ok(raw) = serde_json::from_slice::<Value>(&line) else {
+                continue;
+            };
+            let incoming = session.interpret(&raw);
+            if let Some(version) = incoming.codex_version.as_deref() {
+                tracing::info!(
+                    event = "codex_app_server_version",
+                    version,
+                    "Codex app-server answered"
+                );
+            }
+            let Some(response) = incoming.response else {
+                continue;
+            };
+            match (response.kind, response.error) {
+                (RequestKind::Thread, None) => {
+                    events.extend(incoming.events);
+                    let _ = report.send(Ok(()));
+                    return (stdout, Some((session, events)));
+                }
+                (RequestKind::Thread, Some(error)) => {
+                    let _ = report.send(Err(format!("it would not open a thread: {error}")));
+                }
+                (RequestKind::Initialize, Some(error)) => {
+                    let _ = report.send(Err(format!("it refused to initialize: {error}")));
+                }
+                _ => {}
+            }
+        }
+        (stdout, None)
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut resume_refused = false;
+    let failure = loop {
+        match answers.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(())) => break None,
+            Ok(Err(reason)) => {
+                // A refused resume is not a broken app-server: start a new
+                // thread on the same connection, once.
+                let Some(line) = fresh_thread
+                    .take()
+                    .filter(|_| reason.contains("open a thread"))
+                else {
+                    break Some(reason);
+                };
+                if let Err(error) = stdin
+                    .write_all(line.as_bytes())
+                    .and_then(|()| stdin.write_all(b"\n"))
+                    .and_then(|()| stdin.flush())
+                {
+                    break Some(format!("could not write to it: {error}"));
+                }
+                resume_refused = true;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                break Some(format!(
+                    "it did not answer within {} seconds",
+                    timeout.as_secs()
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break Some("it exited before opening a thread".to_string());
+            }
+        }
+    };
+    if let Some(reason) = failure {
+        // Closing stdin ends a healthy app-server; the kill covers the rest.
+        // The reader thread is left to finish on its own at end of file.
+        drop(stdin);
+        return Err(fail(child, reason));
+    }
+    let (stdout, ready) = match reader.join() {
+        Ok((stdout, Some(ready))) => (stdout, ready),
+        _ => {
+            drop(stdin);
+            return Err(fail(child, "its reader stopped unexpectedly".to_string()));
+        }
+    };
+    let (session, mut events) = ready;
+    if resume_refused {
+        events.push(json!({
+            "kind": "error",
+            "message": "Codex could not resume this pane's earlier thread; a new one was started",
+        }));
+    }
+    Ok(PreparedAgentSpawn {
+        backend,
+        child,
+        #[cfg(windows)]
+        job,
+        stdin,
+        stdout,
+        stderr,
+        command_str,
+        cwd_str,
+        initial_input: None,
+        codex: Some(CodexReady { session, events }),
+    })
+}
+
+/// What the reader does with one interpreted app-server line: the events
+/// Codex's message means, plus the ones a refused request needs so the pane
+/// is never left waiting on a turn that will not run.
+#[cfg(any(unix, windows))]
+pub(crate) fn codex_incoming_events(incoming: crate::codex_app_server::Incoming) -> Vec<Value> {
+    use crate::codex_app_server::RequestKind;
+    let mut events = incoming.events;
+    if let Some(response) = incoming.response {
+        match (response.kind, response.error) {
+            (RequestKind::Turn, Some(error)) => {
+                events.push(json!({"kind": "error", "message": format!("Codex refused the prompt: {error}")}));
+                events.push(json!({"kind": "turn_complete", "subtype": "error_during_execution", "is_error": true}));
+            }
+            (RequestKind::Interrupt, Some(error)) => {
+                events.push(json!({"kind": "error", "message": format!("Codex could not interrupt the turn: {error}")}));
+            }
+            _ => {}
+        }
+    }
+    events
 }
 
 /// (T2) The expensive half of an agent spawn — process fork/exec with piped
@@ -1245,6 +1535,7 @@ pub(crate) fn execute_agent_spawn(plan: &AgentSpawnPlan) -> Result<PreparedAgent
         command_str: plan.command_str.clone(),
         cwd_str: plan.cwd_str.clone(),
         initial_input: plan.initial_input.clone(),
+        codex: None,
     })
 }
 
@@ -2320,6 +2611,9 @@ pub(crate) fn agent_handle_permission_request(
         decision.allow,
         decision.message,
     );
+    if response.is_null() {
+        return;
+    }
     if let Ok(line) = serde_json::to_string(&response) {
         // Best-effort: the process may already be gone (close/kill raced us).
         let _ = queue_agent_stdin(input, pane_id, &line);
@@ -2401,12 +2695,31 @@ pub(crate) fn agent_reader_main(ctx: AgentReaderCtx) {
             continue;
         };
         let adapter = backend.adapter();
-        if let Some(response) = (adapter.immediate_reply)(&raw) {
-            if let Ok(line) = serde_json::to_string(&response) {
+        let normalized = if backend == AgentBackendKind::CodexAppServer {
+            // The lock is released before any event is handled: a
+            // permission request below takes it again.
+            let incoming = shared
+                .lock()
+                .ok()
+                .and_then(|mut shared| shared.codex.as_mut().map(|codex| codex.interpret(&raw)))
+                .unwrap_or_default();
+            if let Some(line) = incoming
+                .reply
+                .as_ref()
+                .and_then(|reply| serde_json::to_string(reply).ok())
+            {
                 let _ = queue_agent_stdin(&input, &pane_id, &line);
             }
-        }
-        for event in normalize_provider_agent_event(backend, &raw) {
+            codex_incoming_events(incoming)
+        } else {
+            if let Some(response) = (adapter.immediate_reply)(&raw) {
+                if let Ok(line) = serde_json::to_string(&response) {
+                    let _ = queue_agent_stdin(&input, &pane_id, &line);
+                }
+            }
+            normalize_provider_agent_event(backend, &raw)
+        };
+        for event in normalized {
             match event.get("kind").and_then(Value::as_str).unwrap_or("") {
                 "session" => {
                     if let Some(session_id) = event
@@ -3071,8 +3384,20 @@ impl TerminalStore {
 
     pub(crate) fn plan_agent_spawn(&self, pane_id: &str) -> AgentSpawnPlan {
         let spec = self.agent_specs.get(pane_id).cloned().unwrap_or_default();
-        let adapter = spec.backend.adapter();
-        let bin = resolve_provider_bin(&self.agent_config, spec.backend);
+        // A Codex pane runs through the app-server when the config asks for
+        // it. A consultation reviewer stays on `exec` (read-only, one shot),
+        // and so does a pane whose app-server failed to start.
+        let backend = if spec.backend == AgentBackendKind::Codex
+            && self.agent_config.codex_app_server
+            && !spec.consult
+            && !self.codex_exec_only.contains(pane_id)
+        {
+            AgentBackendKind::CodexAppServer
+        } else {
+            spec.backend
+        };
+        let adapter = backend.adapter();
+        let bin = resolve_provider_bin(&self.agent_config, backend);
         let resume_session_id = self
             .agent_sessions
             .get(pane_id)
@@ -3107,14 +3432,35 @@ impl TerminalStore {
             env.insert(CONSULT_DEPTH_ENV.to_string(), "1".to_string());
         }
         let command_str = format!("{} {}", agent_bin_display(&bin), args.join(" "));
-        let initial_input = (adapter.initial_stdin)(
-            pane_id,
-            pane_cwd,
-            spec.model.as_deref(),
-            resume_session_id.as_deref(),
-        );
+        let (initial_input, codex_fresh_thread) = if backend == AgentBackendKind::CodexAppServer {
+            let options = crate::codex_app_server::ThreadOptions {
+                cwd: pane_cwd,
+                model: spec.model.as_deref(),
+                permission_mode,
+                resume_thread_id: resume_session_id.as_deref(),
+            };
+            (
+                Some(crate::codex_app_server::handshake(
+                    env!("CARGO_PKG_VERSION"),
+                    options,
+                )),
+                resume_session_id
+                    .is_some()
+                    .then(|| crate::codex_app_server::fresh_thread_line(options)),
+            )
+        } else {
+            (
+                (adapter.initial_stdin)(
+                    pane_id,
+                    pane_cwd,
+                    spec.model.as_deref(),
+                    resume_session_id.as_deref(),
+                ),
+                None,
+            )
+        };
         AgentSpawnPlan {
-            backend: spec.backend,
+            backend,
             bin,
             args,
             env,
@@ -3123,6 +3469,7 @@ impl TerminalStore {
             command_str,
             cwd_str: pane_cwd.to_string_lossy().to_string(),
             initial_input,
+            codex_fresh_thread,
         }
     }
 
@@ -3193,6 +3540,7 @@ impl TerminalStore {
             command_str,
             cwd_str,
             initial_input,
+            codex,
         } = prepared;
 
         self.next_generation += 1;
@@ -3227,6 +3575,21 @@ impl TerminalStore {
             next_seq: agent_log_last_seq(&self.agents_dir, pane_id),
             pending_escape: String::new(),
         }));
+        // A Codex app-server session arrives with its thread already open:
+        // record the thread id as the session id (for resume) and log what
+        // the handshake produced.
+        if let Some(ready) = codex {
+            if let Ok(mut shared) = shared.lock() {
+                shared.session_id = ready.session.thread_id().map(str::to_string);
+                shared.codex = Some(ready.session);
+            }
+            self.agent_dirty.store(true, Ordering::SeqCst);
+            if let Ok(mut events) = events.lock() {
+                for event in ready.events {
+                    events.emit(&self.router, pane_id, event);
+                }
+            }
+        }
         let input = spawn_input_writer_raw(Box::new(stdin), None);
         if let Some(line) = initial_input {
             if let Err(error) = queue_agent_stdin(&input, pane_id, &line) {
