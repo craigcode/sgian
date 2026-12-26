@@ -116,6 +116,52 @@ public sealed record AgentPaneInfo
 
     [JsonPropertyName("unattended")]
     public bool Unattended { get; init; }
+
+    /// <summary>The program's own report (OSC 7501) as the daemon sent it; read it through <see cref="Status"/>.</summary>
+    [JsonPropertyName("status")]
+    public JsonElement? StatusJson { get; init; }
+
+    /// <summary>What the program in the pane says about itself, or null when it reported nothing.</summary>
+    [JsonIgnore]
+    public AgentStatusNote? Status => AgentStatusNote.Parse(StatusJson);
+}
+
+/// <summary>
+/// What the program in a pane says about itself (OSC 7501), as the daemon
+/// sends it in <c>status</c>. The text is the program's own: show it as plain text.
+/// </summary>
+public sealed record AgentStatusNote(string State, string? Kind = null, string? Msg = null, string? Title = null)
+{
+    private static readonly HashSet<string> States = new(StringComparer.Ordinal) { "idle", "working", "done", "blocked", "error" };
+
+    /// <summary>Read a <c>status</c> object; null when it is missing, malformed or names a state this client does not know.</summary>
+    public static AgentStatusNote? Parse(JsonElement? element)
+    {
+        if (element is not { ValueKind: JsonValueKind.Object } value) return null;
+        string? Text(string key) =>
+            value.TryGetProperty(key, out var item) && item.ValueKind == JsonValueKind.String ? item.GetString() : null;
+        var state = Text("state");
+        if (state is null || !States.Contains(state)) return null;
+        return new AgentStatusNote(state, Text("kind"), Text("msg"), Text("title"));
+    }
+
+    /// <summary>One line for a sidebar row or a notification: "title: msg", or whichever the program sent; null when it sent neither.</summary>
+    public string? Line
+    {
+        get
+        {
+            var parts = new[] { Title, Msg }
+                .Select(part => part?.Trim())
+                .Where(part => !string.IsNullOrEmpty(part))
+                .ToArray();
+            return parts.Length == 0 ? null : string.Join(": ", parts);
+        }
+    }
+
+    public bool IsError => State == "error";
+
+    /// <summary>The program is stuck on the person or has failed: the line should stand out.</summary>
+    public bool IsLoud => State is "blocked" or "error";
 }
 
 public sealed record AgentPaneSpec
