@@ -265,13 +265,15 @@ absent, so a live transition and the bootstrap snapshot agree.
 
 `agent_states` entries and `agent_state` events may also carry `status`,
 present while OSC 7501 reports from the program in the pane decide its
-attention: `{ state, kind?, msg?, title? }`, where `state` is `idle`,
-`working`, `done`, `blocked` or `error`, `kind` is `permission`, `question`
-or `auth` (only with `blocked`), and `msg` (up to 2048 bytes) and `title`
-(up to 192 bytes) are decoded text with no control characters. It is the
-record that decides attention: the newest blocked one, else the newest
-working one, else the newest. A changed message under the same attention
-is sent as a new `agent_state`; an event without `status` clears it.
+attention: `{ state, kind?, msg?, title?, progress? }`, where `state` is
+`idle`, `working`, `done`, `blocked` or `error`, `kind` is `permission`,
+`question` or `auth` (only with `blocked`), `msg` (up to 2048 bytes) and
+`title` (up to 192 bytes) are decoded text with no control characters, and
+`progress` is an integer from 0 to 100 (only with `working` or `blocked`;
+absent means busy with no percentage). It is the record that decides
+attention: the newest blocked one, else the newest working one, else the
+newest. A changed message or progress under the same attention is sent as a
+new `agent_state`; an event without `status` clears it.
 Additive. The text is the program's own: clients render it as plain text,
 never as markup or a link.
 

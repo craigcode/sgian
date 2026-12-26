@@ -29,6 +29,11 @@ follow SemVer once the first public tag exists.
   settings dialog has a switch for each kind. The Windows sidebar shows a
   program's own status message under the pane, in the caution colour when
   it is blocked or failed. Not yet tried on a Windows machine.
+- Progress from OSC 7501: a working or blocked report's `progress` (a whole
+  percent, 0 to 100) reaches the clients in `status.progress` and shows as a
+  bar under the pane in the macOS and Windows sidebars and in the web pane
+  header. Any other value counts as absent, as the spec says, and the rest
+  of the report still applies.
 - macOS app: notifications when an agent pane needs your input or finishes a
   turn, except for the pane you are looking at. Clicking one opens its pane;
   the Dock badge counts panes waiting on you. Each kind can be turned off in

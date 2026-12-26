@@ -111,6 +111,12 @@
                                                Visibility="{Binding LoudStatusVisibility, Mode=OneWay}"
                                                ToolTipService.ToolTip="{Binding StatusLine, Mode=OneWay}"
                                                AutomationProperties.AccessibilityView="Raw" />
+                                    <!-- How far along the program says it is (OSC 7501 progress). -->
+                                    <ProgressBar Value="{Binding StatusProgress, Mode=OneWay}" Maximum="100"
+                                                 MaxWidth="120" HorizontalAlignment="Left" Margin="0,3,0,0"
+                                                 Visibility="{Binding ProgressVisibility, Mode=OneWay}"
+                                                 ToolTipService.ToolTip="{Binding StatusProgressText, Mode=OneWay}"
+                                                 AutomationProperties.AccessibilityView="Raw" />
                                 </StackPanel>
                             </Grid>
                         </DataTemplate>

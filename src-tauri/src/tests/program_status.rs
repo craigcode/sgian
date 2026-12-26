@@ -339,6 +339,27 @@ fn program_status_the_shell_can_report_for_itself() {
 }
 
 #[test]
+fn program_status_reads_progress_as_the_spec_says() {
+    let progress = |body: &str| match parsed(body) {
+        Some(ProgramReport::Set { record, .. }) => record.progress,
+        other => panic!("expected a report for {body:?}, got {other:?}"),
+    };
+    assert_eq!(progress("state=working:progress=40"), Some(40));
+    assert_eq!(progress("state=working:progress=0"), Some(0));
+    assert_eq!(progress("state=blocked:progress=100"), Some(100));
+    // Absent means indeterminate.
+    assert_eq!(progress("state=working"), None);
+    // Anything else is treated as absent; the report itself still stands.
+    for bad in ["101", "-1", "4.5", "40%", "", "1000", "abc", "+5"] {
+        assert_eq!(progress(&format!("state=working:progress={bad}")), None);
+    }
+    // Only `working` and `blocked` carry it.
+    for state in ["idle", "done", "error"] {
+        assert_eq!(progress(&format!("state={state}:progress=50")), None);
+    }
+}
+
+#[test]
 fn program_status_note_is_the_record_that_decides() {
     use crate::program_status::ProgramRecords;
     let mut records = ProgramRecords::default();
@@ -435,6 +456,26 @@ fn program_status_reaches_clients_with_each_new_message() {
     assert_eq!(note.msg.as_deref(), Some("Step 2"));
     let wire = serde_json::to_value(&states["pane-1"]).expect("serialize");
     assert_eq!(wire["status"], json!({"state": "working", "msg": "Step 2"}));
+
+    // Progress alone changing is news too, and goes on the wire.
+    server.router.feed_model(
+        "pane-1",
+        &report(&format!(
+            "state=working:app=build:progress=40:msg={}",
+            b64("Step 2")
+        )),
+    );
+    match next_event(&mut reader) {
+        DaemonEvent::AgentState { status, .. } => {
+            assert_eq!(status.and_then(|note| note.progress), Some(40));
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+    let wire = serde_json::to_value(&server.router.agent_states()["pane-1"]).expect("serialize");
+    assert_eq!(
+        wire["status"],
+        json!({"state": "working", "msg": "Step 2", "progress": 40})
+    );
 
     // Once the records go, so does the note.
     server.router.feed_model("pane-1", b"\x1b]133;A\x07$ ");

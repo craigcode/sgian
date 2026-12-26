@@ -130,7 +130,7 @@ public sealed record AgentPaneInfo
 /// What the program in a pane says about itself (OSC 7501), as the daemon
 /// sends it in <c>status</c>. The text is the program's own: show it as plain text.
 /// </summary>
-public sealed record AgentStatusNote(string State, string? Kind = null, string? Msg = null, string? Title = null)
+public sealed record AgentStatusNote(string State, string? Kind = null, string? Msg = null, string? Title = null, int? Progress = null)
 {
     private static readonly HashSet<string> States = new(StringComparer.Ordinal) { "idle", "working", "done", "blocked", "error" };
 
@@ -142,8 +142,20 @@ public sealed record AgentStatusNote(string State, string? Kind = null, string? 
             value.TryGetProperty(key, out var item) && item.ValueKind == JsonValueKind.String ? item.GetString() : null;
         var state = Text("state");
         if (state is null || !States.Contains(state)) return null;
-        return new AgentStatusNote(state, Text("kind"), Text("msg"), Text("title"));
+        int? progress = null;
+        if (state is "working" or "blocked"
+            && value.TryGetProperty("progress", out var raw)
+            && raw.ValueKind == JsonValueKind.Number
+            && raw.TryGetInt32(out var number)
+            && number is >= 0 and <= 100)
+        {
+            progress = number;
+        }
+        return new AgentStatusNote(state, Text("kind"), Text("msg"), Text("title"), progress);
     }
+
+    /// <summary>"40%" when the program reported how far along it is.</summary>
+    public string? ProgressText => Progress is int value ? $"{value}%" : null;
 
     /// <summary>One line for a sidebar row or a notification: "title: msg", or whichever the program sent; null when it sent neither.</summary>
     public string? Line

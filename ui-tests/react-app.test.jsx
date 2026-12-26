@@ -1040,4 +1040,32 @@ describe("program status text", () => {
     await waitFor(() => expect(view.container.querySelector(".agent-status")).toBeNull());
     view.unmount();
   });
+
+  it("draws a bar when the program says how far along it is", async () => {
+    const { controller, listeners } = createHarness();
+    const view = render(<App controller={controller} />);
+    await waitFor(() => expect(view.container.querySelector("#app").dataset.ready).toBe("true"));
+    listeners.get("agent-state")({
+      payload: { pane_id: "pane-a", agent: "build", attention: "working", unattended: false,
+        status: { state: "working", progress: 40 } },
+    });
+    await waitFor(() => expect(view.container.querySelector(".agent-progress")).toBeTruthy());
+    const bar = view.container.querySelector(".agent-progress");
+    expect(bar.getAttribute("value")).toBe("40");
+    expect(bar.getAttribute("aria-label")).toBe("build: 40%");
+    expect(view.container.querySelector(".agent-status")).toBeNull();
+    expect(view.container.querySelector(".agent-badge").getAttribute("title")).toContain("40%");
+    listeners.get("agent-state")({
+      payload: { pane_id: "pane-a", agent: "build", attention: "working", unattended: false,
+        status: { state: "working", msg: "Linking", progress: 90 } },
+    });
+    await waitFor(() => expect(view.container.querySelector(".agent-progress")?.getAttribute("value")).toBe("90"));
+    expect(view.container.querySelector(".agent-status").textContent).toBe("Linking");
+    listeners.get("agent-state")({
+      payload: { pane_id: "pane-a", agent: "build", attention: "working", unattended: false,
+        status: { state: "working", msg: "Linking" } },
+    });
+    await waitFor(() => expect(view.container.querySelector(".agent-progress")).toBeNull());
+    view.unmount();
+  });
 });

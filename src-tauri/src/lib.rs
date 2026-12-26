@@ -383,6 +383,9 @@ pub struct AgentStatusNote {
     /// Up to 192 bytes, no control characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// 0 to 100; only with `working` or `blocked`. Absent means no percentage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
 }
 
 impl DaemonEvent {
