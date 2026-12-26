@@ -998,6 +998,8 @@ pub(crate) fn run_daemon_with_config_and_warnings(
             // Stop a consultation that has run past its limit even when
             // nobody is waiting on its result.
             server.reap_consults();
+            // Send the next waiting prompt of a pane whose turn has ended.
+            server.drain_agent_queues_in_background();
 
             // Prune old closed-pane suppression entries (L13).
             if last_closed_sweep.elapsed() >= CLOSED_SWEEP_INTERVAL {
@@ -1107,6 +1109,10 @@ pub(crate) fn daemon_capabilities() -> Vec<String> {
         "subscribe-ack".to_string(),
         // Keyboard lease requests, LeaseState events, snapshot `leases`.
         "lease".to_string(),
+        // A prompt sent during a turn is steered or queued, not refused:
+        // `agent_queue` events, snapshot `agent_queues`,
+        // `remove_queued_agent_message`.
+        "prompt-queue".to_string(),
     ]
 }
 

@@ -7,6 +7,17 @@ follow SemVer once the first public tag exists.
 
 ### Added
 
+- A prompt queue for agent panes. Sending a prompt while the agent is
+  working is no longer refused: the composer stays usable, and the prompt
+  waits and is sent when the turn ends, in order. Waiting prompts are
+  listed above the composer in the web, macOS and Windows clients, each
+  with a Remove button; a pane holds up to 8. With Codex on the app-server
+  the prompt is added to the running turn instead (steering), so the agent
+  can change course without being interrupted. An interrupt stops the turn
+  and the next waiting prompt starts. The queue is in memory: closing or
+  restarting the pane, or restarting the daemon, empties it. For
+  integrators: the `prompt-queue` capability, `agent_queues` in the
+  snapshot, the `agent_queue` event and `remove_queued_agent_message`.
 - Codex panes can run on Codex's app-server: set `agent_codex_transport` to
   `"app-server"` in the config (or `SGIAN_CODEX_TRANSPORT=app-server`). The
   pane then keeps one `codex app-server` process for the whole conversation

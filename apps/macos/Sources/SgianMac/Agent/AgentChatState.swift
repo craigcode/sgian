@@ -206,6 +206,19 @@ struct AgentChatState: Equatable {
         busy = false
     }
 
+    /// Drop the local bubbles of prompts the daemon queued. A prompt sent
+    /// while this client thought the pane idle gets a bubble at once; if the
+    /// daemon queued it, it belongs in the queue list until it is sent, when
+    /// its `user_message` event puts it in the conversation in order.
+    mutating func dropQueuedBubbles(_ queue: [QueuedPrompt]) {
+        let queued = Set(queue.compactMap(\.messageID))
+        guard !queued.isEmpty else { return }
+        messages.removeAll { message in
+            message.kind == .user && message.isPending
+                && message.clientMessageID.map(queued.contains) == true
+        }
+    }
+
     mutating func markPaneEnded(exitCode: Int? = nil) {
         closeOpenAssistant()
         busy = false

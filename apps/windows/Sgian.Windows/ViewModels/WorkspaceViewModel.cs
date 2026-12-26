@@ -20,6 +20,7 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
     private readonly Dictionary<string, OutputTricks> _outputWarnings = new(StringComparer.Ordinal);
     /// <summary>Per-pane usage from Claude Code's status line (<c>sgian ctl statusline</c>).</summary>
     private readonly Dictionary<string, AgentUsage> _agentUsage = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IReadOnlyList<QueuedPrompt>> _agentQueues = new(StringComparer.Ordinal);
     /// <summary>Each pane's attention as last seen, so a change can be told apart from state replayed on connect.</summary>
     private Dictionary<string, string> _seenAttention = new(StringComparer.Ordinal);
     private DaemonClient? _client;
@@ -321,6 +322,7 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
         _notes.Clear();
         _outputWarnings.Clear();
         _agentUsage.Clear();
+        _agentQueues.Clear();
         _leaseNoticeCancellation?.Cancel();
         LeaseNotice = null;
         _daemonSupportsLeases = true;
@@ -689,16 +691,34 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
             ("cols", columns), ("rows", rows))), showError: false);
     }
 
-    public async Task SendAgentMessageAsync(PaneViewModel pane, string text)
+    /// <summary>Prompts waiting for the pane's running turn to end, oldest first.</summary>
+    public IReadOnlyList<QueuedPrompt> QueueFor(string paneId) =>
+        _agentQueues.TryGetValue(paneId, out var queue) ? queue : Array.Empty<QueuedPrompt>();
+
+    /// <summary>
+    /// Send a prompt. During a turn the daemon adds it to the turn or queues it; it joins the conversation
+    /// when the daemon says so, and until then it shows in the queue list. False when the daemon refused it.
+    /// </summary>
+    public async Task<bool> SendAgentMessageAsync(PaneViewModel pane, string text)
     {
-        if (_client is null || string.IsNullOrWhiteSpace(text)) return;
+        if (_client is null || string.IsNullOrWhiteSpace(text)) return false;
         var chat = ChatFor(pane.Id);
         var body = text.Trim();
         var messageId = Guid.NewGuid().ToString();
-        chat.AppendUserMessage(body, messageId);
+        var wasBusy = chat.Busy;
+        if (!wasBusy) chat.AppendUserMessage(body, messageId);
         var result = await RunRequestAsync(() => _client.RequestAsync<CommandOk>(Request(
             ("command", "send_agent_message"), ("pane_id", pane.Id), ("text", body), ("message_id", messageId))));
-        if (result is null) chat.RemoveLastUserMessage(body, messageId);
+        if (result is null && !wasBusy) chat.RemoveLastUserMessage(body, messageId);
+        return result is not null;
+    }
+
+    /// <summary>Take one waiting prompt off a pane's queue.</summary>
+    public async Task RemoveQueuedPromptAsync(PaneViewModel pane, string id)
+    {
+        if (_client is null) return;
+        await RunRequestAsync(() => _client.RequestAsync<CommandOk>(Request(
+            ("command", "remove_queued_agent_message"), ("pane_id", pane.Id), ("id", id))));
     }
 
     public async Task InterruptAgentAsync(PaneViewModel pane)
@@ -815,6 +835,7 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
             _sizes.Remove(stale.Id);
             _outputWarnings.Remove(stale.Id);
             _agentUsage.Remove(stale.Id);
+            _agentQueues.Remove(stale.Id);
         }
         _projects = new Dictionary<string, Project>(snapshot.Projects, StringComparer.Ordinal);
         SyncNotes(force: resetTerminals);
@@ -834,6 +855,11 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
         foreach (var (usagePaneId, usage) in snapshot.AgentUsage)
         {
             if (!usage.IsEmpty) _agentUsage[usagePaneId] = usage;
+        }
+        _agentQueues.Clear();
+        foreach (var (queuePaneId, queue) in snapshot.AgentQueues)
+        {
+            _agentQueues[queuePaneId] = queue;
         }
         foreach (var pane in snapshot.Panes)
         {
@@ -923,6 +949,7 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
                     _sizes.Remove(closed.Id);
                     _outputWarnings.Remove(closed.Id);
                     _agentUsage.Remove(closed.Id);
+                    _agentQueues.Remove(closed.Id);
                     Layout = Layout?.Remove(closed.Id);
                     if (SelectedPane == closed) SelectedPane = Panes.FirstOrDefault();
                     WorkspaceChanged?.Invoke(this, EventArgs.Empty);
@@ -989,6 +1016,17 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
                 {
                     ApplyLease(leasePane, leaseMap.GetValueOrDefault(leasePaneId!));
                     WorkspaceChanged?.Invoke(this, EventArgs.Empty);
+                }
+                break;
+            case "agent_queue":
+                var queuePaneId = QueuedPrompt.Apply(item.Payload, _agentQueues);
+                if (queuePaneId is not null)
+                {
+                    if (_chats.TryGetValue(queuePaneId, out var queuedChat))
+                    {
+                        queuedChat.DropQueuedBubbles(QueueFor(queuePaneId));
+                    }
+                    ChatChanged?.Invoke(this, new ChatChangedEventArgs(queuePaneId));
                 }
                 break;
             case "agent_event":

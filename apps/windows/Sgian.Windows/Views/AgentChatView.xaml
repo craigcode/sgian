@@ -8,6 +8,7 @@
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
         <StackPanel Spacing="4">
@@ -53,7 +54,13 @@
             </StackPanel>
         </Border>
 
-        <Grid Grid.Row="3" ColumnSpacing="8">
+        <!-- Prompts waiting for the running turn to end; rows are built in Refresh. -->
+        <ScrollViewer x:Name="QueueScroller" Grid.Row="3" Visibility="Collapsed" MaxHeight="132"
+                      VerticalScrollBarVisibility="Auto">
+            <StackPanel x:Name="QueuePanel" Spacing="4" AutomationProperties.Name="Queued prompts" />
+        </ScrollViewer>
+
+        <Grid Grid.Row="4" ColumnSpacing="8">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />

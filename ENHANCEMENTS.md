@@ -447,8 +447,11 @@ steer when the provider supports it mid-turn, queue otherwise.
   long-lived Codex backend on top of it: one process per pane, approvals
   per action, interrupt, resume, and a fallback to `exec`. Opt-in with
   `agent_codex_transport = "app-server"`; the default is still `exec`.
-- Open: the prompt queue and steering; Codex usage in the usage badge; the
-  ACP client; making the app-server the default once it has had real use.
+  The prompt queue: a prompt sent during a turn is steered into it (Codex
+  over the app-server) or waits its turn (every backend), with the queue
+  shown, and removable, in the web, macOS and Windows clients.
+- Open: Codex usage in the usage badge; the ACP client; making the
+  app-server the default once it has had real use.
 
 **Phase 4: `sgian mcp`.** An MCP server exposing pane control under the
 existing identity scopes and ledger, with an installer per agent and app.

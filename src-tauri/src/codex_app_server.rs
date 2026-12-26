@@ -194,6 +194,9 @@ pub(crate) struct Incoming {
     pub(crate) response: Option<Response>,
     /// The Codex version, from the `initialize` result.
     pub(crate) codex_version: Option<String>,
+    /// For a response to a turn, steer or interrupt request: the `seq` the
+    /// request was sent with, so the caller can tell which one was answered.
+    pub(crate) request_seq: Option<u64>,
 }
 
 /// One app-server connection's protocol state.
@@ -238,8 +241,7 @@ impl Session {
     }
 
     /// `turn/steer` to add a prompt to the running turn, or `None` when no
-    /// turn is running. Not sent yet: steering comes with the prompt queue.
-    #[allow(dead_code)]
+    /// turn is running.
     pub(crate) fn turn_steer(
         &self,
         seq: u64,
@@ -287,7 +289,13 @@ impl Session {
         let Some(kind) = id.as_str().and_then(RequestKind::from_id) else {
             return Incoming::default();
         };
-        let mut incoming = Incoming::default();
+        let mut incoming = Incoming {
+            request_seq: id
+                .as_str()
+                .and_then(|id| id.rsplit('-').next())
+                .and_then(|seq| seq.parse().ok()),
+            ..Incoming::default()
+        };
         if let Some(error) = raw.get("error") {
             let message = error
                 .get("message")

@@ -387,6 +387,73 @@ public sealed record WorkspaceSnapshot
     [JsonPropertyName("agent_usage")]
     public IReadOnlyDictionary<string, AgentUsage> AgentUsage { get; init; }
         = new Dictionary<string, AgentUsage>();
+
+    /// <summary>The wire form of <see cref="AgentQueues"/>: pane id to a JSON list of waiting prompts.</summary>
+    [JsonPropertyName("agent_queues")]
+    public IReadOnlyDictionary<string, JsonElement> AgentQueueValues { get; init; }
+        = new Dictionary<string, JsonElement>();
+
+    /// <summary>Prompts waiting for a pane's running turn to end, oldest first; only panes with any.</summary>
+    [JsonIgnore]
+    public IReadOnlyDictionary<string, IReadOnlyList<QueuedPrompt>> AgentQueues
+    {
+        get
+        {
+            var queues = new Dictionary<string, IReadOnlyList<QueuedPrompt>>(StringComparer.Ordinal);
+            foreach (var (paneId, value) in AgentQueueValues)
+            {
+                var queue = QueuedPrompt.List(value);
+                if (queue.Count > 0) queues[paneId] = queue;
+            }
+            return queues;
+        }
+    }
+}
+
+/// <summary>
+/// A prompt sent while an agent pane's turn was running, waiting to be sent as a turn of its own
+/// (<c>agent_queues</c> in the snapshot, <c>agent_queue</c> events).
+/// </summary>
+/// <param name="Id">Names the prompt for <c>remove_queued_agent_message</c>.</param>
+/// <param name="MessageId">The id this client sent the prompt with, when it was this client's.</param>
+public sealed record QueuedPrompt(string Id, string Text, string? MessageId = null)
+{
+    /// <summary>A queue from the wire, oldest first. Entries without an id or text are dropped.</summary>
+    public static IReadOnlyList<QueuedPrompt> List(JsonElement value)
+    {
+        var queue = new List<QueuedPrompt>();
+        if (value.ValueKind != JsonValueKind.Array) return queue;
+        foreach (var entry in value.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Object) continue;
+            if (!entry.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String) continue;
+            if (!entry.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String) continue;
+            var idText = id.GetString()!;
+            if (idText.Length == 0) continue;
+            var messageId = entry.TryGetProperty("message_id", out var message) && message.ValueKind == JsonValueKind.String
+                ? message.GetString()
+                : null;
+            queue.Add(new QueuedPrompt(idText, text.GetString()!, messageId));
+        }
+        return queue;
+    }
+
+    /// <summary>
+    /// Fold one <c>agent_queue</c> payload into the per-pane map: the payload holds the pane's whole queue.
+    /// Returns the pane id, or null when malformed.
+    /// </summary>
+    public static string? Apply(JsonElement payload, IDictionary<string, IReadOnlyList<QueuedPrompt>> queues)
+    {
+        if (payload.ValueKind != JsonValueKind.Object) return null;
+        if (!payload.TryGetProperty("pane_id", out var idElement) || idElement.ValueKind != JsonValueKind.String) return null;
+        if (!payload.TryGetProperty("queue", out var queueElement) || queueElement.ValueKind != JsonValueKind.Array) return null;
+        var paneId = idElement.GetString()!;
+        if (paneId.Length == 0) return null;
+        var queue = List(queueElement);
+        if (queue.Count == 0) queues.Remove(paneId);
+        else queues[paneId] = queue;
+        return paneId;
+    }
 }
 
 public sealed record CommandOk

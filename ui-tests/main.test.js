@@ -30,6 +30,7 @@ const KNOWN_COMMANDS = [
   "send_agent_message",
   "agent_approval",
   "interrupt_agent",
+  "remove_queued_agent_message",
   "client_holder",
   "take_lease",
   "release_lease",
@@ -304,6 +305,8 @@ async function stubInvoke(command, args = {}) {
       return { ok: true };
     case "interrupt_agent":
       if (interruptGate) return interruptGate;
+      return { ok: true };
+    case "remove_queued_agent_message":
       return { ok: true };
     case "resize_pane_terminal":
       if (resizeGates.length > 0) await resizeGates.shift();
@@ -1327,7 +1330,7 @@ describe("(T2) agent chat panes", () => {
     );
   });
 
-  it("composer Enter sends the message, appends the user bubble, and gates on busy", async () => {
+  it("composer Enter sends the message, appends the user bubble, and offers Interrupt", async () => {
     const root = chatRoot("pane-c");
     const input = root.querySelector(".chat-input");
     input.value = "hello agent";
@@ -1349,14 +1352,18 @@ describe("(T2) agent chat panes", () => {
         "hello agent",
       "user bubble",
     );
-    // The composer clears and disables while the turn runs; the action
-    // button becomes Interrupt.
+    // The composer clears and stays usable while the turn runs (a prompt
+    // typed now is steered or queued); with nothing typed the action button
+    // is Interrupt.
     expect(input.value).toBe("");
-    await waitFor(() => input.disabled === true, "composer disabled while busy");
-    expect(root.querySelector(".chat-send").textContent).toBe("Interrupt");
+    await waitFor(
+      () => root.querySelector(".chat-send").textContent === "Interrupt",
+      "Interrupt while busy",
+    );
+    expect(input.disabled).toBe(false);
   });
 
-  it("Interrupt while busy invokes interrupt_agent; turn_complete re-enables", async () => {
+  it("Interrupt while busy invokes interrupt_agent; turn_complete brings Send back", async () => {
     const root = chatRoot("pane-c");
     root.querySelector(".chat-send").click();
     await waitFor(
@@ -1367,10 +1374,73 @@ describe("(T2) agent chat panes", () => {
 
     agentEvent("pane-c", { kind: "turn_complete", subtype: "error_during_execution" });
     await waitFor(
-      () => root.querySelector(".chat-input").disabled === false,
-      "composer re-enabled",
+      () => root.querySelector(".chat-send").textContent === "Send",
+      "Send again after the turn",
     );
-    expect(root.querySelector(".chat-send").textContent).toBe("Send");
+  });
+
+  it("a prompt typed during a turn is sent and waits in the queue list, not as a bubble", async () => {
+    const root = chatRoot("pane-c");
+    const input = root.querySelector(".chat-input");
+    agentEvent("pane-c", { kind: "message_start" });
+    await waitFor(
+      () => root.querySelector(".chat-send").textContent === "Interrupt",
+      "turn running",
+    );
+    const sends = commandsInvoked("send_agent_message").length;
+    const bubbles = root.querySelectorAll(".chat-msg-user").length;
+    input.value = "next thing";
+    input.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+    );
+    await waitFor(
+      () => commandsInvoked("send_agent_message").length === sends + 1,
+      "send during a turn",
+    );
+    expect(commandsInvoked("send_agent_message").at(-1).args.text).toBe("next thing");
+    // It is not in the conversation until the daemon sends it.
+    expect(root.querySelectorAll(".chat-msg-user").length).toBe(bubbles);
+
+    listeners["agent-queue"]({
+      payload: {
+        pane_id: "pane-c",
+        queue: [
+          { id: "q1", text: "next thing" },
+          { id: "q2", text: "and another" },
+          { text: "no id, dropped" },
+        ],
+      },
+    });
+    await waitFor(
+      () => root.querySelectorAll(".chat-queue-item").length === 2,
+      "queue list",
+    );
+    expect(root.querySelector(".chat-queue-text").textContent).toBe("next thing");
+    expect(root.querySelector(".chat-queue-position").textContent).toBe("Next");
+
+    root.querySelectorAll(".chat-queue-remove")[1].click();
+    await waitFor(
+      () => commandsInvoked("remove_queued_agent_message").length === 1,
+      "remove_queued_agent_message",
+    );
+    expect(commandsInvoked("remove_queued_agent_message")[0].args).toEqual({
+      paneId: "pane-c",
+      id: "q2",
+    });
+
+    // The daemon sends the first one: it leaves the list and joins the chat.
+    listeners["agent-queue"]({ payload: { pane_id: "pane-c", queue: [] } });
+    agentEvent("pane-c", { kind: "user_message", text: "next thing" });
+    await waitFor(() => !root.querySelector(".chat-queue"), "queue list gone");
+    await waitFor(
+      () => root.querySelectorAll(".chat-msg-user").length === bubbles + 1,
+      "the sent prompt's bubble",
+    );
+    agentEvent("pane-c", { kind: "turn_complete", subtype: "success" });
+    await waitFor(
+      () => root.querySelector(".chat-send").textContent === "Send",
+      "Send again after the turn",
+    );
   });
 
   it("permission card Allow invokes agent_approval and clears the card", async () => {

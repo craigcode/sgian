@@ -1,12 +1,13 @@
 # Codex over the app-server
 
-Status: steps 1 and 2 of the build order are built (2026-12-26): the
-protocol module, `src-tauri/src/codex_app_server.rs`, and the long-lived
-backend that uses it, both with tests. It is opt-in, so Codex panes run
-`codex exec` unless `agent_codex_transport` says otherwise. Checked against
-the installed Codex 0.179.0: a turn, a declined command approval, a restart
-that resumed the thread, and an interrupt. What is still unverified is
-listed at the end.
+Status: steps 1 to 3 of the build order are built (2026-12-26): the
+protocol module, `src-tauri/src/codex_app_server.rs`, the long-lived
+backend that uses it, and the prompt queue with steering, all with tests.
+The backend is opt-in, so Codex panes run `codex exec` unless
+`agent_codex_transport` says otherwise; the queue is for every agent pane.
+Checked against the installed Codex 0.179.0: a turn, a declined command
+approval, a restart that resumed the thread, an interrupt, and a prompt
+steered into a running turn. What is still unverified is listed at the end.
 
 ## Why
 
@@ -112,26 +113,40 @@ it.
 `turn/start` with `threadId`, `input: [{ type: "text", text }]` and
 `clientUserMessageId` set to the client's `message_id`.
 
-The first prompt can arrive before `thread/start` has answered (the session
-is spawned by the same request that sends the prompt). It waits in the
-pane's queue, below, and is sent when the thread id arrives. If the
-handshake fails, it is sent through the fallback instead.
+The handshake finishes before the session is committed, so the thread is
+open by the time a prompt can be sent. If the handshake fails, the prompt
+goes through the fallback instead.
 
 ## Steering and the prompt queue
 
 A prompt sent while a turn runs is no longer an error:
 
 - **Codex over the app-server:** `turn/steer` with `threadId`,
-  `expectedTurnId` and the input. If Codex refuses because the turn has just
-  ended, the prompt goes on the queue.
-- **Every other backend:** the prompt goes on the queue and is sent when the
-  reader sees `turn_complete`.
+  `expectedTurnId` and the input, when nothing is already waiting (a prompt
+  never jumps ahead of queued ones). Codex answers with the turn id; the
+  prompt's `user_message` event, marked `steered`, is written then. If
+  Codex refuses because the turn has just ended ("no active turn to
+  steer"), the prompt goes to the front of the queue. A steer sent before
+  the turn's id is known is queued.
+- **Every other backend:** the prompt goes on the queue and is sent as a
+  turn of its own when the running one ends.
 
 The queue is per pane, in memory, bounded (8 prompts, each under the
-existing size cap) and visible: pane state lists the queued prompts, an
-event reports each change, and a client can remove one. It does not survive
-a daemon restart. An interrupt stops the turn and leaves the queue alone; a
-person who wants neither clears it.
+existing size cap) and visible: the snapshot lists the queued prompts
+(`agent_queues`), an `agent_queue` event reports each change, and a client
+can remove one (`remove_queued_agent_message`). It does not survive a
+daemon restart, and it goes when the pane is closed or restarted or its
+process exits. An interrupt stops the turn and leaves the queue alone, so
+the next prompt starts; a person who wants neither removes what is queued.
+
+The daemon's loop sends the next prompt: every pass it looks for a live
+pane with something waiting and no turn running, and hands those to a
+short-lived thread (sending can take a checkpoint first). A prompt that
+cannot be sent when its turn comes is dropped with an `error` event.
+
+When Codex is steered mid-message, it starts a new `agentMessage` item
+without completing the one it was writing. The pane shows that as a new
+message start, which closes the old one.
 
 ## Approvals
 
@@ -231,15 +246,16 @@ the app-server path has had real use, then flips. Consultation panes stay on
 2. The long-lived backend behind `agent_codex_transport`, with approvals,
    interrupt, resume and the fallback. Built.
 3. The prompt queue and steering, in the daemon, the wire contract and the
-   clients.
+   clients. Built.
 4. Codex usage in the usage badge.
 5. The ACP client (Antigravity and the registry agents), in a note of its
    own.
 
 ## Still to verify
 
-- `turn/steer` against a live turn, including its answer when the turn has
-  ended.
+- The queue list and the Queue button in a running client. The web and
+  macOS code is covered by tests, not by a look at the app; the Windows
+  code is compiled by CI only.
 - The writable root under `workspace-write`. The module sends the pane's
   cwd as the thread's `cwd` and no explicit root, on the understanding that
   Codex makes the cwd writable in that mode. The `exec` path pins the root

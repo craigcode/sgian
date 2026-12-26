@@ -14,6 +14,12 @@ printf 'argv %s\n' "$*" >> "$LOG"
 if [ "$1" = "exec" ]; then
   prompt="$(cat)"
   printf 'exec-prompt %s\n' "$prompt" >> "$LOG"
+  case "$prompt" in *HOLD*)
+    # Stay in the turn until the test lets go (or 30 s pass).
+    tries=0
+    while [ ! -e "$LOG.go" ] && [ "$tries" -lt 300 ]; do sleep 0.1; tries=$((tries + 1)); done
+    ;;
+  esac
   printf '%s\n' '{"type":"thread.started","thread_id":"exec-thread-1"}'
   printf '{"type":"item.completed","item":{"id":"msg_1","type":"agent_message","text":"exec echo: %s"}}\n' "$prompt"
   printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
@@ -55,6 +61,20 @@ while IFS= read -r line; do
   *) reply "codex reply" ;;
   esac
   ;;
+*'"method":"turn/steer"'*)
+  id="$(printf '%s' "$line" | sed 's/.*"id":"\(sgian-steer-[0-9]*\)".*/\1/')"
+  case "$line" in
+  *REFUSE*)
+    # The turn ends just as the prompt arrives.
+    printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thr_fake_1","turn":{"id":"turn_1","status":"completed"}}}'
+    printf '%s\n' "{\"id\":\"$id\",\"error\":{\"code\":-32600,\"message\":\"no active turn to steer\"}}"
+    ;;
+  *)
+    printf '%s\n' "{\"id\":\"$id\",\"result\":{\"turnId\":\"turn_1\"}}"
+    reply "steered reply"
+    ;;
+  esac
+  ;;
 *'"decision":"accept"'*) reply "ran it" ;;
 *'"decision":"decline"'*) reply "skipped it" ;;
 *'"method":"turn/interrupt"'*)
@@ -89,6 +109,11 @@ impl FakeCodex {
             bin,
             log,
         }
+    }
+
+    /// Let every `HOLD` turn of the exec fake finish.
+    fn release_held_turns(&self) {
+        fs::write(format!("{}.go", self.log.display()), "").expect("write gate");
     }
 
     fn log(&self) -> String {
@@ -615,5 +640,268 @@ fn real_codex_app_server_turn_approval_resume_and_interrupt() {
         .expect("turn_complete");
     eprintln!("turn 4: {last}");
     assert_eq!(last["subtype"], json!("interrupted"));
+    daemon.shutdown();
+}
+
+#[cfg(unix)]
+fn send_reply(client: &DaemonClient, pane_id: &str, text: &str) -> Result<Value, String> {
+    client.request::<Value>(DaemonRequest::SendAgentMessage {
+        message_id: None,
+        pane_id: pane_id.to_string(),
+        text: text.to_string(),
+    })
+}
+
+#[cfg(unix)]
+fn queued(client: &DaemonClient, pane_id: &str) -> Vec<String> {
+    client
+        .request::<WorkspaceSnapshot>(DaemonRequest::BootstrapWorkspace)
+        .expect("bootstrap")
+        .agent_queues
+        .get(pane_id)
+        .map(|queue| queue.iter().map(|prompt| prompt.text.clone()).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_app_server_steers_a_prompt_into_the_running_turn() {
+    let fake = FakeCodex::install("ok");
+    let (daemon, _cwd) = fake.daemon();
+    let client = daemon.client();
+    let pane = codex_pane(&client);
+
+    send(&client, &pane.id, "HANG here");
+    wait_for(|| fake.log().contains(r#""method":"turn/start""#));
+    // Poll until the steer is taken: before `turn/started` is read the
+    // prompt would be queued instead.
+    let mut reply = json!(null);
+    for _ in 0..500 {
+        reply = send_reply(&client, &pane.id, "also this").expect("send during a turn");
+        if reply["steered"] == json!(true) {
+            break;
+        }
+        client
+            .request::<CommandOk>(DaemonRequest::RemoveQueuedAgentMessage {
+                pane_id: pane.id.clone(),
+                id: reply["queue_id"].as_str().expect("queue id").to_string(),
+            })
+            .expect("remove the early prompt");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(reply["steered"], json!(true), "{reply}");
+
+    let events = wait_for_events(&client, &pane.id, "turn_complete", 1);
+    assert_eq!(texts(&events), vec!["steered reply"]);
+    let prompts: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["kind"] == "user_message")
+        .collect();
+    assert_eq!(prompts.len(), 2, "{events:?}");
+    assert_eq!(prompts[1]["text"], json!("also this"));
+    assert_eq!(prompts[1]["steered"], json!(true));
+    assert!(prompts[0].get("steered").is_none());
+    let log = fake.log();
+    assert_eq!(log.matches(r#""method":"turn/start""#).count(), 1, "{log}");
+    assert!(log.contains(r#""expectedTurnId":"turn_1""#), "{log}");
+    assert!(queued(&client, &pane.id).is_empty());
+    daemon.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_app_server_refused_steer_becomes_the_next_turn() {
+    let fake = FakeCodex::install("ok");
+    let (daemon, _cwd) = fake.daemon();
+    let client = daemon.client();
+    let pane = codex_pane(&client);
+
+    send(&client, &pane.id, "HANG here");
+    wait_for(|| fake.log().contains(r#""method":"turn/start""#));
+    let mut reply = json!(null);
+    for _ in 0..500 {
+        reply = send_reply(&client, &pane.id, "REFUSE then run").expect("send during a turn");
+        if reply["steered"] == json!(true) {
+            break;
+        }
+        client
+            .request::<CommandOk>(DaemonRequest::RemoveQueuedAgentMessage {
+                pane_id: pane.id.clone(),
+                id: reply["queue_id"].as_str().expect("queue id").to_string(),
+            })
+            .expect("remove the early prompt");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(reply["steered"], json!(true), "{reply}");
+
+    // Codex refused it as the turn ended, so it ran as a turn of its own.
+    let events = wait_for_events(&client, &pane.id, "turn_complete", 2);
+    assert_eq!(texts(&events), vec!["codex reply"]);
+    let prompts: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["kind"] == "user_message")
+        .collect();
+    assert_eq!(prompts.len(), 2, "{events:?}");
+    assert_eq!(prompts[1]["text"], json!("REFUSE then run"));
+    assert!(prompts[1].get("steered").is_none(), "{events:?}");
+    let log = fake.log();
+    assert_eq!(log.matches(r#""method":"turn/start""#).count(), 2, "{log}");
+    assert!(queued(&client, &pane.id).is_empty());
+    daemon.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn prompts_sent_during_a_turn_queue_in_order_and_can_be_removed() {
+    // `broken` puts the pane on `codex exec`: one process a turn, nothing
+    // to steer.
+    let fake = FakeCodex::install("broken");
+    let (daemon, _cwd) = fake.daemon();
+    let client = daemon.client();
+    let pane = codex_pane(&client);
+
+    send(&client, &pane.id, "HOLD first");
+    let second = send_reply(&client, &pane.id, "second").expect("queue second");
+    assert_eq!(second["queued"], json!(true), "{second}");
+    let third = send_reply(&client, &pane.id, "third").expect("queue third");
+    let fourth = send_reply(&client, &pane.id, "fourth").expect("queue fourth");
+    assert_eq!(queued(&client, &pane.id), vec!["second", "third", "fourth"]);
+
+    client
+        .request::<CommandOk>(DaemonRequest::RemoveQueuedAgentMessage {
+            pane_id: pane.id.clone(),
+            id: third["queue_id"].as_str().expect("id").to_string(),
+        })
+        .expect("remove third");
+    assert_eq!(queued(&client, &pane.id), vec!["second", "fourth"]);
+    let gone = client
+        .request::<CommandOk>(DaemonRequest::RemoveQueuedAgentMessage {
+            pane_id: pane.id.clone(),
+            id: third["queue_id"].as_str().expect("id").to_string(),
+        })
+        .expect_err("already removed");
+    assert!(gone.contains("queued prompt not found"), "{gone}");
+    assert_ne!(fourth["queue_id"], second["queue_id"]);
+    fake.release_held_turns();
+
+    let events = wait_for_events(&client, &pane.id, "turn_complete", 3);
+    assert_eq!(
+        texts(&events),
+        vec![
+            "exec echo: HOLD first",
+            "exec echo: second",
+            "exec echo: fourth"
+        ]
+    );
+    // Each prompt enters the conversation when it is sent, not when queued.
+    let order: Vec<&str> = events
+        .iter()
+        .filter(|event| event["kind"] == "user_message" || event["kind"] == "turn_complete")
+        .map(|event| event["kind"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            "user_message",
+            "turn_complete",
+            "user_message",
+            "turn_complete",
+            "user_message",
+            "turn_complete"
+        ]
+    );
+    assert!(queued(&client, &pane.id).is_empty());
+    daemon.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn the_prompt_queue_is_bounded_and_goes_with_the_pane() {
+    let fake = FakeCodex::install("broken");
+    let (daemon, _cwd) = fake.daemon();
+    let client = daemon.client();
+    let pane = codex_pane(&client);
+
+    send(&client, &pane.id, "HOLD first");
+    for index in 0..AGENT_QUEUE_MAX {
+        send_reply(&client, &pane.id, &format!("HOLD waiting {index}")).expect("queue");
+    }
+    let full = send_reply(&client, &pane.id, "one too many").expect_err("queue is full");
+    assert!(full.contains("prompt queue is full"), "{full}");
+    assert_eq!(queued(&client, &pane.id).len(), AGENT_QUEUE_MAX);
+
+    // An interrupt ends the turn and leaves the queue: the next one starts.
+    client
+        .request::<CommandOk>(DaemonRequest::InterruptAgent {
+            pane_id: pane.id.clone(),
+        })
+        .expect("interrupt");
+    wait_for(|| queued(&client, &pane.id).len() == AGENT_QUEUE_MAX - 1);
+
+    // A restart drops what is still waiting.
+    client
+        .request::<Value>(DaemonRequest::RestartPaneTerminal {
+            pane_id: pane.id.clone(),
+        })
+        .expect("restart");
+    assert!(queued(&client, &pane.id).is_empty());
+    daemon.shutdown();
+}
+
+/// Steering against the installed Codex. Not run by default (see the other
+/// `real_codex` test): `cargo test --lib real_codex -- --ignored --nocapture`
+#[cfg(unix)]
+#[test]
+#[ignore = "runs the installed Codex and uses its quota"]
+fn real_codex_app_server_steers_a_running_turn() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let config = Config {
+        shell: Some("/bin/cat".to_string()),
+        agent_codex_transport: Some("app-server".to_string()),
+        ..Default::default()
+    };
+    let daemon = TestDaemon::spawn_with_cwd(config, cwd.path().to_path_buf());
+    let client = daemon.client();
+    let pane = codex_pane(&client);
+    let wait = |kind: &str| -> Vec<Value> {
+        for _ in 0..1800 {
+            let events = pane_events(&client, &pane.id);
+            if events.iter().any(|event| event["kind"] == kind) {
+                return events;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        panic!("never saw {kind}: {:?}", pane_events(&client, &pane.id));
+    };
+    send(
+        &client,
+        &pane.id,
+        "Write the numbers from 1 to 300, one per line, with a short sentence after each.",
+    );
+    wait("text_delta");
+    let reply = send_reply(
+        &client,
+        &pane.id,
+        "Stop counting now. Reply with the single word ZEBRA and nothing else.",
+    )
+    .expect("send during the turn");
+    eprintln!("reply: {reply}");
+    assert_eq!(reply["steered"], json!(true), "{reply}");
+    let events = wait("turn_complete");
+    let said = texts(&events).concat();
+    eprintln!("tail: {:?}", &said[said.len().saturating_sub(60)..]);
+    assert!(said.contains("ZEBRA"), "the steer was not followed");
+    assert!(events
+        .iter()
+        .any(|event| event["kind"] == "user_message" && event["steered"] == json!(true)));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["kind"] == "turn_complete")
+            .count(),
+        1,
+        "one turn, not two"
+    );
+    assert!(queued(&client, &pane.id).is_empty());
     daemon.shutdown();
 }

@@ -579,3 +579,40 @@ func daemonRoundTrip() async throws {
     let good = try JSONDecoder().decode(AgentPaneInfo.self, from: Data(#"{"agent":"build","attention":"working","status":{"state":"working","progress":75}}"#.utf8))
     #expect(good.status?.progress == 75)
 }
+
+@Test func promptQueueDecodesFoldsEventsAndDropsQueuedBubbles() throws {
+    let json = #"{"panes":[],"cwd":"/w","agent_queues":{"p1":[{"id":"q1","text":"first"},{"id":"q2","text":"second","message_id":"m-2"},{"text":"no id"},7],"p2":[]}}"#
+    let snapshot = try JSONDecoder().decode(WorkspaceSnapshot.self, from: Data(json.utf8))
+    #expect(snapshot.agentQueues["p1"] == [
+        QueuedPrompt(id: "q1", text: "first", messageID: nil),
+        QueuedPrompt(id: "q2", text: "second", messageID: "m-2"),
+    ], "a bad entry does not hide the rest")
+    #expect(snapshot.agentQueues["p2"] == nil, "an empty queue is not listed")
+
+    // A snapshot from a daemon without the queue still decodes.
+    let old = try JSONDecoder().decode(WorkspaceSnapshot.self, from: Data(#"{"panes":[],"cwd":"/w"}"#.utf8))
+    #expect(old.agentQueues.isEmpty)
+
+    // Each event carries the pane's whole queue; an empty one clears it.
+    var queues = snapshot.agentQueues
+    let shorter = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"event":"agent_queue","pane_id":"p1","queue":[{"id":"q2","text":"second"}]}"#.utf8))
+    #expect(QueuedPrompt.apply(event: shorter, to: &queues))
+    #expect(queues["p1"]?.map(\.id) == ["q2"])
+    let malformed = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"event":"agent_queue","pane_id":"p1"}"#.utf8))
+    #expect(QueuedPrompt.apply(event: malformed, to: &queues) == false)
+    #expect(queues["p1"]?.count == 1)
+    let empty = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"event":"agent_queue","pane_id":"p1","queue":[]}"#.utf8))
+    #expect(QueuedPrompt.apply(event: empty, to: &queues))
+    #expect(queues["p1"] == nil)
+
+    // A prompt this client showed at once, and the daemon queued, leaves the
+    // conversation until the daemon sends it.
+    var chat = AgentChatState()
+    chat.appendUserMessage("shown early", messageID: "m-2")
+    chat.appendUserMessage("sent for real", messageID: "m-3")
+    chat.dropQueuedBubbles(snapshot.agentQueues["p1"] ?? [])
+    #expect(chat.messages.map(\.text) == ["sent for real"])
+    let sent = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"kind":"user_message","text":"shown early","message_id":"m-2","seq":1}"#.utf8))
+    chat.apply(sent)
+    #expect(chat.messages.map(\.text) == ["sent for real", "shown early"])
+}

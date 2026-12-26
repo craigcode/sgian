@@ -459,11 +459,14 @@ struct WorkspaceSnapshot: Codable, Sendable {
     var outputWarnings: [String: OutputTricks]
     /// Per-pane usage from Claude Code's status line; absent until reported.
     var agentUsage: [String: AgentUsage]
+    /// Prompts waiting for a pane's running turn to end; only panes with any.
+    var agentQueues: [String: [QueuedPrompt]]
 
     enum CodingKeys: String, CodingKey {
         case panes, cwd, layout, scrollback, sizes, leases, projects
         case outputWarnings = "output_warnings"
         case agentUsage = "agent_usage"
+        case agentQueues = "agent_queues"
         case activePaneID = "active_pane_id"
         case paneStates = "pane_states"
         case agentStates = "agent_states"
@@ -489,6 +492,51 @@ struct WorkspaceSnapshot: Codable, Sendable {
         outputWarnings = warnings.filter { $0.value.total > 0 }
         let usage = try container.decodeIfPresent([String: AgentUsage].self, forKey: .agentUsage) ?? [:]
         agentUsage = usage.filter { !$0.value.isEmpty }
+        let queues = try container.decodeIfPresent([String: JSONValue].self, forKey: .agentQueues) ?? [:]
+        agentQueues = queues.mapValues(QueuedPrompt.list(from:)).filter { !$0.value.isEmpty }
+    }
+}
+
+/// A prompt sent while an agent pane's turn was running, waiting to be sent
+/// as a turn of its own (`agent_queues` in the snapshot, `agent_queue`
+/// events).
+struct QueuedPrompt: Codable, Equatable, Sendable, Identifiable {
+    /// Names the prompt for `remove_queued_agent_message`.
+    let id: String
+    let text: String
+    /// The id this client sent the prompt with, when it was this client's.
+    var messageID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, text
+        case messageID = "message_id"
+    }
+
+    /// A queue from the wire, oldest first. Entries without an id or text
+    /// are dropped, so one bad entry never hides the rest.
+    static func list(from value: JSONValue?) -> [QueuedPrompt] {
+        (value?.arrayValue ?? []).compactMap { entry in
+            guard let id = entry["id"]?.stringValue, !id.isEmpty,
+                  let text = entry["text"]?.stringValue
+            else { return nil }
+            return QueuedPrompt(id: id, text: text, messageID: entry["message_id"]?.stringValue)
+        }
+    }
+
+    /// Fold one `agent_queue` event into the per-pane map: the event holds
+    /// the pane's whole queue. False when malformed.
+    @discardableResult
+    static func apply(event: JSONValue, to queues: inout [String: [QueuedPrompt]]) -> Bool {
+        guard let paneID = event["pane_id"]?.stringValue, !paneID.isEmpty,
+              event["queue"]?.arrayValue != nil
+        else { return false }
+        let queue = list(from: event["queue"])
+        if queue.isEmpty {
+            queues.removeValue(forKey: paneID)
+        } else {
+            queues[paneID] = queue
+        }
+        return true
     }
 }
 

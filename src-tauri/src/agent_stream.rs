@@ -1017,6 +1017,94 @@ pub(crate) struct AgentShared {
     /// The app-server protocol state (thread and turn ids) of a
     /// `CodexAppServer` session; `None` for every other backend.
     pub(crate) codex: Option<crate::codex_app_server::Session>,
+    /// Prompts sent while a turn was running, oldest first. The next one is
+    /// sent when the turn ends. In memory only.
+    pub(crate) queue: VecDeque<QueuedPrompt>,
+    /// Prompts written to Codex as `turn/steer` and not yet answered, by
+    /// request seq. Accepted ones join the conversation; refused ones go to
+    /// the front of the queue.
+    pub(crate) steers: HashMap<u64, QueuedPrompt>,
+    /// Source of queue ids (`q1`, `q2`, ...), per session.
+    pub(crate) next_queue_id: u64,
+}
+
+/// The most prompts one pane holds waiting.
+pub(crate) const AGENT_QUEUE_MAX: usize = 8;
+
+/// A prompt waiting for the pane's running turn to end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedPrompt {
+    /// Names the prompt for `remove_queued_agent_message`.
+    pub id: String,
+    pub text: String,
+    /// The sender's own id for the prompt, as given to `send_agent_message`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+}
+
+/// Tell every client what a pane's queue now holds.
+#[cfg(any(unix, windows))]
+pub(crate) fn broadcast_agent_queue(
+    router: &OutputRouter,
+    pane_id: &str,
+    queue: Vec<QueuedPrompt>,
+) {
+    router.broadcast(&DaemonEvent::AgentQueue {
+        pane_id: pane_id.to_string(),
+        queue,
+    });
+}
+
+/// Drop everything a session still holds waiting, and say so if there was
+/// anything: the process that would have taken it is gone.
+#[cfg(any(unix, windows))]
+pub(crate) fn clear_agent_queue(router: &OutputRouter, pane_id: &str, shared: &Mutex<AgentShared>) {
+    let had_any = shared
+        .lock()
+        .map(|mut shared| {
+            let had_any = !shared.queue.is_empty() || !shared.steers.is_empty();
+            shared.queue.clear();
+            shared.steers.clear();
+            had_any
+        })
+        .unwrap_or(false);
+    if had_any {
+        broadcast_agent_queue(router, pane_id, Vec::new());
+    }
+}
+
+/// Codex answered a `turn/steer`. Accepted: the prompt joins the
+/// conversation, returned as its `user_message` event. Refused (the turn
+/// had just ended): it goes to the front of the queue, to be sent as a turn
+/// of its own.
+#[cfg(any(unix, windows))]
+fn codex_settle_steer(
+    router: &OutputRouter,
+    pane_id: &str,
+    shared: &Mutex<AgentShared>,
+    incoming: &crate::codex_app_server::Incoming,
+) -> Option<Value> {
+    use crate::codex_app_server::RequestKind;
+    let response = incoming.response.as_ref()?;
+    if response.kind != RequestKind::Steer {
+        return None;
+    }
+    let seq = incoming.request_seq?;
+    let mut guard = shared.lock().ok()?;
+    let prompt = guard.steers.remove(&seq)?;
+    if response.error.is_none() {
+        return Some(json!({
+            "kind": "user_message",
+            "text": prompt.text,
+            "message_id": prompt.message_id,
+            "steered": true,
+        }));
+    }
+    guard.queue.push_front(prompt);
+    let queue = guard.queue.iter().cloned().collect();
+    drop(guard);
+    broadcast_agent_queue(router, pane_id, queue);
+    None
 }
 
 /// (T2) The daemon's answer to a permission request.
@@ -2710,7 +2798,10 @@ pub(crate) fn agent_reader_main(ctx: AgentReaderCtx) {
             {
                 let _ = queue_agent_stdin(&input, &pane_id, &line);
             }
-            codex_incoming_events(incoming)
+            let steered = codex_settle_steer(&router, &pane_id, &shared, &incoming);
+            let mut events = codex_incoming_events(incoming);
+            events.extend(steered);
+            events
         } else {
             if let Some(response) = (adapter.immediate_reply)(&raw) {
                 if let Ok(line) = serde_json::to_string(&response) {
@@ -2777,6 +2868,7 @@ pub(crate) fn agent_reader_main(ctx: AgentReaderCtx) {
     reaped.store(true, Ordering::SeqCst);
     deny_agent_pending(&shared, "process_exit");
     agent_end_turn(&shared);
+    clear_agent_queue(&router, &pane_id, &shared);
 
     // Generation-checked single claim, exactly like the PTY reader: only the
     // current generation reports the exit (PaneEnded fires once per
@@ -3701,6 +3793,35 @@ impl TerminalStore {
 
     /// (T2) The live session's stdin handle + shared state for request
     /// handlers (None when the pane has no committed agent session).
+    /// What each pane holds waiting, for the bootstrap snapshot. Panes with
+    /// nothing waiting are left out.
+    pub(crate) fn agent_queues(&self) -> HashMap<String, Vec<QueuedPrompt>> {
+        self.agent_sessions
+            .iter()
+            .filter_map(|(pane_id, session)| {
+                let shared = session.shared.lock().ok()?;
+                (!shared.queue.is_empty())
+                    .then(|| (pane_id.clone(), shared.queue.iter().cloned().collect()))
+            })
+            .collect()
+    }
+
+    /// Live panes with a prompt waiting and no turn running: the ones whose
+    /// next prompt can be sent now.
+    pub(crate) fn agent_queues_ready(&self) -> Vec<String> {
+        self.agent_sessions
+            .iter()
+            .filter(|(pane_id, session)| {
+                self.is_live(pane_id)
+                    && session
+                        .shared
+                        .lock()
+                        .is_ok_and(|shared| !shared.turn_running && !shared.queue.is_empty())
+            })
+            .map(|(pane_id, _)| pane_id.clone())
+            .collect()
+    }
+
     pub(crate) fn agent_session_handles(&self, pane_id: &str) -> Option<AgentSessionHandles> {
         self.agent_sessions.get(pane_id).map(|session| {
             (

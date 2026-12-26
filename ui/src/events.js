@@ -13,6 +13,9 @@ import {
   createAgentChat,
   applyAgentEvent,
   clampAgentChatToPaneEnded,
+  normalizeAgentQueue,
+  agentQueueEquals,
+  dropQueuedBubbles,
 } from "./agent.js";
 import {
   normalizeOutputWarning,
@@ -247,6 +250,24 @@ export function handleOutputWarning(state, payload, callbacks) {
 }
 
 /**
+ * Handle an `agent-queue` event: the prompts waiting for the pane's running
+ * turn to end, the whole list each time. Same unknown-pane guard as the
+ * other handlers.
+ */
+export function handleAgentQueue(state, payload, callbacks) {
+  const paneId = payload.pane_id || payload.paneId;
+  if (!paneId) return;
+  if (!state.panes.has(paneId)) return;
+  if (!state.agentQueues) state.agentQueues = new Map();
+  const next = normalizeAgentQueue(payload.queue);
+  const dropped = dropQueuedBubbles(state.chats?.get(paneId), next);
+  if (!dropped && agentQueueEquals(state.agentQueues.get(paneId), next)) return;
+  if (next.length) state.agentQueues.set(paneId, next);
+  else state.agentQueues.delete(paneId);
+  callbacks.render();
+}
+
+/**
  * Handle an `agent-usage` event: a Claude Code session under the pane
  * reported its model, context fill and rate-limit windows through the
  * status line. Same unknown-pane guard as the other handlers.
@@ -354,6 +375,7 @@ export function handlePaneClosed(state, payload, callbacks) {
   state.lastActivityMs?.delete(paneId);
   state.outputWarnings?.delete(paneId);
   state.agentUsage?.delete(paneId);
+  state.agentQueues?.delete(paneId);
   state.leases?.delete(paneId);
   // (T2) The pane's chat goes with it (mirrors the agentStates drop).
   state.chats?.delete(paneId);

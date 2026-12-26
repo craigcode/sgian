@@ -108,7 +108,7 @@ The native clients currently use:
 - `ensure_pane_terminal`, `restart_pane_terminal`
 - `write_to_pane`, `resize_pane_terminal`, `set_active_pane`
 - `create_agent_pane_with_spec`, `send_agent_message`
-- `agent_approval`, `interrupt_agent`
+- `agent_approval`, `interrupt_agent`, `remove_queued_agent_message`
 
 Daemons advertising the `lease` capability also accept
 `take_lease {pane_id, holder, force?, why?}`, `release_lease {pane_id, holder,
@@ -266,6 +266,37 @@ too. When anything was counted, the event carries `scrubbed`, an
 beside which characters were removed. Additive; the per-pane conversation
 log holds the scrubbed text.
 
+Daemons advertising the `prompt-queue` capability accept
+`send_agent_message` while the pane's turn is running. The prompt is not
+refused; the reply says what became of it:
+
+- `{ ok: true }`: no turn was running, and the prompt started one.
+- `{ ok: true, steered: true }`: it was added to the running turn. Only
+  Codex over the app-server does this, and only when nothing is waiting
+  ahead of it. Its `user_message` event carries `steered: true` and arrives
+  once Codex accepts it; if Codex refuses (the turn had just ended), the
+  prompt goes to the front of the queue.
+- `{ ok: true, queued: true, queue_id }`: it waits in the pane's queue and
+  is sent as a turn of its own when the running turn ends, oldest first.
+  Its `user_message` event arrives when it is sent, not when it is queued,
+  so a client must not show it in the conversation before then.
+
+The queue holds 8 prompts a pane; a ninth is an error. It is in memory:
+it does not survive a daemon restart, and closing or restarting the pane,
+or its process exiting, empties it. An interrupt ends the turn and leaves
+the queue, so the next waiting prompt then starts. A prompt that cannot be
+sent when its turn comes is dropped with an `error` event in the pane.
+
+The bootstrap snapshot may carry `agent_queues` (pane_id → `[{ id, text,
+message_id? }]`, oldest first, only for panes with something waiting).
+Subscribers receive `agent_queue { pane_id, queue }` after every change,
+with the whole list (empty when nothing waits).
+`remove_queued_agent_message { pane_id, id }` takes one prompt off; it
+fails if that prompt is no longer waiting. Under a keyboard lease it needs
+the same write access as `send_agent_message`. A daemon without the
+capability answers a send during a turn with an error ("agent turn already
+in progress"), as before.
+
 The bootstrap snapshot may carry `agent_usage` (pane_id → `{ model?,
 model_id?, context_used_percentage?, context_window_size?, five_hour?,
 seven_day?, total_cost_cents?, session_id?, updated_at_ms }`, windows as
@@ -373,7 +404,8 @@ and `old_path` for a rename.
 
 The native clients handle `pty_output`, `pane_ended`, `pane_created`,
 `pane_closed`, `pane_renamed`, `agent_state`, `agent_event`, `lease_state`,
-`projects_changed`, `output_warning` and `agent_usage`. Unknown events are
+`projects_changed`, `output_warning`, `agent_usage` and `agent_queue`.
+Unknown events are
 ignored for forward compatibility. Subscription disconnects are retried;
 the daemon and its sessions are never tied to the client process lifetime.
 
