@@ -391,5 +391,25 @@ every reviewer.
    A live group of Codex and Antigravity answered the same question in 14
    seconds, the slower reviewer's time, not the sum.
 
+   Two installed agents then asked a group themselves, headless, with the
+   binary built from main after step 5 merged and the three tools allowed
+   for the session. Each asked Codex and Antigravity, in one call, whether
+   an `add()` that subtracts really adds:
+
+   | Asker       | Codex (`sandboxed`) | Antigravity (`deny-rules`) | Whole run |
+   |-------------|---------------------|----------------------------|-----------|
+   | Claude Code | correct, 9 s        | correct, 16 s              | 35 s      |
+   | Antigravity | correct, 13 s       | correct, 16 s              | 40 s      |
+
+   - Both askers loaded the installed skill first, unprompted, sent one
+     `sgian_consult` with `reviewers`, and got both answers from one
+     `sgian_consult_result` on the `group_id`.
+   - Each reviewer ran in its own pane; `sgian ctl ledger PANE --verify`
+     passed for all four panes, and the test repository was unchanged.
+   - Antigravity asked an Antigravity reviewer, as the test prompt told it
+     to, and was not refused. Nothing in the daemon stops an asker from
+     choosing its own provider, and that answer is not an independent one;
+     only the skill tells an asker to pick a reviewer from another provider.
+
 Each step ends with something usable; step 1 alone gives Claude Code a
 sandboxed Codex reviewer with a receipt.
