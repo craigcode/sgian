@@ -14,7 +14,12 @@ printf 'argv %s\n' "$*" >> "$LOG"
 if [ "$1" = "exec" ]; then
   prompt="$(cat)"
   printf 'exec-prompt %s\n' "$prompt" >> "$LOG"
-  case "$prompt" in *SLOWER*) sleep 5 ;; *SLOW*) sleep 1 ;; esac
+  case "$prompt" in *HOLD*)
+    # Stay in the turn until the test lets go (or 30 s pass).
+    tries=0
+    while [ ! -e "$LOG.go" ] && [ "$tries" -lt 300 ]; do sleep 0.1; tries=$((tries + 1)); done
+    ;;
+  esac
   printf '%s\n' '{"type":"thread.started","thread_id":"exec-thread-1"}'
   printf '{"type":"item.completed","item":{"id":"msg_1","type":"agent_message","text":"exec echo: %s"}}\n' "$prompt"
   printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
@@ -104,6 +109,11 @@ impl FakeCodex {
             bin,
             log,
         }
+    }
+
+    /// Let every `HOLD` turn of the exec fake finish.
+    fn release_held_turns(&self) {
+        fs::write(format!("{}.go", self.log.display()), "").expect("write gate");
     }
 
     fn log(&self) -> String {
@@ -750,7 +760,7 @@ fn prompts_sent_during_a_turn_queue_in_order_and_can_be_removed() {
     let client = daemon.client();
     let pane = codex_pane(&client);
 
-    send(&client, &pane.id, "SLOW first");
+    send(&client, &pane.id, "HOLD first");
     let second = send_reply(&client, &pane.id, "second").expect("queue second");
     assert_eq!(second["queued"], json!(true), "{second}");
     let third = send_reply(&client, &pane.id, "third").expect("queue third");
@@ -772,12 +782,13 @@ fn prompts_sent_during_a_turn_queue_in_order_and_can_be_removed() {
         .expect_err("already removed");
     assert!(gone.contains("queued prompt not found"), "{gone}");
     assert_ne!(fourth["queue_id"], second["queue_id"]);
+    fake.release_held_turns();
 
     let events = wait_for_events(&client, &pane.id, "turn_complete", 3);
     assert_eq!(
         texts(&events),
         vec![
-            "exec echo: SLOW first",
+            "exec echo: HOLD first",
             "exec echo: second",
             "exec echo: fourth"
         ]
@@ -811,9 +822,9 @@ fn the_prompt_queue_is_bounded_and_goes_with_the_pane() {
     let client = daemon.client();
     let pane = codex_pane(&client);
 
-    send(&client, &pane.id, "SLOWER first");
+    send(&client, &pane.id, "HOLD first");
     for index in 0..AGENT_QUEUE_MAX {
-        send_reply(&client, &pane.id, &format!("SLOWER waiting {index}")).expect("queue");
+        send_reply(&client, &pane.id, &format!("HOLD waiting {index}")).expect("queue");
     }
     let full = send_reply(&client, &pane.id, "one too many").expect_err("queue is full");
     assert!(full.contains("prompt queue is full"), "{full}");
