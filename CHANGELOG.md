@@ -7,6 +7,28 @@ follow SemVer once the first public tag exists.
 
 ### Added
 
+- Agent status from the Program Status Protocol (OSC 7501), the escape
+  sequence Rex, Herdr and Orca read. A program that reports its own state
+  (working, blocked on you, done, failed) gets that state on its pane, ahead
+  of the screen heuristic, in every client and in notifications; a pane with
+  no detected agent is named after the report's `app`. Working and blocked
+  reports end with the process or the next shell prompt: OSC 133 where the
+  shell sends it, else the shell taking the terminal back from the job. The
+  daemon answers the protocol's feature query, enforces its size limits, and
+  ledgers each change with `evidence: osc7501`.
+- A program's own status message reaches the clients: `agent_states` and
+  `agent_state` carry an additive `status` (`state`, `kind`, `msg`, `title`)
+  while OSC 7501 reports decide the pane. The macOS sidebar and the web pane
+  header show the message under the pane; macOS notifications use it as the
+  body, with a title by kind ("asks permission", "has a question", "needs
+  you to sign in") and "failed" for an error report.
+- Windows notifications: the Windows client posts a toast when an agent
+  pane needs you or finishes a turn, with the same rules as macOS (not for
+  the pane you are looking at; a newer one replaces the last; "needs you" is
+  withdrawn when it no longer applies). Clicking one opens the pane, and the
+  settings dialog has a switch for each kind. The Windows sidebar shows a
+  program's own status message under the pane, in the caution colour when
+  it is blocked or failed. Not yet tried on a Windows machine.
 - macOS app: notifications when an agent pane needs your input or finishes a
   turn, except for the pane you are looking at. Clicking one opens its pane;
   the Dock badge counts panes waiting on you. Each kind can be turned off in

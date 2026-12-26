@@ -234,6 +234,7 @@ fn agent_state_event_emitted_once_per_transition() {
             attention: Some(AgentAttention::Idle),
             mode: None,
             unattended: false,
+            status: None,
         }
     );
 
@@ -261,6 +262,7 @@ fn agent_state_event_emitted_once_per_transition() {
             attention: Some(AgentAttention::Working),
             mode: None,
             unattended: false,
+            status: None,
         }
     );
 
@@ -287,6 +289,7 @@ fn agent_state_event_emitted_once_per_transition() {
             attention: None,
             mode: None,
             unattended: false,
+            status: None,
         }
     );
 
@@ -1048,6 +1051,7 @@ fn agent_event_and_request_wire_shapes() {
         attention: Some(AgentAttention::NeedsInput),
         mode: None,
         unattended: false,
+        status: None,
     };
     assert_eq!(
         serde_json::to_value(&event).expect("serialize event"),
@@ -1074,6 +1078,7 @@ fn agent_event_and_request_wire_shapes() {
             attention: None,
             mode: None,
             unattended: false,
+            status: None,
         }
     );
 

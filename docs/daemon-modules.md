@@ -15,8 +15,9 @@ API: the wire contract is the JSON in `docs/native-ipc.md`.
 | `identity.rs` | 255 | Per-client credentials (M6): scopes, policy, records, `ClientIdentity`, request scoping, holder binding. |
 | `windows_job.rs` | 338 | Windows job ownership, suspended agent launch and process-tree regression tests. |
 | `process_tree.rs` | 222 | Fork-free parent snapshots (libproc / procfs), descendant walks, tree termination. |
-| `router.rs` | 1,436 | Agent screen classification, `AgentTracker`, `OutputRouter`: scrollback append, output-guard hook, attention and usage state, subscriber fan-out. |
-| `terminals.rs` | 800 | `TerminalStore`: PTY spawn, liveness, generation-scoped grant hooks, input queues, kill. |
+| `router.rs` | 1,590 | Agent screen classification, `AgentTracker`, `OutputRouter`: scrollback append, output-guard hook, attention and usage state, OSC 7501 reports applied over the screen heuristic, subscriber fan-out. |
+| `program_status.rs` | 340 | The Program Status Protocol (OSC 7501): report parsing under the spec's limits, per-pane records, the summary they add up to, the probe reply, and the foreground watch that stands in for OSC 133 prompts. |
+| `terminals.rs` | 930 | `TerminalStore`: PTY spawn, liveness, generation-scoped grant hooks, input queues, kill. |
 | `grants.rs` | 1,162 | Kranz execution grants (`docs/design/execution-grants.md`): RFC 2104 HMAC-SHA256 verification, `.kranz/serve.grant.key` (`0600`) loader, canonical `cwd` confinement, `PATH`-only bare binary resolution, strict `env_allow` PTY spawn, `GrantStore`, and `grant_exec`/`grant_output`/`grant_wait`/`grant_kill`/`grant_release`. |
 | `agent_stream.rs` | 2,900 | Chat-native agent panes: `AgentBackendAdapter` (`Claude`, `Droid`, `Codex`, `Gemini`, `Antigravity`), persistent + per-turn spawn planning, sessions and approvals, stream-json/JSON-RPC normalization, the conversation log, the reader threads. |
 | `consult.rs` | 670 | Consultations (`docs/design/mcp-consult.md`): the reviewer spawn override, limits, the in-memory `ConsultStore`, reading an answer out of the conversation log, and `consult_agents`/`consult_start`/`consult_result` with their ledger records. |

@@ -1,3 +1,4 @@
+using Microsoft.UI.Xaml;
 using Sgian.Protocol;
 
 namespace Sgian.Windows.ViewModels;
@@ -15,6 +16,8 @@ public sealed class PaneViewModel : ObservableObject
     private string? _projectName;
     private OutputTricks? _outputWarning;
     private AgentUsage? _usage;
+    private string? _agentName;
+    private AgentStatusNote? _statusNote;
 
     public PaneViewModel(Pane pane)
     {
@@ -71,6 +74,39 @@ public sealed class PaneViewModel : ObservableObject
             }
         }
     }
+
+    /// <summary>The agent the daemon detected in the pane (claude, codex, a program's own name), or null.</summary>
+    public string? AgentName
+    {
+        get => _agentName;
+        set => Set(ref _agentName, value);
+    }
+
+    /// <summary>What the program in the pane says about itself (OSC 7501), or null.</summary>
+    public AgentStatusNote? StatusNote
+    {
+        get => _statusNote;
+        set
+        {
+            if (Set(ref _statusNote, value))
+            {
+                Raise(nameof(StatusLine));
+                Raise(nameof(QuietStatusVisibility));
+                Raise(nameof(LoudStatusVisibility));
+                Raise(nameof(AccessibleSummary));
+            }
+        }
+    }
+
+    /// <summary>The program's own line ("Deploy: Apply 3 changes?"), shown as plain text under the pane's name.</summary>
+    public string? StatusLine => StatusNote?.Line;
+
+    // Two text blocks, one plain and one in the caution colour, so the
+    // template needs no converter: blocked or failed stands out.
+    public Visibility QuietStatusVisibility =>
+        StatusLine is not null && StatusNote?.IsLoud != true ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility LoudStatusVisibility =>
+        StatusLine is not null && StatusNote?.IsLoud == true ? Visibility.Visible : Visibility.Collapsed;
 
     /// <summary>The agent's observed permission mode, or null when unknown.</summary>
     public string? Mode
@@ -242,6 +278,10 @@ public sealed class PaneViewModel : ObservableObject
                         .Where(value => !string.IsNullOrWhiteSpace(value)));
                 if (string.IsNullOrWhiteSpace(identity)) identity = "Agent";
                 parts.Add(Attention is null ? identity : $"{identity}, {Attention.Replace('_', ' ')}");
+            }
+            if (StatusLine is not null)
+            {
+                parts.Add(StatusLine);
             }
             if (Mode is not null)
             {

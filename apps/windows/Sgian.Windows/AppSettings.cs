@@ -2,7 +2,8 @@ using System.Text.Json;
 
 namespace Sgian.Windows;
 
-internal sealed record AppSettings(string? WorkspacePath, double TerminalFontSize, IReadOnlyList<string>? RecentWorkspaces = null, bool ScreenReaderMode = false)
+internal sealed record AppSettings(string? WorkspacePath, double TerminalFontSize, IReadOnlyList<string>? RecentWorkspaces = null, bool ScreenReaderMode = false,
+    bool NotifyNeedsInput = true, bool NotifyFinished = true)
 {
     private static string SettingsPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),

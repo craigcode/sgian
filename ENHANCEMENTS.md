@@ -331,7 +331,8 @@ Shipped:
 - **Agent notifications (macOS).** A notification when an agent pane needs
   input or finishes a turn, except for the pane being looked at; clicking it
   opens the pane, and the Dock badge counts panes waiting. Design:
-  `docs/design/native-notifications.md`. Open: Windows notifications.
+  `docs/design/native-notifications.md`. Windows toasts since 2026-12-24
+  (untested on a Windows machine so far); open: a taskbar count on Windows.
 
 Still open (manual):
 
@@ -423,8 +424,16 @@ access were already level; the gaps are below, in build order.
 **Phase 2: notifications and status.** Native macOS and Windows
 notifications on needs-input and done. Read the OSC 7501 program status
 sequence that Rex, Herdr's newer runtime and Orca all use, as a status
-source beside hooks and screen classification; check the format against
-Rex's published docs first.
+source beside hooks and screen classification.
+
+- Shipped: macOS notifications, and OSC 7501 in the daemon (spec revision
+  0.4), which outranks the screen heuristic and answers the feature query.
+  A report's `msg`, `title` and `kind` reach the macOS, web and Windows
+  clients and their notifications. Windows toasts, with the same rules as
+  macOS (built 2026-12-24; CI compiles and tests them, but no one has seen
+  them on a Windows machine yet).
+- Open: a full reset (`RIS`) does not clear records yet; `progress` is not
+  parsed yet; the Tauri Linux client gets the text through the web UI.
 
 **Phase 3: structured backends.** Codex app-server in place of one
 `codex exec` per turn (steering, approvals, resume), with schemas pinned to

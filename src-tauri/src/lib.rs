@@ -366,6 +366,27 @@ pub struct AgentPaneInfo {
     /// `bypassPermissions`, `dontAsk`): the pane must be visibly marked.
     #[serde(default)]
     pub unattended: bool,
+    /// What the program in the pane says about itself (OSC 7501), present
+    /// while its reports decide `attention`. Program-supplied text: clients
+    /// show it as plain text only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<AgentStatusNote>,
+}
+
+/// The OSC 7501 record that speaks for a pane (see `AgentPaneInfo::status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStatusNote {
+    /// `idle`, `working`, `done`, `blocked` or `error`.
+    pub state: String,
+    /// `permission`, `question` or `auth`; only with `blocked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Up to 2048 bytes, no control characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<String>,
+    /// Up to 192 bytes, no control characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 impl DaemonEvent {
@@ -375,6 +396,7 @@ impl DaemonEvent {
         agent: Option<String>,
         attention: Option<AgentAttention>,
         mode: Option<String>,
+        status: Option<AgentStatusNote>,
     ) -> Self {
         let unattended = is_unattended_mode(mode.as_deref());
         DaemonEvent::AgentState {
@@ -383,6 +405,7 @@ impl DaemonEvent {
             attention,
             mode,
             unattended,
+            status,
         }
     }
 }
@@ -1956,6 +1979,9 @@ enum DaemonEvent {
         /// a live transition and the bootstrap snapshot agree; additive.
         #[serde(default)]
         unattended: bool,
+        /// See `AgentPaneInfo::status`; additive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<AgentStatusNote>,
     },
     /// Output-guard hit: `added` since the last announcement, `total` so far
     /// (docs/design/keyboard-lease-and-ledger.md §7). Rate-limited per pane.
@@ -2379,6 +2405,7 @@ const PANE_INPUT_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 
 /// A pane's input queue: the channel into its writer thread plus the bytes
 /// currently queued, so the cap is on memory, not only entry count.
+#[derive(Clone)]
 struct InputQueue {
     sender: SyncSender<Vec<u8>>,
     queued_bytes: Arc<AtomicUsize>,
@@ -2517,7 +2544,14 @@ fn non_zero_dim(n: u16) -> std::num::NonZeroU16 {
 #[derive(Default)]
 struct TitleSink {
     title: Option<String>,
+    /// OSC 7501 reports and OSC 133 prompt marks seen since the router last
+    /// took them (see `program_status`). Taken after every processed chunk;
+    /// capped so a flood inside one chunk cannot grow it without bound.
+    program_events: Vec<program_status::ProgramEvent>,
 }
+
+/// Program-status events kept per processed chunk; later ones are dropped.
+const MAX_PROGRAM_EVENTS_PER_CHUNK: usize = 64;
 
 impl vt100::Callbacks for TitleSink {
     fn set_window_title(&mut self, _screen: &mut vt100::Screen, title: &[u8]) {
@@ -2537,6 +2571,15 @@ impl vt100::Callbacks for TitleSink {
                 .take(MAX_TITLE_CHARS)
                 .collect(),
         );
+    }
+
+    fn unhandled_osc(&mut self, _screen: &mut vt100::Screen, params: &[&[u8]]) {
+        if self.program_events.len() >= MAX_PROGRAM_EVENTS_PER_CHUNK {
+            return;
+        }
+        if let Some(event) = program_status::event_from_osc(params) {
+            self.program_events.push(event);
+        }
     }
 }
 
@@ -2577,6 +2620,11 @@ impl PaneModel {
         self.revision = self.revision.saturating_add(1);
     }
 
+    /// The program-status events the last `process` calls produced.
+    fn take_program_events(&mut self) -> Vec<program_status::ProgramEvent> {
+        std::mem::take(&mut self.parser.callbacks_mut().program_events)
+    }
+
     /// Resize the grid to `cols`x`rows`. The revision is deliberately NOT bumped
     /// (resize is not output) and never reset, so it stays monotonic across resize.
     fn set_size(&mut self, cols: u16, rows: u16) {
@@ -2613,6 +2661,7 @@ mod git;
 mod gitdiff;
 mod notes;
 mod probe;
+mod program_status;
 mod ship;
 mod worktree;
 mod worktree_setup;

@@ -806,6 +806,7 @@ pub(crate) fn frontend_event(event: DaemonEvent) -> Option<(&'static str, Value)
             attention,
             mode,
             unattended,
+            status,
         } => (
             "agent-state",
             json!({
@@ -814,6 +815,7 @@ pub(crate) fn frontend_event(event: DaemonEvent) -> Option<(&'static str, Value)
                 "attention": attention,
                 "mode": mode,
                 "unattended": unattended,
+                "status": status,
             }),
         ),
         DaemonEvent::OutputWarning {

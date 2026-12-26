@@ -1,8 +1,10 @@
-# Agent notifications in the macOS app
+# Agent notifications in the native apps
 
 Status: built in the macOS client, 2026-12-19 (ENHANCEMENTS.md, Workbench
-UX). Windows notifications and the OSC 7501 status source are
-not built yet.
+UX). OSC 7501 reports feed attention, and their text the notifications,
+since 2026-12-24. Windows toasts built 2026-12-24 with the same rules; CI
+compiles and tests them, but they have not been tried on a Windows machine
+yet.
 
 ## What it does
 
@@ -49,11 +51,26 @@ notifications on or off in System Settings takes effect without a restart.
 Settings → Notifications has a switch for each kind, both on by default.
 Outside an app bundle (`swift run`, `swift test`) nothing is posted.
 
+## Windows
+
+`apps/windows` posts Windows toasts through the Windows App SDK
+(`AgentToasts.cs`). The rules are the ones above, in
+`Sgian.Protocol/AgentNotifications.cs` so the protocol tests cover them.
+"Looking" means the window is the foreground one and the pane is selected.
+A toast is tagged with the pane id and grouped by kind and a hash of the
+workspace, so a newer one replaces the last and two windows do not collide;
+a "needs you" toast is withdrawn as on macOS. Clicking one brings the window
+forward on the pane. The settings dialog has a switch for each kind, both on
+by default; Windows Settings can turn Sgian's notifications off altogether.
+
+The installer's build is unpackaged and registers itself at startup. A
+packaged (MSIX) build would need its manifest to declare the toast
+activator; without it, registering fails and that build runs without
+notifications. Windows has no Dock badge; a taskbar count is not built.
+
 ## Not built yet
 
-1. Windows toast notifications in `apps/windows`.
-2. The OSC 7501 program status sequence as another attention source in the
-   daemon, once its format is checked against Rex's published docs.
-3. Notification actions (approve or deny a permission from the banner):
+1. A taskbar count of panes waiting, on Windows.
+2. Notification actions (approve or deny a permission from the banner):
    approving without seeing the pane is a choice for the person to make
    deliberately, so it waits for a design of its own.
