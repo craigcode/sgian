@@ -7,6 +7,16 @@ follow SemVer once the first public tag exists.
 
 ### Added
 
+- Codex panes can run on Codex's app-server: set `agent_codex_transport` to
+  `"app-server"` in the config (or `SGIAN_CODEX_TRANSPORT=app-server`). The
+  pane then keeps one `codex app-server` process for the whole conversation
+  where it used to start `codex exec` for each prompt. Codex asks before a
+  command or file change the permission mode does not already allow, and
+  the request shows as an approval in the pane, answered per action.
+  Interrupt stops the turn and keeps the process; restarting the pane
+  resumes the same thread. If the app-server does not start, the pane says
+  so and uses `codex exec`. The default is still `exec`, and consultation
+  reviewers always use it. Checked against Codex 0.179.0.
 - Agent status from the Program Status Protocol (OSC 7501), the escape
   sequence Rex, Herdr and Orca read. A program that reports its own state
   (working, blocked on you, done, failed) gets that state on its pane, ahead

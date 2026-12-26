@@ -443,11 +443,12 @@ with a version 1 response shape, so judge by shape. A visible prompt queue:
 steer when the provider supports it mid-turn, queue otherwise.
 
 - Design: `docs/design/codex-app-server.md`, checked against Codex 0.179.0.
-- Shipped: the app-server protocol module (`codex_app_server.rs`), with
-  tests. Nothing uses it yet, so Codex panes still run `codex exec`.
-- Open: the long-lived Codex backend with approvals, interrupt, resume and
-  the fallback to `exec`; the prompt queue and steering; Codex usage in the
-  usage badge; the ACP client.
+- Shipped: the app-server protocol module (`codex_app_server.rs`), and the
+  long-lived Codex backend on top of it: one process per pane, approvals
+  per action, interrupt, resume, and a fallback to `exec`. Opt-in with
+  `agent_codex_transport = "app-server"`; the default is still `exec`.
+- Open: the prompt queue and steering; Codex usage in the usage badge; the
+  ACP client; making the app-server the default once it has had real use.
 
 **Phase 4: `sgian mcp`.** An MCP server exposing pane control under the
 existing identity scopes and ledger, with an installer per agent and app.

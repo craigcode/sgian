@@ -1,10 +1,12 @@
 # Codex over the app-server
 
-Status: step 1 of the build order is built (2026-12-26): the protocol
-module, `src-tauri/src/codex_app_server.rs`, with tests. No backend uses it
-yet, so Codex panes still run `codex exec`. The protocol was checked against
-the installed Codex 0.179.0 with a handshake and two small turns. What is
-still unverified is listed at the end.
+Status: steps 1 and 2 of the build order are built (2026-12-26): the
+protocol module, `src-tauri/src/codex_app_server.rs`, and the long-lived
+backend that uses it, both with tests. It is opt-in, so Codex panes run
+`codex exec` unless `agent_codex_transport` says otherwise. Checked against
+the installed Codex 0.179.0: a turn, a declined command approval, a restart
+that resumed the thread, and an interrupt. What is still unverified is
+listed at the end.
 
 ## Why
 
@@ -178,8 +180,11 @@ protocol. The credit balance in the same notification is not kept or shown.
 ## Interrupt and resume
 
 - **Interrupt:** `turn/interrupt` with the thread and turn ids;
-  `turn/completed` with `status: "interrupted"` follows. If none arrives,
-  the existing kill escalation takes over.
+  `turn/completed` with `status: "interrupted"` follows and ends the turn.
+  An approval that is open at that moment is declined with reason
+  `interrupted`. An interrupt sent before Codex has reported the turn's id
+  is refused, and can be sent again. If Codex never answers an interrupt,
+  restarting the pane ends the process; there is no automatic kill yet.
 - **Resume:** `thread/resume` with the saved thread id in place of
   `thread/start`. If Codex does not know the thread, the pane starts a new
   one and says so.
@@ -190,16 +195,23 @@ The app-server is marked experimental, so the pane judges by shape, not
 version number. The handshake must produce an `initialize` result with a
 `userAgent` and a `thread/start` result with `thread.id` within 10 seconds.
 If the binary has no `app-server`, exits early, or the handshake fails, the
-pane falls back to `codex exec` for that session and says why in an event.
+pane falls back to `codex exec` and says why in an `error` event. It stays
+on `exec` until it is closed or restarted; a restart tries the app-server
+again. A refused `thread/resume` is not a failed handshake: the pane sends
+`thread/start` on the same connection.
 
-The Codex version from `userAgent` is recorded on the session. Each version
+The handshake runs before the session is committed, off the store lock, so
+the thread is open by the time the pane exists and a prompt never has to
+wait for it.
+
+The Codex version from `userAgent` is logged when the process answers. Each version
 checked gets a fixture of its message shapes in the tests, written by hand
 from the schema (real captures hold account details).
 
 ## Opt-in first
 
-A config key `codex_transport` (`exec` | `app-server`) and
-`SGIAN_CODEX_TRANSPORT` choose the transport. The default stays `exec` until
+A config key `agent_codex_transport` (`exec` | `app-server`) and
+`SGIAN_CODEX_TRANSPORT` choose the transport; the key wins. The default stays `exec` until
 the app-server path has had real use, then flips. Consultation panes stay on
 `exec`: they are read-only and one-shot.
 
@@ -215,9 +227,9 @@ the app-server path has had real use, then flips. Consultation panes stay on
 ## Build order
 
 1. The protocol module: handshake, encoders, event and request mapping, with
-   tests. No behaviour change.
-2. The long-lived backend behind `codex_transport`, with approvals,
-   interrupt, resume and the fallback.
+   tests. No behaviour change. Built.
+2. The long-lived backend behind `agent_codex_transport`, with approvals,
+   interrupt, resume and the fallback. Built.
 3. The prompt queue and steering, in the daemon, the wire contract and the
    clients.
 4. Codex usage in the usage badge.
@@ -236,5 +248,8 @@ the app-server path has had real use, then flips. Consultation panes stay on
 - The decline shapes for `item/permissions/requestApproval` (an empty
   grant) and `item/tool/requestUserInput` (no answers) come from the schema
   and have not been seen live.
-- `thread/resume` after a daemon restart.
+- `thread/resume` after a daemon restart. (After a pane restart it works:
+  the resumed thread recalled an earlier answer.)
+- An accepted approval against the real Codex. The tests accept one against
+  the fake; the live check only declined.
 - The app-server on Windows (it has sandbox setup requests of its own).

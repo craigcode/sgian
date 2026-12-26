@@ -182,6 +182,7 @@ fn config_rejects_unknown_keys_but_accepts_full_round_trip() {
         agent_claude_bin: Some("/opt/claude/bin/claude".to_string()),
         agent_droid_bin: Some("/opt/factory/bin/droid".to_string()),
         agent_codex_bin: Some("/opt/openai/bin/codex".to_string()),
+        agent_codex_transport: None,
         agent_gemini_bin: Some("/opt/google/bin/gemini".to_string()),
         agent_antigravity_bin: None,
         profiles: Vec::new(),

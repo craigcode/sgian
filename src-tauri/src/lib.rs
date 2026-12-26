@@ -244,6 +244,12 @@ pub enum AgentBackendKind {
     Gemini,
     /// Google Antigravity's `agy` CLI, the successor to Gemini CLI.
     Antigravity,
+    /// Codex driven through `codex app-server` rather than `codex exec`. A
+    /// running session's transport, chosen when it is spawned: a pane's spec
+    /// is always `Codex`, and this is never read from or written to the wire
+    /// or disk.
+    #[serde(skip)]
+    CodexAppServer,
 }
 
 impl AgentBackendKind {
@@ -251,7 +257,7 @@ impl AgentBackendKind {
         match self {
             Self::Claude => "claude",
             Self::Droid => "droid",
-            Self::Codex => "codex",
+            Self::Codex | Self::CodexAppServer => "codex",
             Self::Gemini => "gemini",
             Self::Antigravity => "antigravity",
         }
@@ -752,6 +758,12 @@ struct Config {
     /// PATH, with SGIAN_CODEX_BIN as an operator-level escape hatch.
     #[serde(default)]
     agent_codex_bin: Option<String>,
+    /// How a Codex pane talks to the CLI: `exec` (one `codex exec` process
+    /// per turn, the default) or `app-server` (one long-lived
+    /// `codex app-server`, which can ask for approval). Unset reads
+    /// SGIAN_CODEX_TRANSPORT. See docs/design/codex-app-server.md.
+    #[serde(default)]
+    agent_codex_transport: Option<String>,
     /// Override for the Google Gemini CLI. Unset resolves `gemini` through
     /// PATH, with SGIAN_GEMINI_BIN as an operator-level escape hatch.
     #[serde(default)]
@@ -850,6 +862,7 @@ impl Config {
             agent_claude_bin: other.agent_claude_bin.or(self.agent_claude_bin),
             agent_droid_bin: other.agent_droid_bin.or(self.agent_droid_bin),
             agent_codex_bin: other.agent_codex_bin.or(self.agent_codex_bin),
+            agent_codex_transport: other.agent_codex_transport.or(self.agent_codex_transport),
             agent_gemini_bin: other.agent_gemini_bin.or(self.agent_gemini_bin),
             agent_antigravity_bin: other.agent_antigravity_bin.or(self.agent_antigravity_bin),
             // Absent-vs-empty cannot be distinguished on Vec; treat empty
@@ -977,11 +990,25 @@ impl Config {
     /// (T2) The agent-spawn half of the effective config, mirrored into the
     /// TerminalStore alongside `shell_config` (and likewise refreshed by the
     /// config file-watch for newly-spawned sessions).
+    /// `exec` or `app-server`: the config key, else SGIAN_CODEX_TRANSPORT,
+    /// else `exec`. Anything unrecognised is `exec`.
+    fn agent_codex_transport_effective(&self) -> &'static str {
+        let chosen = self
+            .agent_codex_transport
+            .clone()
+            .or_else(|| std::env::var(SGIAN_CODEX_TRANSPORT_ENV).ok());
+        match chosen.as_deref() {
+            Some("app-server") => "app-server",
+            _ => "exec",
+        }
+    }
+
     fn agent_config(&self) -> AgentSpawnConfig {
         AgentSpawnConfig {
             claude_bin: self.agent_claude_bin.clone(),
             droid_bin: self.agent_droid_bin.clone(),
             codex_bin: self.agent_codex_bin.clone(),
+            codex_app_server: self.agent_codex_transport_effective() == "app-server",
             gemini_bin: self.agent_gemini_bin.clone(),
             antigravity_bin: self.agent_antigravity_bin.clone(),
             permission_mode: self.agent_permission_mode_effective(),
@@ -1019,6 +1046,13 @@ impl Config {
             if IdentityPolicy::parse(policy).is_none() {
                 return Err(format!(
                     "invalid identity '{policy}': must be 'open' or 'required'"
+                ));
+            }
+        }
+        if let Some(ref transport) = self.agent_codex_transport {
+            if !matches!(transport.as_str(), "exec" | "app-server") {
+                return Err(format!(
+                    "invalid agent_codex_transport '{transport}': must be 'exec' or 'app-server'"
                 ));
             }
         }
@@ -1109,6 +1143,7 @@ impl Config {
             "agent_claude_bin": self.agent_claude_bin,
             "agent_droid_bin": self.agent_droid_bin,
             "agent_codex_bin": self.agent_codex_bin,
+            "agent_codex_transport": self.agent_codex_transport,
             "agent_gemini_bin": self.agent_gemini_bin,
             "agent_antigravity_bin": self.agent_antigravity_bin,
             "profiles": self.profiles,
@@ -1185,6 +1220,7 @@ impl Config {
             "agent_claude_bin": self.agent_claude_bin,
             "agent_droid_bin": self.agent_droid_bin,
             "agent_codex_bin": self.agent_codex_bin,
+            "agent_codex_transport": self.agent_codex_transport,
             "agent_gemini_bin": self.agent_gemini_bin,
             "agent_antigravity_bin": self.agent_antigravity_bin,
             "profiles": profiles,
@@ -7547,6 +7583,18 @@ impl DaemonServer {
             return Ok(());
         }
         let prepared = execute_agent_spawn(&plan)?;
+        let prepared = if plan.backend == AgentBackendKind::CodexAppServer {
+            match codex_app_server_handshake(
+                prepared,
+                plan.codex_fresh_thread.clone(),
+                CODEX_HANDSHAKE_TIMEOUT,
+            ) {
+                Ok(prepared) => prepared,
+                Err(reason) => return self.fall_back_to_codex_exec(pane_id, &reason),
+            }
+        } else {
+            prepared
+        };
         let mut terminals = self.lock_terminals()?;
         // Closed/shutdown during the spawn window: kill + reap, commit nothing
         // (std::process::Child reaps directly — no portable-pty killer here).
@@ -7564,6 +7612,51 @@ impl DaemonServer {
     #[cfg(not(any(unix, windows)))]
     fn ensure_agent_session(&self, _pane_id: &str) -> Result<(), String> {
         Err(AGENT_UNSUPPORTED.to_string())
+    }
+
+    /// The Codex app-server did not start for this pane: run the pane on
+    /// `codex exec` instead, and say why in its conversation. The pane keeps
+    /// that transport until it is closed or restarted. Called with the
+    /// pane's `spawning` marker still held.
+    #[cfg(any(unix, windows))]
+    fn fall_back_to_codex_exec(&self, pane_id: &str, reason: &str) -> Result<(), String> {
+        tracing::warn!(
+            workspace_key = %self.workspace_key,
+            pane_id,
+            event = "codex_app_server_fallback",
+            reason,
+            "Codex app-server did not start; using codex exec"
+        );
+        let plan = {
+            let mut terminals = self.lock_terminals()?;
+            terminals.codex_exec_only.insert(pane_id.to_string());
+            terminals.plan_agent_spawn(pane_id)
+        };
+        verify_agent_bin_exists(&plan)?;
+        let events = {
+            let mut terminals = self.lock_terminals()?;
+            if self.router.is_closed(pane_id) || self.should_shutdown() {
+                return Ok(());
+            }
+            terminals.commit_logical_agent_session(pane_id, &plan);
+            terminals
+                .agent_session_handles(pane_id)
+                .map(|handles| handles.5)
+        };
+        if let Some(events) = events {
+            append_and_emit_agent_event(
+                &self.router,
+                &events,
+                pane_id,
+                json!({
+                    "kind": "error",
+                    "message": format!(
+                        "The Codex app-server did not start ({reason}). This pane is using codex exec instead."
+                    ),
+                }),
+            );
+        }
+        Ok(())
     }
 
     /// (T2) Kill the pane's agent session and respawn it. The CLI
@@ -7612,6 +7705,18 @@ impl DaemonServer {
             return Ok(());
         }
         let prepared = execute_agent_spawn(&plan)?;
+        let prepared = if plan.backend == AgentBackendKind::CodexAppServer {
+            match codex_app_server_handshake(
+                prepared,
+                plan.codex_fresh_thread.clone(),
+                CODEX_HANDSHAKE_TIMEOUT,
+            ) {
+                Ok(prepared) => prepared,
+                Err(reason) => return self.fall_back_to_codex_exec(pane_id, &reason),
+            }
+        } else {
+            prepared
+        };
         let mut terminals = self.lock_terminals()?;
         if self.router.is_closed(pane_id) || self.should_shutdown() {
             drop(terminals);
@@ -7762,7 +7867,24 @@ impl DaemonServer {
             return Err(format!("agent session stdin unavailable: {pane_id}"));
         };
         let seq = AGENT_INTERRUPT_SEQ.fetch_add(1, Ordering::SeqCst);
-        let payload = (backend.adapter().encode_user_message)(seq, text);
+        let payload = if backend == AgentBackendKind::CodexAppServer {
+            // The handshake opened the thread before the session went live.
+            let start = shared.lock().ok().and_then(|shared| {
+                shared
+                    .codex
+                    .as_ref()
+                    .and_then(|codex| codex.turn_start(seq, text, message_id))
+            });
+            match start {
+                Some(payload) => payload,
+                None => {
+                    agent_end_turn(&shared);
+                    return Err(format!("codex thread is not open: {pane_id}"));
+                }
+            }
+        } else {
+            (backend.adapter().encode_user_message)(seq, text)
+        };
         let line = serde_json::to_string(&payload)
             .map_err(|error| format!("failed to encode agent message: {error}"))?;
         // Hold the event lock across enqueue + append so even a fast CLI
@@ -7885,6 +8007,27 @@ impl DaemonServer {
             return Err(format!("agent session ended: {pane_id}"));
         };
         let seq = AGENT_INTERRUPT_SEQ.fetch_add(1, Ordering::SeqCst);
+        if backend == AgentBackendKind::CodexAppServer {
+            // Codex answers with `turn/completed` (interrupted), which ends
+            // the turn. Ending it here as well would let a new prompt start
+            // while the old turn is still winding down.
+            let interrupt = shared.lock().ok().and_then(|shared| {
+                shared
+                    .codex
+                    .as_ref()
+                    .and_then(|codex| codex.turn_interrupt(seq))
+            });
+            let Some(payload) = interrupt else {
+                return Err(format!("no codex turn is running yet: {pane_id}"));
+            };
+            let line = serde_json::to_string(&payload)
+                .map_err(|error| format!("failed to encode interrupt request: {error}"))?;
+            queue_agent_stdin(&input, pane_id, &line)?;
+            // The reader waits on an open approval and would not see the
+            // turn end: decline it so the reader moves on.
+            deny_agent_pending(&shared, "interrupted");
+            return Ok(json!(CommandOk { ok: true }));
+        }
         let payload = (backend.adapter().encode_interrupt_request)(seq);
         let line = serde_json::to_string(&payload)
             .map_err(|error| format!("failed to encode interrupt request: {error}"))?;
