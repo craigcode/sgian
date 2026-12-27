@@ -270,7 +270,7 @@ the app-server path has had real use, then flips. Consultation panes stay on
    clients. Built.
 4. Codex usage in the usage badge. Built.
 5. The ACP client (Antigravity and the registry agents), in a note of its
-   own.
+   own: `acp-client.md`. Its protocol module is built; its backend is not.
 
 ## Still to verify
 
