@@ -438,11 +438,12 @@ source beside hooks and screen classification.
 **Phase 3: structured backends.** Codex app-server in place of one
 `codex exec` per turn (steering, approvals, resume), with schemas pinned to
 the installed Codex version. An ACP client, which adds Antigravity
-(`agy acp`) and the registry agents; Antigravity reports protocol version 2
-with a version 1 response shape, so judge by shape. A visible prompt queue:
+(`agy acp`) and the registry agents; judge an agent by the shape of its
+answers, not its version number. A visible prompt queue:
 steer when the provider supports it mid-turn, queue otherwise.
 
 - Design: `docs/design/codex-app-server.md`, checked against Codex 0.179.0.
+  `docs/design/acp-client.md`, checked against Antigravity (`agy`) 1.6.4.
 - Shipped: the app-server protocol module (`codex_app_server.rs`), and the
   long-lived Codex backend on top of it: one process per pane, approvals
   per action, interrupt, resume, and a fallback to `exec`. Opt-in with
@@ -452,8 +453,8 @@ steer when the provider supports it mid-turn, queue otherwise.
   shown, and removable, in the web, macOS and Windows clients.
   Codex usage: an app-server pane's model, context fill and rate-limit
   windows show in the usage badge, as Claude's do.
-- Open: the ACP client; making the app-server the default once it has had
-  real use.
+- Open: building the ACP client (designed, not built); making the
+  app-server the default once it has had real use.
 
 **Phase 4: `sgian mcp`.** An MCP server exposing pane control under the
 existing identity scopes and ledger, with an installer per agent and app.
