@@ -14,6 +14,9 @@ follow SemVer once the first public tag exists.
   are the ones Codex reports over its own protocol; Sgian reads no Codex
   file or credential, and does not keep the credit balance. Panes on
   `codex exec` have no reading.
+  In the macOS sidebar the badge now puts the numbers before the model
+  name, so a long model name no longer hides the rate limit, and its
+  tooltip shows the whole line.
 - A prompt queue for agent panes. Sending a prompt while the agent is
   working is no longer refused: the composer stays usable, and the prompt
   waits and is sent when the turn ends, in order. Waiting prompts are

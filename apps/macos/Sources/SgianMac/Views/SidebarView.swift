@@ -422,11 +422,13 @@ private struct PaneRow: View {
                         .accessibilityHidden(true)
                 }
                 if let usage {
-                    Text(usage.summary())
+                    // Numbers first: the sidebar is narrow and cuts the end off.
+                    Text(usage.compactSummary())
                         .font(.caption2)
                         .foregroundStyle(usage.isHot ? Color.orange : Color.secondary)
                         .lineLimit(1)
-                        .help("From the session's status line (sgian ctl statusline)")
+                        .truncationMode(.tail)
+                        .help("Usage reported by the agent: \(usage.summary())")
                 }
             }
             Spacer(minLength: 4)
