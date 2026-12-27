@@ -250,6 +250,11 @@ pub enum AgentBackendKind {
     /// or disk.
     #[serde(skip)]
     CodexAppServer,
+    /// Antigravity driven over ACP (`agy acp`) rather than its print path.
+    /// Likewise a running session's transport only: a pane's spec is always
+    /// `Antigravity`.
+    #[serde(skip)]
+    AntigravityAcp,
 }
 
 impl AgentBackendKind {
@@ -259,7 +264,7 @@ impl AgentBackendKind {
             Self::Droid => "droid",
             Self::Codex | Self::CodexAppServer => "codex",
             Self::Gemini => "gemini",
-            Self::Antigravity => "antigravity",
+            Self::Antigravity | Self::AntigravityAcp => "antigravity",
         }
     }
 
@@ -768,6 +773,12 @@ struct Config {
     /// SGIAN_CODEX_TRANSPORT. See docs/design/codex-app-server.md.
     #[serde(default)]
     agent_codex_transport: Option<String>,
+    /// How an Antigravity pane talks to the CLI: `print` (one `agy -p`
+    /// process per turn, the default) or `acp` (one long-lived `agy acp`,
+    /// which can ask for approval). Unset reads SGIAN_ANTIGRAVITY_TRANSPORT.
+    /// See docs/design/acp-client.md.
+    #[serde(default)]
+    agent_antigravity_transport: Option<String>,
     /// Override for the Google Gemini CLI. Unset resolves `gemini` through
     /// PATH, with SGIAN_GEMINI_BIN as an operator-level escape hatch.
     #[serde(default)]
@@ -867,6 +878,9 @@ impl Config {
             agent_droid_bin: other.agent_droid_bin.or(self.agent_droid_bin),
             agent_codex_bin: other.agent_codex_bin.or(self.agent_codex_bin),
             agent_codex_transport: other.agent_codex_transport.or(self.agent_codex_transport),
+            agent_antigravity_transport: other
+                .agent_antigravity_transport
+                .or(self.agent_antigravity_transport),
             agent_gemini_bin: other.agent_gemini_bin.or(self.agent_gemini_bin),
             agent_antigravity_bin: other.agent_antigravity_bin.or(self.agent_antigravity_bin),
             // Absent-vs-empty cannot be distinguished on Vec; treat empty
@@ -1007,6 +1021,19 @@ impl Config {
         }
     }
 
+    /// `print` or `acp`: the config key, else SGIAN_ANTIGRAVITY_TRANSPORT,
+    /// else `print`. Anything unrecognised is `print`.
+    fn agent_antigravity_transport_effective(&self) -> &'static str {
+        let chosen = self
+            .agent_antigravity_transport
+            .clone()
+            .or_else(|| std::env::var(SGIAN_ANTIGRAVITY_TRANSPORT_ENV).ok());
+        match chosen.as_deref() {
+            Some("acp") => "acp",
+            _ => "print",
+        }
+    }
+
     fn agent_config(&self) -> AgentSpawnConfig {
         AgentSpawnConfig {
             claude_bin: self.agent_claude_bin.clone(),
@@ -1015,6 +1042,7 @@ impl Config {
             codex_app_server: self.agent_codex_transport_effective() == "app-server",
             gemini_bin: self.agent_gemini_bin.clone(),
             antigravity_bin: self.agent_antigravity_bin.clone(),
+            antigravity_acp: self.agent_antigravity_transport_effective() == "acp",
             permission_mode: self.agent_permission_mode_effective(),
         }
     }
@@ -1057,6 +1085,13 @@ impl Config {
             if !matches!(transport.as_str(), "exec" | "app-server") {
                 return Err(format!(
                     "invalid agent_codex_transport '{transport}': must be 'exec' or 'app-server'"
+                ));
+            }
+        }
+        if let Some(ref transport) = self.agent_antigravity_transport {
+            if !matches!(transport.as_str(), "print" | "acp") {
+                return Err(format!(
+                    "invalid agent_antigravity_transport '{transport}': must be 'print' or 'acp'"
                 ));
             }
         }
@@ -1150,6 +1185,7 @@ impl Config {
             "agent_codex_transport": self.agent_codex_transport,
             "agent_gemini_bin": self.agent_gemini_bin,
             "agent_antigravity_bin": self.agent_antigravity_bin,
+            "agent_antigravity_transport": self.agent_antigravity_transport,
             "profiles": self.profiles,
             "remote_loopback_port": self.remote_loopback_port,
         })
@@ -1227,6 +1263,7 @@ impl Config {
             "agent_codex_transport": self.agent_codex_transport,
             "agent_gemini_bin": self.agent_gemini_bin,
             "agent_antigravity_bin": self.agent_antigravity_bin,
+            "agent_antigravity_transport": self.agent_antigravity_transport,
             "profiles": profiles,
             "remote_loopback_port": self.remote_loopback_port,
         })
@@ -7598,17 +7635,10 @@ impl DaemonServer {
             return Ok(());
         }
         let prepared = execute_agent_spawn(&plan)?;
-        let prepared = if plan.backend == AgentBackendKind::CodexAppServer {
-            match codex_app_server_handshake(
-                prepared,
-                plan.codex_fresh_thread.clone(),
-                CODEX_HANDSHAKE_TIMEOUT,
-            ) {
-                Ok(prepared) => prepared,
-                Err(reason) => return self.fall_back_to_codex_exec(pane_id, &reason),
-            }
-        } else {
-            prepared
+        let prepared = match self.agent_handshake(pane_id, plan, prepared)? {
+            Some(prepared) => prepared,
+            // The pane fell back to its per-turn transport.
+            None => return Ok(()),
         };
         let mut terminals = self.lock_terminals()?;
         // Closed/shutdown during the spawn window: kill + reap, commit nothing
@@ -7629,22 +7659,76 @@ impl DaemonServer {
         Err(AGENT_UNSUPPORTED.to_string())
     }
 
-    /// The Codex app-server did not start for this pane: run the pane on
-    /// `codex exec` instead, and say why in its conversation. The pane keeps
-    /// that transport until it is closed or restarted. Called with the
-    /// pane's `spawning` marker still held.
+    /// Run the handshake a long-lived structured backend needs before its
+    /// session is committed. `None` when it failed and the pane was put on
+    /// its per-turn transport instead.
     #[cfg(any(unix, windows))]
-    fn fall_back_to_codex_exec(&self, pane_id: &str, reason: &str) -> Result<(), String> {
+    fn agent_handshake(
+        &self,
+        pane_id: &str,
+        plan: AgentSpawnPlan,
+        prepared: PreparedAgentSpawn,
+    ) -> Result<Option<PreparedAgentSpawn>, String> {
+        let result = match (plan.backend, plan.acp) {
+            (AgentBackendKind::CodexAppServer, _) => codex_app_server_handshake(
+                prepared,
+                plan.codex_fresh_thread,
+                CODEX_HANDSHAKE_TIMEOUT,
+            ),
+            (AgentBackendKind::AntigravityAcp, Some(session)) => {
+                acp_handshake(prepared, session, ACP_HANDSHAKE_TIMEOUT)
+            }
+            _ => return Ok(Some(prepared)),
+        };
+        match result {
+            Ok(prepared) => Ok(Some(prepared)),
+            Err(reason) => self
+                .fall_back_to_per_turn(pane_id, plan.backend, &reason)
+                .map(|()| None),
+        }
+    }
+
+    /// A long-lived backend did not start for this pane (the Codex
+    /// app-server, or Antigravity over ACP): run the pane on the same CLI's
+    /// per-turn transport instead, and say why in its conversation. The
+    /// pane keeps that transport until it is closed or restarted. Called
+    /// with the pane's `spawning` marker still held.
+    #[cfg(any(unix, windows))]
+    fn fall_back_to_per_turn(
+        &self,
+        pane_id: &str,
+        failed: AgentBackendKind,
+        reason: &str,
+    ) -> Result<(), String> {
+        let (event, message) = if failed == AgentBackendKind::AntigravityAcp {
+            (
+                "antigravity_acp_fallback",
+                format!(
+                    "Antigravity did not start over ACP ({reason}). This pane is using its print mode instead."
+                ),
+            )
+        } else {
+            (
+                "codex_app_server_fallback",
+                format!(
+                    "The Codex app-server did not start ({reason}). This pane is using codex exec instead."
+                ),
+            )
+        };
         tracing::warn!(
             workspace_key = %self.workspace_key,
             pane_id,
-            event = "codex_app_server_fallback",
+            event,
             reason,
-            "Codex app-server did not start; using codex exec"
+            "long-lived agent backend did not start; using the per-turn transport"
         );
         let plan = {
             let mut terminals = self.lock_terminals()?;
-            terminals.codex_exec_only.insert(pane_id.to_string());
+            if failed == AgentBackendKind::AntigravityAcp {
+                terminals.antigravity_print_only.insert(pane_id.to_string());
+            } else {
+                terminals.codex_exec_only.insert(pane_id.to_string());
+            }
             terminals.plan_agent_spawn(pane_id)
         };
         verify_agent_bin_exists(&plan)?;
@@ -7663,12 +7747,7 @@ impl DaemonServer {
                 &self.router,
                 &events,
                 pane_id,
-                json!({
-                    "kind": "error",
-                    "message": format!(
-                        "The Codex app-server did not start ({reason}). This pane is using codex exec instead."
-                    ),
-                }),
+                json!({"kind": "error", "message": message}),
             );
         }
         Ok(())
@@ -7720,17 +7799,10 @@ impl DaemonServer {
             return Ok(());
         }
         let prepared = execute_agent_spawn(&plan)?;
-        let prepared = if plan.backend == AgentBackendKind::CodexAppServer {
-            match codex_app_server_handshake(
-                prepared,
-                plan.codex_fresh_thread.clone(),
-                CODEX_HANDSHAKE_TIMEOUT,
-            ) {
-                Ok(prepared) => prepared,
-                Err(reason) => return self.fall_back_to_codex_exec(pane_id, &reason),
-            }
-        } else {
-            prepared
+        let prepared = match self.agent_handshake(pane_id, plan, prepared)? {
+            Some(prepared) => prepared,
+            // The pane fell back to its per-turn transport.
+            None => return Ok(()),
         };
         let mut terminals = self.lock_terminals()?;
         if self.router.is_closed(pane_id) || self.should_shutdown() {
@@ -7925,6 +7997,19 @@ impl DaemonServer {
                     return Err(format!("codex thread is not open: {pane_id}"));
                 }
             }
+        } else if backend == AgentBackendKind::AntigravityAcp {
+            // Likewise: the handshake opened the session.
+            let prompt = shared
+                .lock()
+                .ok()
+                .and_then(|mut shared| shared.acp.as_mut().and_then(|acp| acp.prompt(seq, text)));
+            match prompt {
+                Some(payload) => payload,
+                None => {
+                    agent_end_turn(&shared);
+                    return Err(format!("agent session is not open: {pane_id}"));
+                }
+            }
         } else {
             (backend.adapter().encode_user_message)(seq, text)
         };
@@ -7938,6 +8023,12 @@ impl DaemonServer {
             "agent event log lock poisoned".to_string()
         })?;
         if let Err(error) = queue_agent_stdin(&input, pane_id, &line) {
+            if let Ok(mut shared) = shared.lock() {
+                // The prompt never reached the agent: it is not running.
+                if let Some(acp) = shared.acp.as_mut() {
+                    acp.prompt_not_sent(seq);
+                }
+            }
             agent_end_turn(&shared);
             return Err(error);
         }
@@ -8242,6 +8333,26 @@ impl DaemonServer {
             queue_agent_stdin(&input, pane_id, &line)?;
             // The reader waits on an open approval and would not see the
             // turn end: decline it so the reader moves on.
+            deny_agent_pending(&shared, "interrupted");
+            return Ok(json!(CommandOk { ok: true }));
+        }
+        if backend == AgentBackendKind::AntigravityAcp {
+            // Open approvals are answered as cancelled, then the prompt is
+            // cancelled; its own response (`cancelled`) ends the turn.
+            let lines = shared
+                .lock()
+                .ok()
+                .and_then(|mut shared| shared.acp.as_mut().map(|acp| acp.cancel()))
+                .unwrap_or_default();
+            if lines.is_empty() {
+                return Err(format!("no agent turn is running: {pane_id}"));
+            }
+            for payload in &lines {
+                let line = serde_json::to_string(payload)
+                    .map_err(|error| format!("failed to encode interrupt request: {error}"))?;
+                queue_agent_stdin(&input, pane_id, &line)?;
+            }
+            // As for Codex: let a reader waiting on an approval move on.
             deny_agent_pending(&shared, "interrupted");
             return Ok(json!(CommandOk { ok: true }));
         }

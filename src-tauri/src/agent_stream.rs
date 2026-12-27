@@ -85,6 +85,7 @@ pub(crate) const SGIAN_CODEX_TRANSPORT_ENV: &str = "SGIAN_CODEX_TRANSPORT";
 pub(crate) const SGIAN_GEMINI_BIN_ENV: &str = "SGIAN_GEMINI_BIN";
 #[cfg(any(unix, windows))]
 pub(crate) const SGIAN_ANTIGRAVITY_BIN_ENV: &str = "SGIAN_ANTIGRAVITY_BIN";
+pub(crate) const SGIAN_ANTIGRAVITY_TRANSPORT_ENV: &str = "SGIAN_ANTIGRAVITY_TRANSPORT";
 /// Per-pane conversation log lives at `<data_dir>/agents/<pane-id>.jsonl`.
 pub(crate) const AGENT_LOG_DIR: &str = "agents";
 /// Conversation log cap, trimmed to HALF on overflow (hysteresis, like
@@ -143,6 +144,8 @@ pub(crate) struct AgentSpawnConfig {
     pub(crate) codex_app_server: bool,
     pub(crate) gemini_bin: Option<String>,
     pub(crate) antigravity_bin: Option<String>,
+    /// Run Antigravity panes over ACP (`agent_antigravity_transport`).
+    pub(crate) antigravity_acp: bool,
     pub(crate) permission_mode: String,
 }
 
@@ -903,6 +906,47 @@ pub(crate) static ANTIGRAVITY_BACKEND_ADAPTER: AgentBackendAdapter = AgentBacken
 };
 
 #[cfg(any(unix, windows))]
+fn antigravity_acp_spawn_args(
+    permission_mode: &str,
+    _model: Option<&str>,
+    _resume_session_id: Option<&str>,
+) -> Vec<String> {
+    crate::acp::antigravity_spawn_args(permission_mode)
+}
+
+#[cfg(any(unix, windows))]
+fn acp_normalize_event(_raw: &Value) -> Vec<Value> {
+    // The reader interprets ACP lines through the session's `acp::Session`,
+    // which needs state this table cannot hold.
+    Vec::new()
+}
+
+/// Antigravity over ACP (docs/design/acp-client.md): one long-lived
+/// `agy acp` process. The handshake, prompts, approval replies and cancel
+/// need the session's state, so they are built from its `acp::Session`
+/// where they are sent, not through this table's stateless encoders. The
+/// model and the session to resume travel in the protocol, not in argv.
+#[cfg(any(unix, windows))]
+pub(crate) static ANTIGRAVITY_ACP_BACKEND_ADAPTER: AgentBackendAdapter = AgentBackendAdapter {
+    kind: AgentBackendKind::AntigravityAcp,
+    default_bin: "agy",
+    env_override: SGIAN_ANTIGRAVITY_BIN_ENV,
+    per_turn_process: false,
+    suppress_idle_turn_complete: false,
+    configured_bin: antigravity_configured_bin,
+    effective_permission_mode: antigravity_effective_permission_mode,
+    spawn_args: antigravity_acp_spawn_args,
+    per_turn_spawn_args: None,
+    prompt_arg: None,
+    initial_stdin: claude_initial_stdin,
+    encode_user_message: noop_encode_user_message,
+    encode_approval_response: noop_encode_approval_response,
+    encode_interrupt_request: noop_encode_interrupt_request,
+    immediate_reply: claude_immediate_reply,
+    normalize_event: acp_normalize_event,
+};
+
+#[cfg(any(unix, windows))]
 fn codex_app_server_spawn_args(
     _permission_mode: &str,
     _model: Option<&str>,
@@ -963,6 +1007,7 @@ pub(crate) fn agent_backend_adapter(backend: AgentBackendKind) -> &'static Agent
         AgentBackendKind::CodexAppServer => &CODEX_APP_SERVER_BACKEND_ADAPTER,
         AgentBackendKind::Gemini => &GEMINI_BACKEND_ADAPTER,
         AgentBackendKind::Antigravity => &ANTIGRAVITY_BACKEND_ADAPTER,
+        AgentBackendKind::AntigravityAcp => &ANTIGRAVITY_ACP_BACKEND_ADAPTER,
     }
 }
 
@@ -1017,6 +1062,9 @@ pub(crate) struct AgentShared {
     /// The app-server protocol state (thread and turn ids) of a
     /// `CodexAppServer` session; `None` for every other backend.
     pub(crate) codex: Option<crate::codex_app_server::Session>,
+    /// The ACP protocol state (session id, running prompt, open approvals)
+    /// of an `AntigravityAcp` session; `None` for every other backend.
+    pub(crate) acp: Option<crate::acp::Session>,
     /// Prompts sent while a turn was running, oldest first. The next one is
     /// sent when the turn ends. In memory only.
     pub(crate) queue: VecDeque<QueuedPrompt>,
@@ -1110,6 +1158,26 @@ fn codex_record_usage(
     }
     usage.updated_at_ms = now_millis();
     router.record_agent_usage(pane_id, &usage);
+}
+
+/// Fold what an ACP agent said into the pane's `agent_usage` reading: the
+/// model (from the session) and how full the context window is. ACP reports
+/// no rate limits.
+#[cfg(any(unix, windows))]
+fn acp_record_usage(
+    router: &OutputRouter,
+    pane_id: &str,
+    events: &[Value],
+    usage: Option<crate::acp::ContextUsage>,
+) {
+    let readings: Vec<_> = usage
+        .map(|usage| crate::codex_app_server::Usage::Context {
+            used: usage.used,
+            window: usage.window,
+        })
+        .into_iter()
+        .collect();
+    codex_record_usage(router, pane_id, events, &readings);
 }
 
 /// One Codex usage reading, placed in the fields the clients already show.
@@ -1380,6 +1448,9 @@ pub(crate) struct AgentSpawnPlan {
     /// For a Codex app-server session that resumes a saved thread: the
     /// `thread/start` line to send if Codex refuses the resume.
     pub(crate) codex_fresh_thread: Option<String>,
+    /// For an ACP session: the protocol state the handshake starts from.
+    /// `initial_input` is its `initialize` line.
+    pub(crate) acp: Option<crate::acp::Session>,
 }
 
 /// (T2) A spawned-but-not-yet-committed agent child (M7), mirroring
@@ -1399,7 +1470,23 @@ pub(crate) struct PreparedAgentSpawn {
     pub(crate) initial_input: Option<String>,
     /// Set by `codex_app_server_handshake` once Codex has opened its thread.
     pub(crate) codex: Option<CodexReady>,
+    /// Set by `acp_handshake` once the agent has opened its session.
+    pub(crate) acp: Option<AcpReady>,
 }
+
+/// An ACP connection whose handshake has completed.
+#[cfg(any(unix, windows))]
+pub(crate) struct AcpReady {
+    pub(crate) session: crate::acp::Session,
+    /// Events the handshake produced (the `session` event, and a notice
+    /// when a saved conversation could not be resumed).
+    pub(crate) events: Vec<Value>,
+}
+
+/// How long an ACP agent gets to open its session before the pane falls
+/// back to the print path. A healthy start answers in about a second.
+#[cfg(any(unix, windows))]
+pub(crate) const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A Codex app-server connection whose handshake has completed.
 #[cfg(any(unix, windows))]
@@ -1472,6 +1559,7 @@ pub(crate) fn codex_app_server_handshake(
         cwd_str,
         initial_input,
         codex: _,
+        acp,
     } = prepared;
     let fail = |mut child: std::process::Child, reason: String| -> String {
         let _ = child.kill();
@@ -1601,6 +1689,173 @@ pub(crate) fn codex_app_server_handshake(
         cwd_str,
         initial_input: None,
         codex: Some(CodexReady { session, events }),
+        acp,
+    })
+}
+
+/// What the ACP handshake reader tells the thread that owns stdin.
+#[cfg(any(unix, windows))]
+struct AcpHandshakeStep {
+    /// Lines to write to the agent now.
+    lines: Vec<String>,
+    /// `Some` once the handshake is over: the session is open, or why not.
+    done: Option<Result<(), String>>,
+}
+
+/// Run the ACP handshake on a freshly spawned process, before the session
+/// is committed: write `initialize`, then whatever the session asks for in
+/// answer to each line (the session request, a new session when a saved one
+/// is unknown, the mode and model), until the agent has opened a session.
+///
+/// A refused `initialize`, an answer that is not ACP, a session the agent
+/// will not open, an early exit or a timeout ends the process and returns
+/// the reason, so the caller can fall back to the print path.
+#[cfg(any(unix, windows))]
+pub(crate) fn acp_handshake(
+    prepared: PreparedAgentSpawn,
+    session: crate::acp::Session,
+    timeout: Duration,
+) -> Result<PreparedAgentSpawn, String> {
+    use crate::acp::RequestKind;
+    let PreparedAgentSpawn {
+        backend,
+        child,
+        #[cfg(windows)]
+        job,
+        mut stdin,
+        stdout,
+        stderr,
+        command_str,
+        cwd_str,
+        initial_input,
+        codex,
+        acp: _,
+    } = prepared;
+    let fail = |mut child: std::process::Child, reason: String| -> String {
+        let _ = child.kill();
+        let _ = child.wait();
+        reason
+    };
+    let write_line = |stdin: &mut std::process::ChildStdin, line: &str| {
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush())
+    };
+    let Some(initialize) = initial_input else {
+        return Err(fail(child, "no handshake was planned".to_string()));
+    };
+    if let Err(error) = write_line(&mut stdin, &initialize) {
+        return Err(fail(child, format!("could not write to it: {error}")));
+    }
+
+    let (report, steps) = std::sync::mpsc::channel::<AcpHandshakeStep>();
+    let reader = thread::spawn(move || {
+        let mut stdout = stdout;
+        let mut session = session;
+        let mut events = Vec::new();
+        let mut line = Vec::new();
+        while let Ok(Some(truncated)) =
+            read_line_unbuffered(&mut stdout, &mut line, AGENT_OUTPUT_LINE_MAX)
+        {
+            if truncated {
+                continue;
+            }
+            let Ok(raw) = serde_json::from_slice::<Value>(&line) else {
+                continue;
+            };
+            let incoming = session.interpret(&raw);
+            if let Some(agent) = incoming.agent.as_deref() {
+                tracing::info!(event = "acp_agent", agent, "ACP agent answered");
+            }
+            events.extend(incoming.events);
+            let lines = incoming
+                .replies
+                .iter()
+                .filter_map(|reply| serde_json::to_string(reply).ok())
+                .collect();
+            let done =
+                incoming
+                    .response
+                    .and_then(|response| match (response.kind, response.error) {
+                        (RequestKind::Session, None) => Some(Ok(())),
+                        (RequestKind::Session, Some(error)) => {
+                            Some(Err(format!("it would not open a session: {error}")))
+                        }
+                        (RequestKind::Initialize, Some(error)) => {
+                            Some(Err(format!("it refused to initialize: {error}")))
+                        }
+                        _ => None,
+                    });
+            let opened = matches!(done, Some(Ok(())));
+            let finished = done.is_some();
+            if report.send(AcpHandshakeStep { lines, done }).is_err() {
+                break;
+            }
+            if opened {
+                return (stdout, Some((session, events)));
+            }
+            if finished {
+                break;
+            }
+        }
+        (stdout, None)
+    });
+
+    let deadline = Instant::now() + timeout;
+    let failure = loop {
+        match steps.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(step) => {
+                let written = step
+                    .lines
+                    .iter()
+                    .try_for_each(|line| write_line(&mut stdin, line));
+                if let Err(error) = written {
+                    break Some(format!("could not write to it: {error}"));
+                }
+                match step.done {
+                    Some(Ok(())) => break None,
+                    Some(Err(reason)) => break Some(reason),
+                    None => {}
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                break Some(format!(
+                    "it did not answer within {} seconds",
+                    timeout.as_secs()
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break Some("it exited before opening a session".to_string());
+            }
+        }
+    };
+    if let Some(reason) = failure {
+        // Closing stdin ends a healthy agent; the kill covers the rest. The
+        // reader thread is left to finish on its own at end of file.
+        drop(stdin);
+        return Err(fail(child, reason));
+    }
+    let (stdout, (session, events)) = match reader.join() {
+        Ok((stdout, Some(ready))) => (stdout, ready),
+        _ => {
+            drop(stdin);
+            return Err(fail(child, "its reader stopped unexpectedly".to_string()));
+        }
+    };
+    Ok(PreparedAgentSpawn {
+        backend,
+        child,
+        #[cfg(windows)]
+        job,
+        stdin,
+        stdout,
+        stderr,
+        command_str,
+        cwd_str,
+        initial_input: None,
+        codex,
+        acp: Some(AcpReady { session, events }),
     })
 }
 
@@ -1698,6 +1953,7 @@ pub(crate) fn execute_agent_spawn(plan: &AgentSpawnPlan) -> Result<PreparedAgent
         cwd_str: plan.cwd_str.clone(),
         initial_input: plan.initial_input.clone(),
         codex: None,
+        acp: None,
     })
 }
 
@@ -2767,12 +3023,26 @@ pub(crate) fn agent_handle_permission_request(
     // Reply shape pinned by probe c: allow echoes the original input back as
     // updatedInput (omitted when the request carried none — L7); deny carries
     // the operator's feedback message to the model.
-    let response = (backend.adapter().encode_approval_response)(
-        &request_id,
-        tool_input,
-        decision.allow,
-        decision.message,
-    );
+    let response = if backend == AgentBackendKind::AntigravityAcp {
+        // `None` when an interrupt already answered it as cancelled.
+        shared
+            .lock()
+            .ok()
+            .and_then(|mut shared| {
+                shared
+                    .acp
+                    .as_mut()
+                    .and_then(|acp| acp.approval_reply(&request_id, decision.allow))
+            })
+            .unwrap_or(Value::Null)
+    } else {
+        (backend.adapter().encode_approval_response)(
+            &request_id,
+            tool_input,
+            decision.allow,
+            decision.message,
+        )
+    };
     if response.is_null() {
         return;
     }
@@ -2877,6 +3147,20 @@ pub(crate) fn agent_reader_main(ctx: AgentReaderCtx) {
             let mut events = codex_incoming_events(incoming);
             events.extend(steered);
             events
+        } else if backend == AgentBackendKind::AntigravityAcp {
+            // As above: the lock is released before any event is handled.
+            let incoming = shared
+                .lock()
+                .ok()
+                .and_then(|mut shared| shared.acp.as_mut().map(|acp| acp.interpret(&raw)))
+                .unwrap_or_default();
+            for reply in &incoming.replies {
+                if let Ok(line) = serde_json::to_string(reply) {
+                    let _ = queue_agent_stdin(&input, &pane_id, &line);
+                }
+            }
+            acp_record_usage(&router, &pane_id, &incoming.events, incoming.usage);
+            incoming.events
         } else {
             if let Some(response) = (adapter.immediate_reply)(&raw) {
                 if let Ok(line) = serde_json::to_string(&response) {
@@ -3560,6 +3844,13 @@ impl TerminalStore {
             && !self.codex_exec_only.contains(pane_id)
         {
             AgentBackendKind::CodexAppServer
+        } else if spec.backend == AgentBackendKind::Antigravity
+            && self.agent_config.antigravity_acp
+            && !spec.consult
+            && !self.antigravity_print_only.contains(pane_id)
+        {
+            // Likewise for Antigravity over ACP and its print path.
+            AgentBackendKind::AntigravityAcp
         } else {
             spec.backend
         };
@@ -3599,7 +3890,17 @@ impl TerminalStore {
             env.insert(CONSULT_DEPTH_ENV.to_string(), "1".to_string());
         }
         let command_str = format!("{} {}", agent_bin_display(&bin), args.join(" "));
-        let (initial_input, codex_fresh_thread) = if backend == AgentBackendKind::CodexAppServer {
+        let acp = (backend == AgentBackendKind::AntigravityAcp).then(|| {
+            crate::acp::Session::new(crate::acp::SessionOptions {
+                cwd: pane_cwd,
+                model: spec.model.as_deref(),
+                permission_mode,
+                resume_session_id: resume_session_id.as_deref(),
+            })
+        });
+        let (initial_input, codex_fresh_thread) = if let Some(acp) = acp.as_ref() {
+            (Some(acp.initialize_line(env!("CARGO_PKG_VERSION"))), None)
+        } else if backend == AgentBackendKind::CodexAppServer {
             let options = crate::codex_app_server::ThreadOptions {
                 cwd: pane_cwd,
                 model: spec.model.as_deref(),
@@ -3637,6 +3938,7 @@ impl TerminalStore {
             cwd_str: pane_cwd.to_string_lossy().to_string(),
             initial_input,
             codex_fresh_thread,
+            acp,
         }
     }
 
@@ -3708,6 +4010,7 @@ impl TerminalStore {
             cwd_str,
             initial_input,
             codex,
+            acp,
         } = prepared;
 
         self.next_generation += 1;
@@ -3753,6 +4056,20 @@ impl TerminalStore {
             self.agent_dirty.store(true, Ordering::SeqCst);
             // The thread names its model; the usage badge starts with it.
             codex_record_usage(&self.router, pane_id, &ready.events, &[]);
+            if let Ok(mut events) = events.lock() {
+                for event in ready.events {
+                    events.emit(&self.router, pane_id, event);
+                }
+            }
+        }
+        // Likewise an ACP session, whose session id is what a restart resumes.
+        if let Some(ready) = acp {
+            if let Ok(mut shared) = shared.lock() {
+                shared.session_id = ready.session.session_id().map(str::to_string);
+                shared.acp = Some(ready.session);
+            }
+            self.agent_dirty.store(true, Ordering::SeqCst);
+            acp_record_usage(&self.router, pane_id, &ready.events, None);
             if let Ok(mut events) = events.lock() {
                 for event in ready.events {
                     events.emit(&self.router, pane_id, event);

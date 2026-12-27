@@ -1,10 +1,12 @@
 # An ACP client
 
-Status: step 1 of the build order is built (2026-12-26): the protocol
-module, `src-tauri/src/acp.rs`, with tests. Nothing runs it yet, so no
-pane's behaviour has changed. The message shapes were checked against the
-installed Antigravity CLI, `agy` 1.6.4; what was not checked is listed at
-the end.
+Status: steps 1 and 2 of the build order are built (2026-12-27): the
+protocol module, `src-tauri/src/acp.rs`, and the backend that runs it for
+Antigravity panes when `agent_antigravity_transport` is `acp`. The default
+is unchanged, so a pane's behaviour changes only for someone who sets the
+key. The check in a running client (step 3) has not been done. The message
+shapes were checked against the installed Antigravity CLI, `agy` 1.6.4;
+what was not checked is listed at the end.
 
 This is step 5 of the build order in `codex-app-server.md`.
 
@@ -286,7 +288,9 @@ agents or adapters from the registry.
    change. Built.
 2. The long-lived backend behind `agent_antigravity_transport`, with
    approvals, interrupt, resume, context usage and the fallback, tested
-   against a fake agent as the Codex backend is.
+   against a fake agent as the Codex backend is. Built. Opening a session
+   and resuming it after a restart were also run against the real `agy`
+   (no prompt was sent).
 3. A check in a running client: a turn, an approval allowed and one
    denied, an interrupt, a queued prompt, a restart that resumes.
 
@@ -300,5 +304,6 @@ agents or adapters from the registry.
 - `agent_thought_chunk` and `plan` updates were not seen in these turns.
 - Whether `session/set_mode` before the first prompt holds for the whole
   session, and what `auto` asks about in practice.
-- `session/cancel` while an approval is open.
+- `session/cancel` while an approval is open. Built and tested against
+  the fake agent only.
 - Windows: `agy acp` was run on macOS only.

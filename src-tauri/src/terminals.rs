@@ -36,6 +36,9 @@ pub(crate) struct TerminalStore {
     /// Codex panes whose app-server failed to start: they run `codex exec`
     /// until the pane is closed or restarted.
     pub(crate) codex_exec_only: HashSet<String>,
+    /// Antigravity panes whose ACP connection failed to start: they run on
+    /// the print path until the pane is closed or restarted.
+    pub(crate) antigravity_print_only: HashSet<String>,
     /// Immutable provider/model identity for agent panes, including restored
     /// panes whose process has not been started yet.
     pub(crate) agent_specs: HashMap<String, AgentPaneSpec>,
@@ -293,6 +296,7 @@ impl TerminalStore {
             #[cfg(any(unix, windows))]
             agent_resume: HashMap::new(),
             codex_exec_only: HashSet::new(),
+            antigravity_print_only: HashSet::new(),
             agent_specs,
             agent_config,
             agents_dir,
@@ -646,6 +650,7 @@ impl TerminalStore {
             }
             self.agent_resume.remove(pane_id);
             self.codex_exec_only.remove(pane_id);
+            self.antigravity_print_only.remove(pane_id);
         }
         self.agent_specs.remove(pane_id);
         self.sizes.remove(pane_id);
