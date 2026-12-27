@@ -453,7 +453,8 @@ steer when the provider supports it mid-turn, queue otherwise.
   shown, and removable, in the web, macOS and Windows clients.
   Codex usage: an app-server pane's model, context fill and rate-limit
   windows show in the usage badge, as Claude's do.
-- Open: building the ACP client (designed, not built); making the
+- Open: the ACP client. Its protocol module (`acp.rs`) is built and
+  tested; the backend that runs it for Antigravity panes is not. Making the
   app-server the default once it has had real use.
 
 **Phase 4: `sgian mcp`.** An MCP server exposing pane control under the

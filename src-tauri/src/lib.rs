@@ -2756,6 +2756,7 @@ mod output_guard;
 use output_guard::*;
 mod ledger;
 use ledger::*;
+mod acp;
 mod checkpoint;
 mod codex_app_server;
 mod git;

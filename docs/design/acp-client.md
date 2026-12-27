@@ -1,8 +1,10 @@
 # An ACP client
 
-Status: design only (2026-12-26). Nothing here is built. The message shapes
-were checked against the installed Antigravity CLI, `agy` 1.6.4; what was
-not checked is listed at the end.
+Status: step 1 of the build order is built (2026-12-26): the protocol
+module, `src-tauri/src/acp.rs`, with tests. Nothing runs it yet, so no
+pane's behaviour has changed. The message shapes were checked against the
+installed Antigravity CLI, `agy` 1.6.4; what was not checked is listed at
+the end.
 
 This is step 5 of the build order in `codex-app-server.md`.
 
@@ -92,14 +94,18 @@ The pane spawns `agy acp --disable-telemetry` in the pane's cwd and keeps
 it for the life of the session. `--disable-telemetry` is always passed:
 Sgian adds no telemetry of its own and does not switch an agent's on.
 
-The initial stdin is two lines:
+Two requests open the session:
 
 1. `initialize` with `protocolVersion: 1`,
    `clientInfo: { name: "sgian", title: "Sgian", version }` and
    `clientCapabilities` with `fs.readTextFile`, `fs.writeTextFile` and
-   `terminal` all false.
-2. `session/new` with `cwd` and `mcpServers: []`, or `session/resume` with
-   the saved session id when the pane has one.
+   `terminal` all false. This is the only line written at start.
+2. `session/new` with `cwd` and `mcpServers: []`, or `session/resume` or
+   `session/load` with the saved session id when the pane has one. It is
+   written when the `initialize` result arrives, because that result says
+   which of the two ways to resume the agent has. (Antigravity accepts
+   both requests written together; waiting costs well under a tenth of a
+   second.)
 
 The capabilities are false because the agent has its own file and shell
 tools, and they are the ones its permission settings govern. Serving the
@@ -277,7 +283,7 @@ agents or adapters from the registry.
 
 1. The protocol module with tests, from fixtures written by hand from the
    probe (real captures hold local paths and a model list). No behaviour
-   change.
+   change. Built.
 2. The long-lived backend behind `agent_antigravity_transport`, with
    approvals, interrupt, resume, context usage and the fallback, tested
    against a fake agent as the Codex backend is.
