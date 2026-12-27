@@ -2,6 +2,8 @@
 //! to end against a fake `agy` that speaks ACP on stdio when started as
 //! `agy acp` and the print path otherwise.
 
+// The helpers, like every test that uses them, exist on unix only.
+#[cfg(unix)]
 use super::codex_backend::{pane_events, queued, send, send_reply, texts, wait_for_events};
 use super::*;
 
