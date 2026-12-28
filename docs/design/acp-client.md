@@ -1,10 +1,10 @@
 # An ACP client
 
-Status: steps 1 and 2 of the build order are built (2026-12-27): the
-protocol module, `src-tauri/src/acp.rs`, and the backend that runs it for
-Antigravity panes when `agent_antigravity_transport` is `acp`. The default
-is unchanged, so a pane's behaviour changes only for someone who sets the
-key. The check in a running client (step 3) has not been done. The message
+Status: all three steps of the build order are done (2026-12-27): the
+protocol module, `src-tauri/src/acp.rs`, the backend that runs it for
+Antigravity panes when `agent_antigravity_transport` is `acp`, and a check
+in the Mac app. The default is unchanged, so a pane's behaviour changes
+only for someone who sets the key. The message
 shapes were checked against the installed Antigravity CLI, `agy` 1.6.4;
 what was not checked is listed at the end.
 
@@ -292,18 +292,40 @@ agents or adapters from the registry.
    and resuming it after a restart were also run against the real `agy`
    (no prompt was sent).
 3. A check in a running client: a turn, an approval allowed and one
-   denied, an interrupt, a queued prompt, a restart that resumes.
+   denied, an interrupt, a queued prompt, a restart that resumes. Done
+   in the Mac app; the results are below.
+
+## Checked in the Mac app
+
+Run on 2026-12-27 against `agy` 1.6.4 with `agent_antigravity_transport`
+set to `acp`, in a debug build of the Mac app.
+
+- A turn streams and ends, and the sidebar shows the model and context fill.
+- A file write asks for approval (`kind: "edit"`); allowing it writes the file.
+- A shell command asks for approval (`kind: "execute"`, with the command in
+  `raw_input.CommandLine`); denying it runs nothing and the turn ends.
+- A prompt sent during a turn waits under "Next" and runs when the turn ends.
+- Interrupt ends a running turn, and ends a turn that has an approval open,
+  without writing the file. The `agy acp` process stays and the next prompt
+  is answered with the conversation intact.
+- Restarting the pane starts a new `agy acp` that resumes the conversation.
+- A session started over ACP resumes in print mode, and the turns taken
+  there are present when the pane goes back to ACP. A pane that falls back
+  keeps its conversation.
+
+Seen and not fixed:
+
+- An interrupted turn has no marker in the conversation; the text stops.
+- The composer placeholder offers "Add to this turn" during a turn, though
+  an ACP pane can only queue.
+- A Markdown link in agent text is shown as source.
+- In print mode the turn footer shows a time that grows across turns
+  (`289.8s`, then `331.9s`).
 
 ## Still to verify
 
-- An allowed approval. Only the denial was run.
-- A command approval (`kind: "execute"`). Only a file write was seen.
 - What an expired or missing sign-in looks like on `session/new`.
-- Whether a session started over ACP and one started by `agy -p` can
-  resume each other, since a pane can fall back between them.
 - `agent_thought_chunk` and `plan` updates were not seen in these turns.
 - Whether `session/set_mode` before the first prompt holds for the whole
   session, and what `auto` asks about in practice.
-- `session/cancel` while an approval is open. Built and tested against
-  the fake agent only.
 - Windows: `agy acp` was run on macOS only.
