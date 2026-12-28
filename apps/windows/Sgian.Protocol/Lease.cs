@@ -15,7 +15,27 @@ public sealed record LeaseInfo
     [JsonPropertyName("since_ms")]
     public ulong? SinceMilliseconds { get; init; }
 
+    /// <summary>Why the holder took the keyboard, when it said.</summary>
+    [JsonPropertyName("why")]
+    public string? Why { get; init; }
+
     public bool IsHeld => !string.IsNullOrEmpty(Holder);
+
+    /// <summary>
+    /// One line saying who holds the keyboard and, when they said, why. A holder
+    /// that starts with <c>mcp:</c> is an agent writing through <c>sgian mcp</c>
+    /// (docs/design/mcp-pane-control.md), and is named as one.
+    /// </summary>
+    public string Summary(bool mine)
+    {
+        if (!IsHeld) return "";
+        if (mine) return "You hold the keyboard";
+        var who = Holder!.StartsWith("mcp:", StringComparison.Ordinal)
+            ? $"the agent {Holder[4..]} (over MCP)"
+            : Holder;
+        var why = Why?.Trim();
+        return string.IsNullOrEmpty(why) ? $"Keyboard held by {who}" : $"Keyboard held by {who}: {why}";
+    }
 }
 
 /// <summary>
@@ -65,7 +85,10 @@ public static class LeaseState
             ulong? since = payload.TryGetProperty("since_ms", out var sinceElement) && sinceElement.TryGetUInt64(out var value)
                 ? value
                 : null;
-            leases[paneId] = new LeaseInfo { Holder = holder, SinceMilliseconds = since };
+            var why = payload.TryGetProperty("why", out var whyElement) && whyElement.ValueKind == JsonValueKind.String
+                ? whyElement.GetString()
+                : null;
+            leases[paneId] = new LeaseInfo { Holder = holder, SinceMilliseconds = since, Why = why };
         }
         else
         {

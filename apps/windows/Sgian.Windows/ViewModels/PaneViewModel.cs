@@ -12,6 +12,7 @@ public sealed class PaneViewModel : ObservableObject
     private bool _unattended;
     private string? _leaseHolder;
     private bool _leaseIsMine;
+    private string? _leaseSummary;
     private AgentPaneSpec? _agentSpec;
     private string? _projectName;
     private OutputTricks? _outputWarning;
@@ -153,6 +154,19 @@ public sealed class PaneViewModel : ObservableObject
             {
                 RaiseSummary();
                 Raise(nameof(LeaseLabel));
+            }
+        }
+    }
+
+    /// <summary>Who holds the keyboard and why, in words; null when unheld.</summary>
+    public string? LeaseSummary
+    {
+        get => _leaseSummary;
+        set
+        {
+            if (Set(ref _leaseSummary, value))
+            {
+                RaiseSummary();
             }
         }
     }
@@ -306,7 +320,7 @@ public sealed class PaneViewModel : ObservableObject
             }
             if (LeaseHolder is not null)
             {
-                parts.Add(LeaseIsMine ? "You hold the keyboard" : $"Keyboard held by {LeaseHolder}");
+                parts.Add(LeaseSummary ?? (LeaseIsMine ? "You hold the keyboard" : $"Keyboard held by {LeaseHolder}"));
             }
             if (Usage is not null)
             {

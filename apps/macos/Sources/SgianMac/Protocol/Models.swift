@@ -170,21 +170,42 @@ struct AgentPaneInfo: Codable, Equatable, Sendable {
 struct LeaseInfo: Codable, Equatable, Sendable {
     var holder: String?
     var sinceMs: UInt64?
+    /// Why the holder took the keyboard, when it said.
+    var why: String?
 
     enum CodingKeys: String, CodingKey {
         case holder
         case sinceMs = "since_ms"
+        case why
     }
 
-    init(holder: String?, sinceMs: UInt64? = nil) {
+    init(holder: String?, sinceMs: UInt64? = nil, why: String? = nil) {
         self.holder = holder
         self.sinceMs = sinceMs
+        self.why = LeaseInfo.cleaned(why)
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         holder = try container.decodeIfPresent(String.self, forKey: .holder)
         sinceMs = try container.decodeIfPresent(UInt64.self, forKey: .sinceMs)
+        why = LeaseInfo.cleaned(try? container.decodeIfPresent(String.self, forKey: .why))
+    }
+
+    private static func cleaned(_ why: String?) -> String? {
+        guard let trimmed = why?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    /// One line saying who holds the keyboard and, when they said, why. A
+    /// holder that starts with `mcp:` is an agent writing through `sgian mcp`
+    /// (docs/design/mcp-pane-control.md), and is named as one.
+    func summary(mine: Bool) -> String {
+        guard let holder else { return "" }
+        if mine { return "You hold this pane's keyboard" }
+        let who = holder.hasPrefix("mcp:") ? "the agent \(holder.dropFirst(4)) (over MCP)" : holder
+        guard let why else { return "Keyboard held by \(who)" }
+        return "Keyboard held by \(who): \(why)"
     }
 
     /// Fold one `lease_state` event into the held-pane map: `taken` records the
@@ -195,7 +216,11 @@ struct LeaseInfo: Codable, Equatable, Sendable {
               let transition = event["transition"]?.stringValue
         else { return false }
         if transition == "taken", let holder = event["holder"]?.stringValue, !holder.isEmpty {
-            leases[paneID] = LeaseInfo(holder: holder, sinceMs: event["since_ms"]?.numberValue.map { UInt64($0) })
+            leases[paneID] = LeaseInfo(
+                holder: holder,
+                sinceMs: event["since_ms"]?.numberValue.map { UInt64($0) },
+                why: event["why"]?.stringValue
+            )
         } else {
             leases.removeValue(forKey: paneID)
         }

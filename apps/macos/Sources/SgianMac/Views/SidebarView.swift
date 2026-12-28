@@ -118,6 +118,7 @@ struct SidebarView: View {
             attention: model.attention(for: pane.id),
             spec: model.agentSpecs[pane.id],
             leaseHolder: model.lease(for: pane.id)?.holder,
+            leaseSummary: model.lease(for: pane.id).map { $0.summary(mine: model.isOwnLease($0)) },
             ownLease: model.isOwnLease(model.lease(for: pane.id)),
             unattended: model.agentStates[pane.id]?.isUnattended ?? false,
             status: model.agentStates[pane.id]?.status,
@@ -194,6 +195,7 @@ enum SidebarAccessibility {
         attention: AgentAttention?,
         spec: AgentPaneSpec?,
         leaseHolder: String? = nil,
+        leaseSummary: String? = nil,
         ownLease: Bool = false,
         unattended: Bool = false,
         status: AgentStatusNote? = nil,
@@ -230,7 +232,7 @@ enum SidebarAccessibility {
             parts.append("Output hid something: \(outputWarning.summary)")
         }
         if let leaseHolder {
-            parts.append(ownLease ? "You hold the keyboard" : "Keyboard held by \(leaseHolder)")
+            parts.append(leaseSummary ?? (ownLease ? "You hold the keyboard" : "Keyboard held by \(leaseHolder)"))
         }
         if let usage {
             let summary = usage.summary()
@@ -381,6 +383,8 @@ private struct PaneRow: View {
     let attention: AgentAttention?
     let spec: AgentPaneSpec?
     var leaseHolder: String? = nil
+    /// Who holds the keyboard and why, when the caller has the whole lease.
+    var leaseSummary: String? = nil
     var ownLease = false
     var unattended = false
     var status: AgentStatusNote? = nil
@@ -449,7 +453,7 @@ private struct PaneRow: View {
                 Image(systemName: "keyboard")
                     .font(.caption2)
                     .foregroundStyle(ownLease ? Color.green : Color.orange)
-                    .help(ownLease ? "You hold the keyboard" : "Keyboard held by \(leaseHolder)")
+                    .help(leaseSummary ?? (ownLease ? "You hold the keyboard" : "Keyboard held by \(leaseHolder)"))
             }
             if runtime == .ended {
                 Image(systemName: "stop.circle.fill")
@@ -471,6 +475,7 @@ private struct PaneRow: View {
                 attention: attention,
                 spec: spec,
                 leaseHolder: leaseHolder,
+                leaseSummary: leaseSummary,
                 ownLease: ownLease,
                 unattended: unattended,
                 status: status,

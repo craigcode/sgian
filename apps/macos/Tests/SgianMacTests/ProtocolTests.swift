@@ -646,3 +646,34 @@ func daemonRoundTrip() async throws {
     let plain = AgentMarkdown.inline("one\n\ntwo snake_case_name 2 * 3")
     #expect(String(plain.characters) == "one\n\ntwo snake_case_name 2 * 3")
 }
+
+@Test func leaseCarriesTheReasonAndNamesAnMcpAgent() throws {
+    var leases: [String: LeaseInfo] = [:]
+    let taken = try JSONDecoder().decode(JSONValue.self, from: Data(#"""
+    {"pane_id":"pane-1","transition":"taken","holder":"mcp:claude-code","since_ms":7,"why":" run the test suite "}
+    """#.utf8))
+    #expect(LeaseInfo.apply(event: taken, to: &leases))
+    let lease = try #require(leases["pane-1"])
+    #expect(lease.why == "run the test suite")
+    #expect(lease.summary(mine: false) == "Keyboard held by the agent claude-code (over MCP): run the test suite")
+    #expect(lease.summary(mine: true) == "You hold this pane's keyboard")
+    #expect(LeaseInfo(holder: "bob").summary(mine: false) == "Keyboard held by bob")
+    #expect(LeaseInfo(holder: "bob", why: "  ").why == nil)
+    #expect(LeaseInfo(holder: nil).summary(mine: false) == "")
+
+    // The same field decodes from a snapshot's lease, and is optional.
+    let decoded = try JSONDecoder().decode(LeaseInfo.self, from: Data(#"{"holder":"bob","since_ms":1,"why":"deploying"}"#.utf8))
+    #expect(decoded.summary(mine: false) == "Keyboard held by bob: deploying")
+    let old = try JSONDecoder().decode(LeaseInfo.self, from: Data(#"{"holder":"bob","since_ms":1}"#.utf8))
+    #expect(old.why == nil)
+
+    let label = SidebarAccessibility.paneRowLabel(
+        pane: Pane(id: "pane-1", title: "build", kind: .shell, createdAtMs: 0),
+        runtime: .live,
+        attention: nil,
+        spec: nil,
+        leaseHolder: lease.holder,
+        leaseSummary: lease.summary(mine: false)
+    )
+    #expect(label.contains("Keyboard held by the agent claude-code (over MCP): run the test suite"))
+}

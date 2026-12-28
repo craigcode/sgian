@@ -473,9 +473,10 @@ app drive Sgian panes, and so each other.
   read and wait on panes, and send to one while holding its keyboard lease
   under the agent's own holder. Sending is off until
   `mcp_pane_control = "write"`. A skill for the pane tools, installed
-  beside the consult skill.
-- Open: showing an agent's keyboard and its note in the clients; a check
-  with a real MCP client.
+  beside the consult skill. The clients show who holds a keyboard and the
+  reason they gave, and name an agent holding one over MCP.
+- Open: a check with a real MCP client, and of the keyboard badge in a
+  running app.
 
 **Phase 5: desktop app bridge.** App sessions shown in the sidebar through
 hooks, hand-off by deep link (`claude://code/new`, `codex://threads/<id>`;

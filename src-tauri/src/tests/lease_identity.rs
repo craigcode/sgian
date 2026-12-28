@@ -631,6 +631,7 @@ fn format_watch_event_lines_and_json() {
         holder: Some("alice".to_string()),
         since_ms: Some(1),
         note: None,
+        why: None,
     };
     assert_eq!(
         format_watch_event(&lease, false).as_deref(),

@@ -189,10 +189,12 @@ Daemon requests (additive; old clients unaffected):
   `write_to_pane` / `send_input` stay unchanged and are refused while a pane
   is held (no struct churn across the 28 existing call sites)
 - `WorkspaceSnapshot.leases: { pane_id → LeaseInfo }`
-- `DaemonEvent::LeaseState { pane_id, transition, holder?, since_ms?, note? }`
+- `DaemonEvent::LeaseState { pane_id, transition, holder?, since_ms?, note?, why? }`
 
 `LeaseInfo`: `pane_id, policy, holder?, since_ms?, held_ms?, writes,
-bytes_typed, refused_writes, last_input_ms?`.
+bytes_typed, refused_writes, last_input_ms?, generation?, why?`. `why` is
+the reason given at the take, kept on the lease while it is held so that
+every client can show it; a `taken` event carries it too.
 
 `ctl`:
 

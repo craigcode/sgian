@@ -1,6 +1,6 @@
 # Pane control over MCP
 
-Status: built 2026-12-27, the first two steps below. This is the other half of
+Status: built 2026-12-27, the first three steps below. This is the other half of
 Phase 4 of `ENHANCEMENTS.md` §7. `docs/design/mcp-consult.md` covers the
 consultation tools; this note covers the tools that let an agent look at
 the panes of a workspace and send to one.
@@ -141,6 +141,12 @@ workspace.
    one name stops the install with nothing changed. No agent has been
    observed following the skill yet.
 3. Show in the clients that an agent holds a keyboard over MCP, with its
-   note, where today they show the holder's name only.
+   note, where they showed the holder's name only. Done: the reason given
+   at a take stays on the lease (`why` in `LeaseInfo` and in the `taken`
+   event), for any holder. The web, macOS and Windows clients show it in
+   the keyboard badge's tooltip and in the pane's accessibility label, and
+   say "the agent claude-code (over MCP)" for an `mcp:` holder. It is a
+   tooltip, so it is not visible without pointing at the badge. Not looked
+   at in a running app.
 4. Decide, after real use, whether interrupt belongs here, and whether
    sending to one's own pane should be refused.

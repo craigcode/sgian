@@ -15,6 +15,7 @@ import {
   handleAgentUsage,
   normalizeLeaseInfo,
   leaseEquals,
+  leaseSummary,
   normalizeAgentState,
   agentStateEquals,
   normalizeAgentStatus,
@@ -549,8 +550,16 @@ describe("handlePaneClosed chat cleanup", () => {
 
 describe("keyboard lease events", () => {
   it("normalizes held and unheld lease payloads", () => {
-    expect(normalizeLeaseInfo({ holder: "bob", since_ms: 5 })).toEqual({ holder: "bob", sinceMs: 5 });
-    expect(normalizeLeaseInfo({ holder: "bob" })).toEqual({ holder: "bob", sinceMs: null });
+    expect(normalizeLeaseInfo({ holder: "bob", since_ms: 5 })).toEqual({ holder: "bob", sinceMs: 5, why: null });
+    expect(normalizeLeaseInfo({ holder: "bob" })).toEqual({ holder: "bob", sinceMs: null, why: null });
+    expect(normalizeLeaseInfo({ holder: "mcp:codex", since_ms: 5, why: " run the tests " })).toEqual({
+      holder: "mcp:codex",
+      sinceMs: 5,
+      why: "run the tests",
+    });
+    expect(normalizeLeaseInfo({ holder: "bob", why: 7 }).why).toBeNull();
+    expect(leaseEquals({ holder: "a", sinceMs: 1, why: "x" }, { holder: "a", sinceMs: 1, why: "y" })).toBe(false);
+    expect(leaseEquals({ holder: "a", sinceMs: 1 }, { holder: "a", sinceMs: 1, why: null })).toBe(true);
     expect(normalizeLeaseInfo({ holder: null })).toBeNull();
     expect(normalizeLeaseInfo(undefined)).toBeNull();
     expect(leaseEquals({ holder: "a", sinceMs: 1 }, { holder: "a", sinceMs: 1 })).toBe(true);
@@ -566,7 +575,7 @@ describe("keyboard lease events", () => {
       { pane_id: "pane-1", transition: "taken", holder: "bob", since_ms: 9 },
       callbacks,
     );
-    expect(state.leases.get("pane-1")).toEqual({ holder: "bob", sinceMs: 9 });
+    expect(state.leases.get("pane-1")).toEqual({ holder: "bob", sinceMs: 9, why: null });
     expect(callbacks.calls.render).toBe(1);
     handleLeaseState(
       state,
@@ -801,3 +810,27 @@ describe("normalizeAgentStatus / agentStatusLine", () => {
   });
 });
 
+describe("leaseSummary", () => {
+  it("says who holds the keyboard and why, and names an MCP agent as one", () => {
+    expect(leaseSummary(null, "me@mac")).toBe("");
+    expect(leaseSummary({ holder: "me@mac", why: "typing" }, "me@mac")).toBe("You hold this pane's keyboard");
+    expect(leaseSummary({ holder: "bob", why: null }, "me@mac")).toBe("Keyboard held by bob");
+    expect(leaseSummary({ holder: "bob", why: "deploying" }, "me@mac")).toBe("Keyboard held by bob: deploying");
+    expect(leaseSummary({ holder: "mcp:claude-code", why: "run the test suite" }, "me@mac")).toBe(
+      "Keyboard held by the agent claude-code (over MCP): run the test suite",
+    );
+    expect(leaseSummary({ holder: "mcp:agent" }, null)).toBe("Keyboard held by the agent agent (over MCP)");
+  });
+
+  it("a taken event carries the reason into the lease map", () => {
+    const state = { panes: new Map([["p1", {}]]), leases: new Map() };
+    handleLeaseState(
+      state,
+      { pane_id: "p1", transition: "taken", holder: "mcp:codex", since_ms: 9, why: "fix the build" },
+      { render() {} },
+    );
+    expect(state.leases.get("p1")).toEqual({ holder: "mcp:codex", sinceMs: 9, why: "fix the build" });
+    handleLeaseState(state, { pane_id: "p1", transition: "released", holder: null, note: "done" }, { render() {} });
+    expect(state.leases.has("p1")).toBe(false);
+  });
+});

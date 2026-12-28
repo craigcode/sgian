@@ -2138,6 +2138,9 @@ enum DaemonEvent {
         since_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// On `taken`: the reason the new holder gave, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
     },
     /// (T2) One NORMALIZED conversation event from an agent pane's `claude`
     /// stream-json output. `event` is an object tagged by its `kind` field:
@@ -6549,10 +6552,9 @@ impl DaemonServer {
             let previous = leases.get(pane_id).cloned();
             if outcome != TakeOutcome::AlreadyHeld {
                 let generation = self.next_lease_generation.fetch_add(1, Ordering::SeqCst);
-                leases.insert(
-                    pane_id.to_string(),
-                    HeldLease::new(&holder, now, generation),
-                );
+                let mut held = HeldLease::new(&holder, now, generation);
+                held.why = why.clone();
+                leases.insert(pane_id.to_string(), held);
             }
             (outcome, previous)
         };
@@ -6622,6 +6624,7 @@ impl DaemonServer {
                 holder: None,
                 since_ms: None,
                 note: why.clone(),
+                why: None,
             });
         }
         tracing::info!(
@@ -6637,6 +6640,7 @@ impl DaemonServer {
             holder: Some(holder),
             since_ms: Some(now),
             note: None,
+            why,
         });
         self.lease_info(pane_id).map(|info| json!(info))
     }
@@ -6700,6 +6704,7 @@ impl DaemonServer {
             holder: None,
             since_ms: None,
             note: Some(note),
+            why: None,
         });
         self.lease_info(pane_id).map(|info| json!(info))
     }
@@ -6732,6 +6737,7 @@ impl DaemonServer {
                 holder: None,
                 since_ms: None,
                 note: Some("pane closed".to_string()),
+                why: None,
             });
         }
     }
