@@ -2450,9 +2450,9 @@ pub(crate) fn normalize_antigravity_agent_event(raw: &Value) -> Vec<Value> {
             if let Some(message) = error {
                 complete["result"] = json!(message);
             }
-            if let Some(seconds) = result.get("duration_seconds").and_then(Value::as_f64) {
-                complete["duration_ms"] = json!((seconds * 1000.0).round() as u64);
-            }
+            // `duration_seconds` is left out: on a resumed session it counts
+            // from the session's start, not this turn's (seen in agy 1.6.4:
+            // 289.8s, then 331.9s, for two one-word answers).
             if let Some(usage) = result.get("usage") {
                 complete["usage"] = usage.clone();
             }

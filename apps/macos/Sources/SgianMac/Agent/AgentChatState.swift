@@ -8,6 +8,8 @@ struct ChatMessage: Identifiable, Equatable {
         case toolResult
         case error
         case historyElided
+        /// A line about the conversation itself, such as an interrupted turn.
+        case note
     }
 
     let id: UUID
@@ -163,6 +165,11 @@ struct AgentChatState: Equatable {
             closeOpenAssistant()
             busy = false
             pendingPermission = nil
+            // The footer shows the last turn only, so an interrupt is also
+            // written into the conversation where it happened.
+            if object["subtype"]?.stringValue == "interrupted" {
+                messages.append(ChatMessage(kind: .note, text: "Interrupted"))
+            }
             lastTurn = AgentTurnSummary(
                 subtype: object["subtype"]?.stringValue,
                 costUSD: object["cost_usd"]?.numberValue,
@@ -263,5 +270,29 @@ struct AgentChatState: Equatable {
         case .null: return ""
         default: return value.prettyPrinted
         }
+    }
+}
+
+/// Agent text as inline Markdown: emphasis, code spans and links, with line
+/// breaks kept as written. Block syntax (lists, headings, fences) is left as
+/// the agent typed it.
+enum AgentMarkdown {
+    static func inline(_ text: String) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace,
+            failurePolicy: .returnPartiallyParsedIfPossible
+        )
+        guard var parsed = try? AttributedString(markdown: text, options: options) else {
+            return AttributedString(text)
+        }
+        // The text comes from a model. Only a plain web link may open; any
+        // other target (a file, a custom URL handler) stays as its label.
+        for run in parsed.runs {
+            guard let url = run.link else { continue }
+            if TerminalLinkPolicy.externalURL(url.absoluteString) == nil {
+                parsed[run.range].link = nil
+            }
+        }
+        return parsed
     }
 }

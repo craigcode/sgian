@@ -149,6 +149,20 @@ Windows client does not show worktrees, diffs or checkpoints yet.
 
 ### Fixes
 
+- An interrupted agent turn now leaves an "Interrupted" line in the
+  conversation where it stopped, in the web, macOS and Windows clients.
+  The turn footer only ever described the last turn, so the mark was lost
+  as soon as you sent the next prompt.
+- The macOS app draws inline Markdown in agent text (emphasis, code spans
+  and links) where it used to show the source. A link opens only if it is
+  a plain `http` or `https` link; a file path or another app's URL stays
+  as its label.
+- An Antigravity pane in print mode no longer shows a turn time. `agy`
+  reports the time since the session started, so the figure grew with
+  every turn.
+- The composer's hint during a turn reads "Message the agent while it
+  works" in every client. It used to offer "Add to this turn" on panes
+  that can only queue.
 - A full terminal reset (`ESC c`, as `reset` sends) now clears a pane's
   OSC 7501 records, as the spec requires, so a finished or failed report no
   longer outlasts it. A soft reset (`DECSTR`) still leaves them.

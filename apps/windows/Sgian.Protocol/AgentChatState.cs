@@ -10,6 +10,8 @@ public enum ChatMessageKind
     ToolResult,
     Error,
     HistoryElided,
+    /// <summary>A line about the conversation itself, such as an interrupted turn.</summary>
+    Note,
 }
 
 public sealed class ChatMessage
@@ -32,6 +34,7 @@ public sealed class ChatMessage
         ChatMessageKind.Tool => Title ?? "Tool",
         ChatMessageKind.ToolResult => "Tool result",
         ChatMessageKind.Error => "Error",
+        ChatMessageKind.Note => "Note",
         _ => "History",
     };
 }
@@ -239,6 +242,10 @@ public sealed class AgentChatState
                 CloseOpenAssistant();
                 Busy = false;
                 PendingPermission = null;
+                // The footer shows the last turn only, so an interrupt is also
+                // written into the conversation where it happened.
+                if (Text(item, "subtype") == "interrupted")
+                    Messages.Add(new ChatMessage { Kind = ChatMessageKind.Note, Text = "Interrupted" });
                 LastTurn = new AgentTurnSummary(
                     Text(item, "subtype"), Number(item, "cost_usd"), Number(item, "duration_ms"));
                 break;

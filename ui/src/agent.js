@@ -266,6 +266,11 @@ function foldAgentEvent(chat, event) {
       // complete with no request genuinely live: any card still showing is a
       // zombie (H1).
       chat.pendingPermission = null;
+      // The footer shows the last turn only, so an interrupt is also written
+      // into the conversation where it happened.
+      if (event.subtype === "interrupted") {
+        chat.messages.push({ type: "note", text: "Interrupted" });
+      }
       chat.lastTurn = {
         subtype: typeof event.subtype === "string" ? event.subtype : null,
         costUsd: typeof event.cost_usd === "number" ? event.cost_usd : null,
