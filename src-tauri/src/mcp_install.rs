@@ -1,9 +1,10 @@
 //! `sgian mcp install`: register `sgian mcp` with an agent's own CLI and put
-//! the consult skill where that agent reads skills
-//! (`docs/design/mcp-consult.md`, step 3).
+//! the two skills where that agent reads skills
+//! (`docs/design/mcp-consult.md`, step 3; `docs/design/mcp-pane-control.md`,
+//! step 2).
 //!
 //! It prints what it would do and changes nothing without `--apply`. It only
-//! ever runs the agent's own `mcp add` command and writes one skill file: it
+//! ever runs the agent's own `mcp add` command and writes its skill files: it
 //! never edits an agent's permission settings and never pre-approves a tool.
 
 use super::*;
@@ -12,6 +13,10 @@ use super::*;
 /// answer is independent, and what to do with it.
 pub(crate) const CONSULT_SKILL: &str = include_str!("../skills/sgian-consult/SKILL.md");
 pub(crate) const CONSULT_SKILL_NAME: &str = "sgian-consult";
+/// How to use the pane tools: read before sending, take the keyboard with a
+/// reason, release it, and treat what a pane shows as data.
+pub(crate) const PANES_SKILL: &str = include_str!("../skills/sgian-panes/SKILL.md");
+pub(crate) const PANES_SKILL_NAME: &str = "sgian-panes";
 /// Written into an installed copy, so a later install can replace its own
 /// file and will not overwrite one a person wrote under the same name.
 pub(crate) const CONSULT_SKILL_MARKER: &str =
@@ -78,8 +83,11 @@ pub(crate) struct McpInstallPlan {
     /// The agent's own CLI and the arguments that register the server.
     pub(crate) program: String,
     pub(crate) args: Vec<String>,
-    /// Where the skill goes; `None` when the caller asked for no skill.
+    /// Where the consult skill goes; `None` when the caller asked for no
+    /// skill.
     pub(crate) skill_path: Option<PathBuf>,
+    /// Where the panes skill goes, beside it.
+    pub(crate) panes_skill_path: Option<PathBuf>,
 }
 
 /// Where each agent keeps its own configuration, from the environment the
@@ -168,23 +176,29 @@ pub(crate) fn mcp_install_plan(
                 .join(CONSULT_SKILL_NAME)
                 .join("SKILL.md")
         }),
+        panes_skill_path: with_skill.then(|| {
+            skill_root
+                .join("skills")
+                .join(PANES_SKILL_NAME)
+                .join("SKILL.md")
+        }),
     })
 }
 
 /// The skill as it is written to disk: the shipped text with the marker on
 /// the line after its front matter.
-pub(crate) fn installed_skill_text() -> String {
-    match CONSULT_SKILL
+pub(crate) fn installed_text(skill: &str) -> String {
+    match skill
         .strip_prefix("---\n")
         .and_then(|rest| rest.split_once("\n---\n"))
     {
         Some((front, body)) => format!("---\n{front}\n---\n{CONSULT_SKILL_MARKER}\n{body}"),
-        None => format!("{CONSULT_SKILL_MARKER}\n{CONSULT_SKILL}"),
+        None => format!("{CONSULT_SKILL_MARKER}\n{skill}"),
     }
 }
 
-/// Write the skill, replacing only a copy an earlier install wrote.
-pub(crate) fn write_consult_skill(path: &Path) -> Result<(), String> {
+/// `Err` when `path` holds a file an install did not write.
+fn skill_is_ours_or_absent(path: &Path) -> Result<(), String> {
     if let Ok(existing) = fs::read_to_string(path) {
         if !existing.contains(CONSULT_SKILL_MARKER) {
             return Err(format!(
@@ -195,12 +209,17 @@ pub(crate) fn write_consult_skill(path: &Path) -> Result<(), String> {
     } else if path.exists() {
         return Err(format!("{} exists and cannot be read", path.display()));
     }
+    Ok(())
+}
+
+/// Write a skill, replacing whatever is there: the caller has checked it.
+fn write_skill(path: &Path, skill: &str) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
     fs::create_dir_all(parent)
         .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
-    fs::write(path, installed_skill_text())
+    fs::write(path, installed_text(skill))
         .map_err(|error| format!("failed to write {}: {error}", path.display()))
 }
 
@@ -253,8 +272,21 @@ pub(crate) fn apply_mcp_install(plan: &McpInstallPlan) -> Result<(), String> {
             plan_command_line(plan)
         ));
     }
-    if let Some(path) = &plan.skill_path {
-        write_consult_skill(path)?;
+    // Both are checked before either is written, so a file a person wrote
+    // under one name does not leave half an install behind.
+    let skills = [
+        (&plan.skill_path, CONSULT_SKILL),
+        (&plan.panes_skill_path, PANES_SKILL),
+    ];
+    for (path, _) in &skills {
+        if let Some(path) = path {
+            skill_is_ours_or_absent(path)?;
+        }
+    }
+    for (path, skill) in skills {
+        if let Some(path) = path {
+            write_skill(path, skill)?;
+        }
     }
     Ok(())
 }
@@ -326,12 +358,17 @@ pub(crate) fn control_mcp_install(args: &[String], json_output: bool) -> Result<
         apply_mcp_install(&plan)?;
     }
     if json_output {
+        let skill_paths: Vec<&PathBuf> = [&plan.skill_path, &plan.panes_skill_path]
+            .into_iter()
+            .flatten()
+            .collect();
         let mut command = vec![plan.program.clone()];
         command.extend(plan.args.iter().cloned());
         return write_json_stdout(&json!({
             "agent": plan.client.as_str(),
             "command": command,
             "skill_path": plan.skill_path,
+            "skill_paths": skill_paths,
             "applied": parsed.apply,
         }));
     }
@@ -342,10 +379,13 @@ pub(crate) fn control_mcp_install(args: &[String], json_output: bool) -> Result<
         if let Some(path) = &plan.skill_path {
             out.push_str(&format!("Wrote the consult skill to {}.\n", path.display()));
         }
+        if let Some(path) = &plan.panes_skill_path {
+            out.push_str(&format!("Wrote the panes skill to {}.\n", path.display()));
+        }
         out.push_str(&format!(
             "Start a new {label} session to pick it up. Sgian approved no tool \
              for you: {label}'s own settings decide whether it asks before a \
-             consultation.\n"
+             consultation or before it sends to a pane.\n"
         ));
         out.push_str(PLAN_NOTICE);
     } else {
@@ -359,6 +399,9 @@ pub(crate) fn control_mcp_install(args: &[String], json_output: bool) -> Result<
                 path.display()
             ));
         }
+        if let Some(path) = &plan.panes_skill_path {
+            out.push_str(&format!("and the panes skill to:\n  {}\n", path.display()));
+        }
         out.push_str(PLAN_NOTICE);
         out.push_str("Nothing was changed. Run again with --apply to do it.\n");
     }
@@ -367,8 +410,20 @@ pub(crate) fn control_mcp_install(args: &[String], json_output: bool) -> Result<
         .map_err(|error| format!("failed to write stdout: {error}"))
 }
 
-pub(crate) fn control_mcp_skill() -> Result<(), String> {
+/// The shipped skill called `name`: `consult` (the default) or `panes`.
+pub(crate) fn skill_by_name(name: Option<&str>) -> Result<&'static str, String> {
+    match name {
+        None | Some("consult") | Some(CONSULT_SKILL_NAME) => Ok(CONSULT_SKILL),
+        Some("panes") | Some(PANES_SKILL_NAME) => Ok(PANES_SKILL),
+        Some(other) => Err(format!(
+            "unknown skill '{other}': usage: sgian mcp skill [consult|panes]"
+        )),
+    }
+}
+
+pub(crate) fn control_mcp_skill(name: Option<&str>) -> Result<(), String> {
+    let skill = skill_by_name(name)?;
     std::io::stdout()
-        .write_all(CONSULT_SKILL.as_bytes())
+        .write_all(skill.as_bytes())
         .map_err(|error| format!("failed to write stdout: {error}"))
 }

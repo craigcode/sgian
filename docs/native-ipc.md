@@ -243,10 +243,12 @@ look like `s:1`; treat them as opaque) and `permission_resolved` with the
 reason `interrupted`, and its `agent_usage` reading carries the model and
 context fill.
 `sgian mcp install <claude|codex|antigravity> [--apply] [--no-skill]
-[--scope local|user|project]` and `sgian mcp skill` are local commands that
-make no daemon request: the first prints (and with `--apply` runs) the
-agent's own command that registers `sgian mcp`, and writes the consult
-skill; with `--json` it prints `{agent, command, skill_path, applied}`.
+[--scope local|user|project]` and `sgian mcp skill [consult|panes]` are
+local commands that make no daemon request: the first prints (and with
+`--apply` runs) the agent's own command that registers `sgian mcp`, and
+writes the consult and panes skills; with `--json` it prints `{agent,
+command, skill_path, skill_paths, applied}`, where `skill_path` is the
+consult skill and `skill_paths` lists both.
 
 Kranz execution grants (`docs/design/execution-grants.md`) add five additive
 `write`-scoped requests: `grant_exec {grant, signature, pane?}` (verifies the

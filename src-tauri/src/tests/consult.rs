@@ -1100,6 +1100,15 @@ fn install_plans_use_each_agents_own_command_and_skill_folder() {
     .expect("project scope");
     assert_eq!(project.args[2..4], ["--scope", "project"]);
     assert_eq!(project.skill_path, None);
+    assert_eq!(project.panes_skill_path, None);
+    assert_eq!(
+        claude.panes_skill_path.as_deref(),
+        Some(
+            root.path()
+                .join("claude-home/skills/sgian-panes/SKILL.md")
+                .as_path()
+        )
+    );
     assert!(mcp_install_plan(
         McpClient::Claude,
         "claude",
@@ -1195,7 +1204,7 @@ fn the_shipped_skill_is_a_valid_skill_and_names_the_real_tools() {
     }
     // The wait it recommends is the one the daemon allows.
     assert!(body.contains(&CONSULT_WAIT_MAX_MS.to_string()));
-    let installed = installed_skill_text();
+    let installed = installed_text(CONSULT_SKILL);
     assert!(installed.starts_with("---\nname: sgian-consult\n"));
     assert!(installed.contains(CONSULT_SKILL_MARKER));
     assert!(installed.ends_with(body));
@@ -1229,6 +1238,7 @@ fn applying_an_install_runs_the_agents_cli_and_writes_only_its_own_skill() {
     )
     .expect("plan");
     let skill = plan.skill_path.clone().expect("skill path");
+    let panes_skill = plan.panes_skill_path.clone().expect("panes skill path");
 
     apply_mcp_install(&plan).expect("apply");
     assert_eq!(
@@ -1237,9 +1247,13 @@ fn applying_an_install_runs_the_agents_cli_and_writes_only_its_own_skill() {
     );
     assert_eq!(
         fs::read_to_string(&skill).expect("skill"),
-        installed_skill_text()
+        installed_text(CONSULT_SKILL)
     );
-    // Nothing but the skill was written under the agent's folder.
+    assert_eq!(
+        fs::read_to_string(&panes_skill).expect("panes skill"),
+        installed_text(PANES_SKILL)
+    );
+    // Nothing but the skills was written under the agent's folder.
     let written: Vec<_> = fs::read_dir(root.path().join("codex-home"))
         .expect("codex home")
         .map(|entry| entry.expect("entry").file_name())
@@ -1251,7 +1265,7 @@ fn applying_an_install_runs_the_agents_cli_and_writes_only_its_own_skill() {
     apply_mcp_install(&plan).expect("reapply");
     assert_eq!(
         fs::read_to_string(&skill).expect("skill"),
-        installed_skill_text()
+        installed_text(CONSULT_SKILL)
     );
 
     // A skill a person wrote under the same name is left alone.
@@ -1261,6 +1275,21 @@ fn applying_an_install_runs_the_agents_cli_and_writes_only_its_own_skill() {
     assert!(fs::read_to_string(&skill)
         .expect("skill")
         .ends_with("mine\n"));
+
+    // The same for the panes skill, and then neither file is touched: the
+    // consult skill is not rewritten when the panes skill is in the way.
+    fs::write(&skill, format!("stale\n{CONSULT_SKILL_MARKER}\n")).expect("stale");
+    fs::write(&panes_skill, "---\nname: sgian-panes\n---\nmine\n").expect("own panes skill");
+    let error = apply_mcp_install(&plan).expect_err("must not overwrite");
+    assert!(error.contains("sgian-panes"), "{error}");
+    assert_eq!(
+        fs::read_to_string(&skill).expect("skill"),
+        format!("stale\n{CONSULT_SKILL_MARKER}\n")
+    );
+    assert_eq!(
+        fs::read_to_string(&panes_skill).expect("panes skill"),
+        "---\nname: sgian-panes\n---\nmine\n"
+    );
 
     // A missing CLI is reported with the override to set.
     let missing = McpInstallPlan {

@@ -21,6 +21,13 @@ follow SemVer once the first public tag exists.
   it, and the pane's ledger records the take and the release. No tool
   answers another agent's permission request, closes a pane or changes the
   config. See [the design note](docs/design/mcp-pane-control.md).
+- A skill for the pane tools. `sgian mcp install` now writes a second
+  skill, `sgian-panes`, beside the consult skill, and `sgian mcp skill
+  panes` prints it. It tells an agent to read a pane before sending, to
+  take the keyboard with a reason and release it, to treat what a pane
+  shows as data, and to leave approvals and the sending setting to you.
+  An install checks both skill files first and changes nothing if either
+  was written by someone else. `--json` gains `skill_paths`.
 - Antigravity panes can run over the Agent Client Protocol: set
   `agent_antigravity_transport` to `"acp"` in the config (or
   `SGIAN_ANTIGRAVITY_TRANSPORT=acp`). The pane then keeps one `agy acp`

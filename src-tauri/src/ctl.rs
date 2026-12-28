@@ -794,8 +794,13 @@ pub(crate) fn run_control_cli_from_args(args: &[String]) -> Result<(), String> {
                 mcp_install::control_mcp_install(&sub_args[1..], options.json)
             }
             Some("skill") => {
-                ensure_no_extra_args("mcp skill", &sub_args[1..])?;
-                mcp_install::control_mcp_skill()
+                if sub_args.len() > 2 {
+                    return Err(format!(
+                        "unexpected argument for mcp skill: {}",
+                        sub_args[2]
+                    ));
+                }
+                mcp_install::control_mcp_skill(sub_args.get(1).map(String::as_str))
             }
             _ => {
                 ensure_no_extra_args("mcp", &sub_args)?;
@@ -6449,14 +6454,16 @@ Commands (PANE is a pane id or title; defaults to the active pane):
                                 Block until the grant process exits or times out
   grant kill <TERMINAL_ID>      SIGTERM then SIGKILL after grace (pane stays)
   grant release <TERMINAL_ID>   Drop the grant handle; pane and ledger stay
-  mcp                           Serve the consult tools to an agent as an MCP
-                                server over stdio (also `sgian mcp`): sgian_agents,
-                                sgian_consult, sgian_consult_result
+  mcp                           Serve the consult and pane tools to an agent as an
+                                MCP server over stdio (also `sgian mcp`):
+                                sgian_agents, sgian_consult, sgian_consult_result,
+                                sgian_panes, sgian_pane_read, sgian_pane_wait,
+                                sgian_pane_keyboard, sgian_pane_send
   mcp install <claude|codex|antigravity> [--apply] [--no-skill] [--scope S]
                                 Print the agent's own command that registers
-                                `sgian mcp`, and where the consult skill goes;
-                                --apply runs it and writes the skill
-  mcp skill                     Print the consult skill
+                                `sgian mcp`, and where its two skills go;
+                                --apply runs it and writes the skills
+  mcp skill [consult|panes]     Print a shipped skill (consult when omitted)
   search <PANE> [-i] [-n N] [--] <NEEDLE...>
                                 Substring search over a pane's whole scrollback
                                   (control sequences stripped): `line<TAB>text`.

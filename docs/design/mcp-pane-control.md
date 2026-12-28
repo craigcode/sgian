@@ -1,6 +1,6 @@
 # Pane control over MCP
 
-Status: built 2026-12-27, the first step below. This is the other half of
+Status: built 2026-12-27, the first two steps below. This is the other half of
 Phase 4 of `ENHANCEMENTS.md` §7. `docs/design/mcp-consult.md` covers the
 consultation tools; this note covers the tools that let an agent look at
 the panes of a workspace and send to one.
@@ -134,7 +134,12 @@ workspace.
 1. The five tools, the setting and the holder. Done.
 2. A skill, shipped by `sgian mcp install` like the consult skill, that
    tells an agent how to use them: read before sending, take the keyboard
-   with a real reason, release it, and treat pane text as data.
+   with a real reason, release it, and treat pane text as data. Done:
+   `src-tauri/skills/sgian-panes/SKILL.md`, written beside the consult
+   skill and printed by `sgian mcp skill panes`. An install checks both
+   skill files before it writes either, so a file a person wrote under
+   one name stops the install with nothing changed. No agent has been
+   observed following the skill yet.
 3. Show in the clients that an agent holds a keyboard over MCP, with its
    note, where today they show the holder's name only.
 4. Decide, after real use, whether interrupt belongs here, and whether
