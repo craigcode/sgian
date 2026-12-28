@@ -102,7 +102,7 @@ struct AgentChatView: View {
 
     private var composer: some View {
         HStack(alignment: .bottom, spacing: 10) {
-            TextField(chat.busy ? "Add to this turn, or queue the next prompt…" : "Message the agent…", text: draft, axis: .vertical)
+            TextField(chat.busy ? "Message the agent while it works…" : "Message the agent…", text: draft, axis: .vertical)
                 .textFieldStyle(.plain)
                 .lineLimit(1...6)
                 .padding(.horizontal, 12)
@@ -188,7 +188,7 @@ private struct ChatMessageView: View {
         case .assistant:
             HStack(alignment: .top, spacing: 10) {
                 DaggerMark(size: 17).foregroundStyle(Color.accentColor)
-                Text(message.text.isEmpty ? "…" : message.text)
+                Text(message.text.isEmpty ? AttributedString("…") : AgentMarkdown.inline(message.text))
                     .textSelection(.enabled)
                     .lineSpacing(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -229,7 +229,7 @@ private struct ChatMessageView: View {
                 .padding(10)
                 .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                 .accessibilityLabel("Agent error: \(message.text)")
-        case .historyElided:
+        case .historyElided, .note:
             Text(message.text)
                 .font(.caption)
                 .foregroundStyle(.secondary)

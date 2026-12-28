@@ -313,14 +313,19 @@ set to `acp`, in a debug build of the Mac app.
   there are present when the pane goes back to ACP. A pane that falls back
   keeps its conversation.
 
-Seen and not fixed:
+Seen in that run and fixed since:
 
-- An interrupted turn has no marker in the conversation; the text stops.
-- The composer placeholder offers "Add to this turn" during a turn, though
-  an ACP pane can only queue.
-- A Markdown link in agent text is shown as source.
-- In print mode the turn footer shows a time that grows across turns
-  (`289.8s`, then `331.9s`).
+- An interrupted turn had no marker in the conversation. Each client now
+  writes "Interrupted" where the turn stopped.
+- The composer placeholder offered "Add to this turn" during a turn, though
+  an ACP pane can only queue. It now reads "Message the agent while it
+  works".
+- A Markdown link in agent text was shown as source in the Mac app, which
+  drew agent text as plain text. It now draws inline Markdown; a link opens
+  only if it is a plain web link.
+- In print mode the turn footer showed a time that grew across turns
+  (`289.8s`, then `331.9s`): `agy` counts from the session's start. The
+  figure is no longer shown.
 
 ## Still to verify
 

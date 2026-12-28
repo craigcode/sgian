@@ -141,6 +141,14 @@ describe("applyAgentEvent — full turn lifecycle", () => {
     expect(chat.messages).toEqual([]);
   });
 
+  it("an interrupted turn leaves a note where it stopped", () => {
+    const chat = createAgentChat();
+    applyAgentEvent(chat, { kind: "turn_complete", subtype: "interrupted" });
+    expect(chat.messages).toEqual([{ type: "note", text: "Interrupted" }]);
+    applyAgentEvent(chat, { kind: "turn_complete", subtype: "success" });
+    expect(chat.messages).toHaveLength(1);
+  });
+
   it("turn_complete without usage/cost records nulls", () => {
     const chat = createAgentChat();
     applyAgentEvent(chat, { kind: "turn_complete", subtype: "error_during_execution" });

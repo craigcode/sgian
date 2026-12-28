@@ -45,7 +45,7 @@ public sealed partial class AgentChatView : UserControl
         // A prompt sent during a turn is added to it or queued by the daemon.
         SendButton.IsEnabled = !string.IsNullOrWhiteSpace(Composer.Text);
         SendButton.Content = chat.Busy ? "Queue" : "Send";
-        Composer.PlaceholderText = chat.Busy ? "Add to this turn, or queue the next prompt" : "Message the agent";
+        Composer.PlaceholderText = chat.Busy ? "Message the agent while it works" : "Message the agent";
         RefreshQueue(_workspace.QueueFor(_pane.Id));
         if (Messages.Items.Count > 0)
         {

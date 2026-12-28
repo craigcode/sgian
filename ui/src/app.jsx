@@ -678,6 +678,9 @@ function ChatMessage({ message, index }) {
       </div>
     );
   }
+  if (message.type === "note") {
+    return <div className="chat-elided">{message.text}</div>;
+  }
   if (message.type === "elided") {
     return <div className="chat-elided">… {message.count} earlier messages elided …</div>;
   }
@@ -904,7 +907,7 @@ function AgentChat({ paneId, state, controller }) {
           ref={textareaRef}
           className="chat-input"
           rows={2}
-          placeholder={busy ? "Add to this turn, or queue the next prompt…" : "Message the agent…"}
+          placeholder={busy ? "Message the agent while it works…" : "Message the agent…"}
           aria-label="Message the agent"
           value={draft}
           onChange={(event) => controller.setChatDraft(paneId, event.target.value)}

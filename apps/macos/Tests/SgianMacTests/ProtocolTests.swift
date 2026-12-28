@@ -619,3 +619,30 @@ func daemonRoundTrip() async throws {
     chat.apply(sent)
     #expect(chat.messages.map(\.text) == ["sent for real", "shown early"])
 }
+
+@Test func interruptedTurnLeavesANoteWhereItStopped() {
+    var chat = AgentChatState()
+    chat.apply(.object(["kind": .string("turn_complete"), "subtype": .string("success"), "seq": .number(1)]))
+    #expect(chat.messages.isEmpty)
+    chat.apply(.object(["kind": .string("turn_complete"), "subtype": .string("interrupted"), "seq": .number(2)]))
+    #expect(chat.messages.count == 1)
+    #expect(chat.messages[0].kind == .note)
+    #expect(chat.messages[0].text == "Interrupted")
+}
+
+@Test func agentTextRendersInlineMarkdownAndOpensOnlyWebLinks() {
+    let file = AgentMarkdown.inline("Created [allowed.txt](file:///tmp/allowed.txt).")
+    #expect(String(file.characters) == "Created allowed.txt.")
+    #expect(file.runs.allSatisfy { $0.link == nil })
+
+    let web = AgentMarkdown.inline("See [the docs](https://example.com/a) and `code`.")
+    #expect(String(web.characters) == "See the docs and code.")
+    #expect(web.runs.compactMap(\.link).map(\.absoluteString) == ["https://example.com/a"])
+
+    let custom = AgentMarkdown.inline("[open](someapp://do-it)")
+    #expect(custom.runs.allSatisfy { $0.link == nil })
+
+    // Line breaks and text that only looks like Markdown survive.
+    let plain = AgentMarkdown.inline("one\n\ntwo snake_case_name 2 * 3")
+    #expect(String(plain.characters) == "one\n\ntwo snake_case_name 2 * 3")
+}

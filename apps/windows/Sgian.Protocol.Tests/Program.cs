@@ -161,6 +161,12 @@ static void AgentStreamReduction()
 
     state.Apply(Json("""{"kind":"text_delta","seq":3,"text":" duplicate"}"""));
     Equal("Hello Windows", state.Messages[1].Text);
+
+    // An interrupted turn leaves a note where it stopped; a finished one does not.
+    state.Apply(Json("""{"kind":"turn_complete","seq":6,"subtype":"interrupted"}"""));
+    Equal(3, state.Messages.Count);
+    Equal(ChatMessageKind.Note, state.Messages[2].Kind);
+    Equal("Interrupted", state.Messages[2].Text);
 }
 
 static void PermissionLifecycle()

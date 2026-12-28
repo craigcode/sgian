@@ -1390,7 +1390,8 @@ fn antigravity_events_args_and_reviewer_settings() {
     assert_eq!(done.len(), 1);
     assert_eq!(done[0]["subtype"], json!("success"));
     assert_eq!(done[0]["is_error"], json!(false));
-    assert_eq!(done[0]["duration_ms"], json!(1500));
+    // The agent's figure runs from the session's start, so it is not a turn time.
+    assert!(done[0].get("duration_ms").is_none());
     assert!(done[0].get("result").is_none());
     let failed = norm(&json!({"event": "result", "result": {"status": "ERROR",
         "response": "", "error": "not signed in"}}));
