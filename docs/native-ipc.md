@@ -210,6 +210,18 @@ starts a daemon only for `sgian_consult`; with none running it answers
 `sgian_agents` itself, with the same fields `consult_agents` returns.
 `consult_agents` also returns `workspace`, the directory the daemon serves,
 so an agent can tell which workspace it is consulting in.
+
+`sgian mcp` also serves five pane tools (`docs/design/mcp-pane-control.md`):
+`sgian_panes`, `sgian_pane_read`, `sgian_pane_wait`, `sgian_pane_keyboard`
+and `sgian_pane_send`. They add no request: they use `list_panes`,
+`lease_status`, `snapshot`, `scrollback_lines`, `bootstrap_workspace` (for
+an agent pane's `agent_events`), `wait`, `take_lease` (never forced),
+`release_lease`, `send_input_as` and `send_agent_message`, and they never
+start a daemon. The server writes under the holder `mcp:<client name>`, or
+its credential's holder when it has one. Config gains `mcp_pane_control`
+(`off`, `read` or `write`; unset is `read`), which `get_config` returns and
+`sgian mcp` reads before each pane tool: taking a keyboard and sending
+need `write`. The key is applied by `sgian mcp`, not by the daemon.
 An agent backend, wherever one is named (`agent_backend` on a profile, the
 backend of an agent pane's spec, a `reviewer`), may now be `antigravity`
 beside `claude`, `droid`, `codex` and `gemini`; a client that decodes the

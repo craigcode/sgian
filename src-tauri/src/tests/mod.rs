@@ -250,6 +250,7 @@ mod ssm;
 pub(crate) use ssm::*;
 mod consult;
 mod gitops;
+mod mcp_panes;
 #[allow(unused_imports)]
 pub(crate) use gitops::*;
 mod acp;

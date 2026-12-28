@@ -722,6 +722,11 @@ struct Config {
     /// `0` refuses every consultation.
     #[serde(default)]
     consult_max_running: Option<usize>,
+    /// What `sgian mcp` lets an agent do with panes: `off`, `read` (list,
+    /// read and wait) or `write` (also take the keyboard and send). Unset =
+    /// `read`. See docs/design/mcp-pane-control.md.
+    #[serde(default)]
+    mcp_pane_control: Option<String>,
     /// (M4) The `kranz` CLI used to read a bound pane's mission state and to
     /// mirror hand-back notes into its inbox. Unset resolves `SGIAN_KRANZ_BIN`
     /// and then `kranz` on PATH.
@@ -869,6 +874,7 @@ impl Config {
                 .or(self.agent_probe_interval_ms),
             consult_timeout_ms: other.consult_timeout_ms.or(self.consult_timeout_ms),
             consult_max_running: other.consult_max_running.or(self.consult_max_running),
+            mcp_pane_control: other.mcp_pane_control.or(self.mcp_pane_control),
             kranz_bin: other.kranz_bin.or(self.kranz_bin),
             worktree_dir: other.worktree_dir.or(self.worktree_dir),
             auto_checkpoint: other.auto_checkpoint.or(self.auto_checkpoint),
@@ -1081,6 +1087,13 @@ impl Config {
                 ));
             }
         }
+        if let Some(ref level) = self.mcp_pane_control {
+            if mcp::PaneControl::parse(level).is_none() {
+                return Err(format!(
+                    "invalid mcp_pane_control '{level}': must be 'off', 'read' or 'write'"
+                ));
+            }
+        }
         if let Some(ref transport) = self.agent_codex_transport {
             if !matches!(transport.as_str(), "exec" | "app-server") {
                 return Err(format!(
@@ -1174,6 +1187,7 @@ impl Config {
             "agent_probe_interval_ms": self.agent_probe_interval_ms,
             "consult_timeout_ms": self.consult_timeout_ms,
             "consult_max_running": self.consult_max_running,
+            "mcp_pane_control": self.mcp_pane_control,
             "kranz_bin": self.kranz_bin,
             "worktree_dir": self.worktree_dir,
             "auto_checkpoint": self.auto_checkpoint,
