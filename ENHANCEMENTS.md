@@ -457,8 +457,10 @@ steer when the provider supports it mid-turn, queue otherwise.
   when `agent_antigravity_transport = "acp"`, with approvals per action,
   interrupt, resume and context usage; the default is still the print
   path.
-- Open: checking the ACP backend in a running client. Making the
-  app-server and ACP the defaults once they have had real use.
+  The ACP backend was checked in the Mac app with real Antigravity turns;
+  the results are in `docs/design/acp-client.md`.
+- Open: making the app-server and ACP the defaults once they have had
+  real use.
 
 **Phase 4: `sgian mcp`.** An MCP server exposing pane control under the
 existing identity scopes and ledger, with an installer per agent and app.
