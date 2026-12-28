@@ -12,9 +12,8 @@
 //! before they are stored or echoed, and an unknown request always gets an
 //! answer so the agent is never left waiting.
 //!
-//! Nothing runs this yet: the backend that does is the next step of the
-//! build order in the design note.
-#![cfg_attr(not(test), allow(dead_code))]
+//! `agent_stream.rs` runs it for Antigravity panes when
+//! `agent_antigravity_transport` is `acp`.
 
 use crate::agent_stream::is_safe_cli_token;
 use crate::codex_app_server::request_key;
@@ -203,6 +202,7 @@ impl Session {
         self.session_id.as_deref()
     }
 
+    #[cfg(test)]
     pub(crate) fn turn_running(&self) -> bool {
         self.prompt_seq.is_some()
     }
@@ -261,6 +261,13 @@ impl Session {
         );
         self.prompt_seq = Some(seq);
         Some(line)
+    }
+
+    /// The prompt made with `seq` could not be written: it is not running.
+    pub(crate) fn prompt_not_sent(&mut self, seq: u64) {
+        if self.prompt_seq == Some(seq) {
+            self.prompt_seq = None;
+        }
     }
 
     /// What to write to stop the running prompt: a `cancelled` answer to

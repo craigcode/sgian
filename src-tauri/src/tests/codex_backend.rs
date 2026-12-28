@@ -161,7 +161,7 @@ fn codex_pane(client: &DaemonClient) -> Pane {
 }
 
 #[cfg(unix)]
-fn pane_events(client: &DaemonClient, pane_id: &str) -> Vec<Value> {
+pub(super) fn pane_events(client: &DaemonClient, pane_id: &str) -> Vec<Value> {
     client
         .request::<WorkspaceSnapshot>(DaemonRequest::BootstrapWorkspace)
         .expect("bootstrap")
@@ -173,7 +173,12 @@ fn pane_events(client: &DaemonClient, pane_id: &str) -> Vec<Value> {
 
 /// Wait until the pane's log holds `count` events of `kind`, and return it.
 #[cfg(unix)]
-fn wait_for_events(client: &DaemonClient, pane_id: &str, kind: &str, count: usize) -> Vec<Value> {
+pub(super) fn wait_for_events(
+    client: &DaemonClient,
+    pane_id: &str,
+    kind: &str,
+    count: usize,
+) -> Vec<Value> {
     for _ in 0..500 {
         let events = pane_events(client, pane_id);
         if events.iter().filter(|event| event["kind"] == kind).count() >= count {
@@ -188,7 +193,7 @@ fn wait_for_events(client: &DaemonClient, pane_id: &str, kind: &str, count: usiz
 }
 
 #[cfg(unix)]
-fn send(client: &DaemonClient, pane_id: &str, text: &str) {
+pub(super) fn send(client: &DaemonClient, pane_id: &str, text: &str) {
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
             message_id: None,
@@ -199,7 +204,7 @@ fn send(client: &DaemonClient, pane_id: &str, text: &str) {
 }
 
 #[cfg(unix)]
-fn texts(events: &[Value]) -> Vec<String> {
+pub(super) fn texts(events: &[Value]) -> Vec<String> {
     events
         .iter()
         .filter(|event| event["kind"] == "text_delta")
@@ -464,6 +469,7 @@ fn codex_app_server_that_never_answers_times_out() {
         cwd_str: dir.path().to_string_lossy().to_string(),
         initial_input: Some(r#"{"id":"sgian-init","method":"initialize"}"#.to_string()),
         codex_fresh_thread: None,
+        acp: None,
     };
     let prepared = execute_agent_spawn(&plan).expect("spawn silent Codex");
     let started = Instant::now();
@@ -653,7 +659,11 @@ fn real_codex_app_server_turn_approval_resume_and_interrupt() {
 }
 
 #[cfg(unix)]
-fn send_reply(client: &DaemonClient, pane_id: &str, text: &str) -> Result<Value, String> {
+pub(super) fn send_reply(
+    client: &DaemonClient,
+    pane_id: &str,
+    text: &str,
+) -> Result<Value, String> {
     client.request::<Value>(DaemonRequest::SendAgentMessage {
         message_id: None,
         pane_id: pane_id.to_string(),
@@ -662,7 +672,7 @@ fn send_reply(client: &DaemonClient, pane_id: &str, text: &str) -> Result<Value,
 }
 
 #[cfg(unix)]
-fn queued(client: &DaemonClient, pane_id: &str) -> Vec<String> {
+pub(super) fn queued(client: &DaemonClient, pane_id: &str) -> Vec<String> {
     client
         .request::<WorkspaceSnapshot>(DaemonRequest::BootstrapWorkspace)
         .expect("bootstrap")

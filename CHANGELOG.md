@@ -7,6 +7,20 @@ follow SemVer once the first public tag exists.
 
 ### Added
 
+- Antigravity panes can run over the Agent Client Protocol: set
+  `agent_antigravity_transport` to `"acp"` in the config (or
+  `SGIAN_ANTIGRAVITY_TRANSPORT=acp`). The pane then keeps one `agy acp`
+  process for the whole conversation where it used to start `agy` for each
+  prompt. Antigravity asks before an action its mode does not already
+  allow, and the request shows as an approval in the pane, answered for
+  that one action. An interrupt cancels the turn and keeps the
+  conversation, a restart resumes it, and the usage badge shows the model
+  and how full the context window is. A prompt sent during a turn waits in
+  the queue. The default is unchanged (`"print"`). Sgian starts `agy` with
+  telemetry off, uses your own Antigravity sign-in and never handles it,
+  and skips permission questions only in a pane mode you chose for that.
+  If Antigravity will not start this way, the pane says so and uses the
+  print path. Consultation reviewers stay on the print path.
 - Codex usage in the usage badge. A Codex pane running on the app-server
   (`agent_codex_transport = "app-server"`) now shows its model, how full
   the context window is and the account's rate-limit windows, in the same

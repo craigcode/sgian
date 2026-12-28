@@ -401,6 +401,19 @@ fn acp_prompt_needs_a_session_and_no_running_turn() {
 }
 
 #[test]
+fn acp_a_prompt_that_was_never_written_is_not_running() {
+    let mut session = open_session();
+    session.prompt(7, "hello").unwrap();
+    // Another prompt's seq changes nothing.
+    session.prompt_not_sent(6);
+    assert!(session.turn_running());
+    session.prompt_not_sent(7);
+    assert!(!session.turn_running());
+    assert!(session.cancel().is_empty());
+    assert!(session.prompt(8, "again").is_some());
+}
+
+#[test]
 fn acp_a_text_turn_becomes_one_message() {
     let mut session = open_session();
     session.prompt(1, "say hello").unwrap();

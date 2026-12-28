@@ -227,6 +227,7 @@ mod windows_job_tests {
             cwd_str: dir.path().display().to_string(),
             initial_input: None,
             codex_fresh_thread: None,
+            acp: None,
         })
         .expect("agent spawn");
         let deadline = Instant::now() + Duration::from_secs(15);

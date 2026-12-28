@@ -187,7 +187,8 @@ pub(crate) fn consult_reviewer_enforcement(
         // running session's transport and never a pane's spec.
         AgentBackendKind::Codex | AgentBackendKind::CodexAppServer => Ok("sandboxed"),
         AgentBackendKind::Claude => Ok("tool-restricted"),
-        AgentBackendKind::Antigravity => Ok("deny-rules"),
+        // Likewise a reviewer always runs Antigravity's print path.
+        AgentBackendKind::Antigravity | AgentBackendKind::AntigravityAcp => Ok("deny-rules"),
         AgentBackendKind::Gemini => {
             Err("no reviewer: Gemini CLI has no enforced read-only mode Sgian relies on")
         }
@@ -475,6 +476,7 @@ fn consult_reviewer_installed(
         cwd_str: String::new(),
         initial_input: None,
         codex_fresh_thread: None,
+        acp: None,
     };
     verify_agent_bin_exists(&plan)
 }

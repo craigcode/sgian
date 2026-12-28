@@ -453,9 +453,12 @@ steer when the provider supports it mid-turn, queue otherwise.
   shown, and removable, in the web, macOS and Windows clients.
   Codex usage: an app-server pane's model, context fill and rate-limit
   windows show in the usage badge, as Claude's do.
-- Open: the ACP client. Its protocol module (`acp.rs`) is built and
-  tested; the backend that runs it for Antigravity panes is not. Making the
-  app-server the default once it has had real use.
+  The ACP client: an Antigravity pane runs on one long-lived `agy acp`
+  when `agent_antigravity_transport = "acp"`, with approvals per action,
+  interrupt, resume and context usage; the default is still the print
+  path.
+- Open: checking the ACP backend in a running client. Making the
+  app-server and ACP the defaults once they have had real use.
 
 **Phase 4: `sgian mcp`.** An MCP server exposing pane control under the
 existing identity scopes and ledger, with an installer per agent and app.
