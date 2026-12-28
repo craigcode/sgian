@@ -176,6 +176,7 @@ fn config_rejects_unknown_keys_but_accepts_full_round_trip() {
         agent_probe_interval_ms: None,
         consult_timeout_ms: None,
         consult_max_running: None,
+        mcp_pane_control: None,
         kranz_bin: None,
         identity: None,
         agent_permission_mode: Some("manual".to_string()),

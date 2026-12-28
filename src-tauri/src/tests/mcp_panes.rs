@@ -1,0 +1,582 @@
+//! The pane tools of `sgian mcp` (`docs/design/mcp-pane-control.md`).
+
+use super::*;
+use crate::mcp::{
+    mcp_call_tool, mcp_handle_line, mcp_holder, mcp_tools, tail_within, DaemonBackend,
+    KeyboardAction, McpBackend, McpSession, PaneControl, PaneWait,
+};
+use std::cell::{Cell, RefCell};
+
+/// Records what reached the backend; `level` is the workspace's setting, or
+/// `None` for no running daemon.
+struct PaneRecorder {
+    level: Option<PaneControl>,
+    calls: RefCell<Vec<String>>,
+}
+
+impl PaneRecorder {
+    fn at(level: Option<PaneControl>) -> Self {
+        Self {
+            level,
+            calls: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl McpBackend for PaneRecorder {
+    fn agents(&self) -> Result<Value, String> {
+        Ok(json!({}))
+    }
+    fn consult(&self, _args: crate::mcp::ConsultArgs) -> Result<Value, String> {
+        Ok(json!({}))
+    }
+    fn consult_result(&self, _id: String, _wait_ms: Option<u64>) -> Result<Value, String> {
+        Ok(json!({}))
+    }
+    fn pane_control(&self) -> Result<PaneControl, String> {
+        self.level.ok_or_else(|| "no daemon".to_string())
+    }
+    fn panes(&self) -> Result<Value, String> {
+        self.calls.borrow_mut().push("panes".to_string());
+        Ok(json!({ "panes": [] }))
+    }
+    fn pane_read(&self, pane: &str, last: Option<usize>) -> Result<Value, String> {
+        self.calls
+            .borrow_mut()
+            .push(format!("read {pane} {last:?}"));
+        Ok(json!({}))
+    }
+    fn pane_wait(&self, pane: &str, until: PaneWait, wait_ms: u64) -> Result<Value, String> {
+        self.calls
+            .borrow_mut()
+            .push(format!("wait {pane} {until:?} {wait_ms}"));
+        Ok(json!({}))
+    }
+    fn pane_keyboard(
+        &self,
+        pane: &str,
+        action: KeyboardAction,
+        holder: &str,
+        note: Option<String>,
+    ) -> Result<Value, String> {
+        self.calls
+            .borrow_mut()
+            .push(format!("keyboard {pane} {action:?} {holder} {note:?}"));
+        Ok(json!({}))
+    }
+    fn pane_send(
+        &self,
+        pane: &str,
+        holder: &str,
+        text: String,
+        submit: bool,
+    ) -> Result<Value, String> {
+        self.calls
+            .borrow_mut()
+            .push(format!("send {pane} {holder} {text:?} {submit}"));
+        Ok(json!({}))
+    }
+}
+
+fn initialized(client_name: &str) -> McpSession {
+    let session = McpSession::new(false);
+    let line = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": { "name": client_name, "version": "1" } }
+    })
+    .to_string();
+    mcp_handle_line(&PaneRecorder::at(None), &line, &session).expect("initialize reply");
+    session
+}
+
+#[test]
+fn mcp_holder_is_the_clients_name_and_never_the_persons() {
+    assert_eq!(mcp_holder(Some("claude-code")), "mcp:claude-code");
+    assert_eq!(
+        mcp_holder(Some("Codex Desktop (beta)")),
+        "mcp:codex-desktop-beta"
+    );
+    assert_eq!(mcp_holder(Some("  ")), "mcp:agent");
+    assert_eq!(mcp_holder(Some("craig@mac")), "mcp:craig-mac");
+    assert_eq!(mcp_holder(None), "mcp:agent");
+    let long = mcp_holder(Some(&"x".repeat(200)));
+    assert_eq!(long.len(), "mcp:".len() + 32);
+    for name in ["a b\tc", "é", "../..", "\u{7}bell"] {
+        let holder = mcp_holder(Some(name));
+        assert!(holder.starts_with("mcp:"), "{holder}");
+        validate_holder(&holder).expect("always a valid holder");
+    }
+    assert_eq!(initialized("Claude Code").holder(), "mcp:claude-code");
+    assert_eq!(McpSession::new(false).holder(), "mcp:agent");
+}
+
+#[test]
+fn pane_control_setting_defaults_to_read_and_is_validated() {
+    assert_eq!(PaneControl::from_config(&json!({})), PaneControl::Read);
+    assert_eq!(
+        PaneControl::from_config(&json!({ "mcp_pane_control": null })),
+        PaneControl::Read
+    );
+    assert_eq!(
+        PaneControl::from_config(&json!({ "mcp_pane_control": "off" })),
+        PaneControl::Off
+    );
+    assert_eq!(
+        PaneControl::from_config(&json!({ "mcp_pane_control": "write" })),
+        PaneControl::Write
+    );
+    // A word this build does not read never turns sending on.
+    assert_eq!(
+        PaneControl::from_config(&json!({ "mcp_pane_control": "everything" })),
+        PaneControl::Read
+    );
+    let bad = Config {
+        mcp_pane_control: Some("yes".to_string()),
+        ..Config::default()
+    };
+    assert!(bad
+        .validate()
+        .expect_err("refused")
+        .contains("mcp_pane_control"));
+    for ok in ["off", "read", "write"] {
+        Config {
+            mcp_pane_control: Some(ok.to_string()),
+            ..Config::default()
+        }
+        .validate()
+        .expect("accepted");
+    }
+}
+
+#[test]
+fn tail_within_keeps_the_end_and_counts_what_it_dropped() {
+    let lines: Vec<String> = ["one", "two", "three"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(
+        tail_within(&lines, 1024),
+        ("one\ntwo\nthree".to_string(), 0)
+    );
+    assert_eq!(tail_within(&lines, 10), ("two\nthree".to_string(), 1));
+    assert_eq!(tail_within(&lines, 6), ("three".to_string(), 2));
+    // One line longer than the limit is still returned, alone.
+    assert_eq!(tail_within(&lines, 2), ("three".to_string(), 2));
+    assert_eq!(tail_within(&[], 10), (String::new(), 0));
+}
+
+#[test]
+fn agent_conversation_reads_as_who_said_what() {
+    let events = [
+        json!({ "kind": "session", "model": "m" }),
+        json!({ "kind": "user_message", "text": "Is the loop bound right?\nLook at line 4." }),
+        json!({ "kind": "message_start", "role": "assistant" }),
+        json!({ "kind": "text_delta", "text": "I will " }),
+        json!({ "kind": "text_delta", "text": "read it." }),
+        json!({ "kind": "message_complete" }),
+        json!({ "kind": "tool_use", "name": "Read", "input": { "path": "secret/long/input" } }),
+        json!({ "kind": "tool_result", "content": "file body that is not repeated" }),
+        json!({ "kind": "permission_request", "tool_name": "Bash", "input": { "command": "rm -rf x" } }),
+        json!({ "kind": "error", "message": "rate limited" }),
+        json!({ "kind": "message_start", "role": "assistant" }),
+        json!({ "kind": "text_delta", "text": "Off by one." }),
+        json!({ "kind": "turn_complete", "subtype": "interrupted" }),
+        json!({ "kind": "message_start", "role": "assistant" }),
+        json!({ "kind": "text_delta", "text": "Next" }),
+    ];
+    assert_eq!(
+        crate::mcp::agent_conversation_lines(&events),
+        [
+            "[user] Is the loop bound right?",
+            "Look at line 4.",
+            "[agent] I will read it.",
+            "[tool] Read",
+            "[waiting for approval] Bash",
+            "[error] rate limited",
+            "[agent] Off by one.",
+            "[turn ended: interrupted]",
+            "[agent, still writing] Next",
+        ]
+    );
+    assert!(crate::mcp::agent_conversation_lines(&[]).is_empty());
+}
+
+#[test]
+fn pane_tools_are_gated_by_the_workspace_setting() {
+    let session = initialized("claude-code");
+    let call = |backend: &PaneRecorder, name: &str, args: Value| {
+        mcp_call_tool(backend, name, &args, &session)
+    };
+    let read_tools = [
+        ("sgian_panes", json!({})),
+        ("sgian_pane_read", json!({ "pane": "p" })),
+        ("sgian_pane_wait", json!({ "pane": "p", "until": "exit" })),
+        (
+            "sgian_pane_keyboard",
+            json!({ "pane": "p", "action": "status" }),
+        ),
+    ];
+    let write_tools = [
+        (
+            "sgian_pane_keyboard",
+            json!({ "pane": "p", "action": "take", "note": "run the tests" }),
+        ),
+        (
+            "sgian_pane_keyboard",
+            json!({ "pane": "p", "action": "release", "note": "ran them" }),
+        ),
+        ("sgian_pane_send", json!({ "pane": "p", "text": "ls" })),
+    ];
+
+    // No daemon: nothing answers, and the backend is not asked for panes.
+    let none = PaneRecorder::at(None);
+    for (name, args) in read_tools.iter().chain(&write_tools) {
+        assert_eq!(
+            call(&none, name, args.clone()).expect_err("no daemon"),
+            "no daemon"
+        );
+    }
+    // Off: every pane tool is refused.
+    let off = PaneRecorder::at(Some(PaneControl::Off));
+    for (name, args) in read_tools.iter().chain(&write_tools) {
+        assert!(call(&off, name, args.clone())
+            .expect_err("off")
+            .contains("is off"));
+    }
+    // Read, the default: looking works, taking the keyboard and sending do
+    // not, and the refusal tells the model not to change the setting.
+    let read = PaneRecorder::at(Some(PaneControl::Read));
+    for (name, args) in &read_tools {
+        call(&read, name, args.clone()).expect("read tool");
+    }
+    for (name, args) in &write_tools {
+        let refused = call(&read, name, args.clone()).expect_err("write tool");
+        assert!(refused.contains("not turned on"), "{refused}");
+        assert!(
+            refused.contains("Do not change that setting yourself"),
+            "{refused}"
+        );
+    }
+    assert!(none.calls.borrow().is_empty() && off.calls.borrow().is_empty());
+    assert_eq!(read.calls.borrow().len(), read_tools.len());
+
+    // Write: everything reaches the backend, under the client's holder.
+    let write = PaneRecorder::at(Some(PaneControl::Write));
+    for (name, args) in read_tools.iter().chain(&write_tools) {
+        call(&write, name, args.clone()).expect("allowed");
+    }
+    assert_eq!(
+        write.calls.borrow()[3..],
+        [
+            "keyboard p Status mcp:claude-code None",
+            r#"keyboard p Take mcp:claude-code Some("run the tests")"#,
+            r#"keyboard p Release mcp:claude-code Some("ran them")"#,
+            r#"send p mcp:claude-code "ls" true"#,
+        ]
+    );
+
+    // A reviewer gets none of them, whatever the setting.
+    let reviewer = McpSession::new(true);
+    for (name, args) in read_tools.iter().chain(&write_tools) {
+        assert!(mcp_call_tool(&write, name, args, &reviewer)
+            .expect_err("reviewer")
+            .contains("reviewer cannot use the pane tools"));
+    }
+}
+
+#[test]
+fn pane_tool_arguments_are_checked_before_anything_is_asked() {
+    let session = McpSession::new(false);
+    let backend = PaneRecorder::at(Some(PaneControl::Write));
+    let call = |name: &str, args: Value| mcp_call_tool(&backend, name, &args, &session);
+    assert!(call("sgian_pane_read", json!({})).is_err());
+    assert!(call("sgian_pane_read", json!({ "pane": "p", "last": 0 })).is_err());
+    assert!(call("sgian_pane_read", json!({ "pane": "p", "last": "ten" })).is_err());
+    assert!(call("sgian_pane_wait", json!({ "pane": "p", "until": "soon" })).is_err());
+    assert!(call("sgian_pane_wait", json!({ "pane": "p", "until": "text" })).is_err());
+    assert!(call(
+        "sgian_pane_wait",
+        json!({ "pane": "p", "until": "text", "text": "" })
+    )
+    .is_err());
+    assert!(call(
+        "sgian_pane_keyboard",
+        json!({ "pane": "p", "action": "force" })
+    )
+    .is_err());
+    // Taking and releasing both need a note a person can read.
+    for action in ["take", "release"] {
+        for note in [json!(null), json!("  ")] {
+            assert!(call(
+                "sgian_pane_keyboard",
+                json!({ "pane": "p", "action": action, "note": note })
+            )
+            .expect_err("note")
+            .contains("'note' is required"));
+        }
+    }
+    assert!(call("sgian_pane_send", json!({ "pane": "p", "text": "" })).is_err());
+    assert!(call(
+        "sgian_pane_send",
+        json!({ "pane": "p", "text": "x", "submit": "no" })
+    )
+    .is_err());
+    assert!(call(
+        "sgian_pane_send",
+        json!({ "pane": "p", "text": "x".repeat(16 * 1024 + 1) })
+    )
+    .expect_err("too long")
+    .contains("at most 16384"));
+    assert!(backend.calls.borrow().is_empty());
+
+    // Waits are clamped; a send can leave Enter out.
+    call(
+        "sgian_pane_wait",
+        json!({ "pane": "p", "until": "idle", "idle_ms": 5, "wait_ms": 999_999 }),
+    )
+    .expect("wait");
+    call("sgian_pane_wait", json!({ "pane": "p", "until": "idle" })).expect("wait");
+    call(
+        "sgian_pane_send",
+        json!({ "pane": "p", "text": "y", "submit": false }),
+    )
+    .expect("send");
+    assert_eq!(
+        *backend.calls.borrow(),
+        [
+            "wait p Idle(100) 45000",
+            "wait p Idle(2000) 10000",
+            r#"send p mcp:agent "y" false"#,
+        ]
+    );
+}
+
+#[test]
+fn pane_tools_are_listed_with_their_hints() {
+    let tools = mcp_tools();
+    let tools = tools.as_array().unwrap();
+    let named = |name: &str| tools.iter().find(|tool| tool["name"] == name).expect(name);
+    for name in ["sgian_panes", "sgian_pane_read", "sgian_pane_wait"] {
+        assert_eq!(named(name)["annotations"]["readOnlyHint"], json!(true));
+    }
+    assert!(named("sgian_pane_keyboard")["annotations"]["readOnlyHint"].is_null());
+    assert_eq!(
+        named("sgian_pane_send")["annotations"]["destructiveHint"],
+        json!(true)
+    );
+    // No tool approves another agent's permission prompt, closes a pane or
+    // changes the configuration.
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        for word in ["approve", "close", "config", "interrupt", "force"] {
+            assert!(!name.contains(word), "{name}");
+        }
+    }
+}
+
+fn tool_json(result: Result<Value, String>) -> Value {
+    result.expect("tool call")
+}
+
+#[test]
+fn pane_tools_never_start_a_daemon() {
+    let spawns = Cell::new(0);
+    let refuse = || -> Result<DaemonClient, String> {
+        spawns.set(spawns.get() + 1);
+        Err("would start a daemon".to_string())
+    };
+    let none_running = || -> Result<DaemonClient, String> { Err("none".to_string()) };
+    let listing = || -> Result<Value, String> { Ok(json!({})) };
+    let backend = DaemonBackend::new(&refuse, &none_running, &listing);
+    let session = McpSession::new(false);
+    for (name, args) in [
+        ("sgian_panes", json!({})),
+        ("sgian_pane_read", json!({ "pane": "active" })),
+        ("sgian_pane_send", json!({ "pane": "active", "text": "ls" })),
+    ] {
+        let refused = mcp_call_tool(&backend, name, &args, &session).expect_err("no daemon");
+        assert!(refused.contains("no Sgian daemon is running"), "{refused}");
+    }
+    assert_eq!(spawns.get(), 0);
+}
+
+#[test]
+fn pane_tools_read_by_default_and_send_only_under_their_own_lease() {
+    // Default configuration: looking is on, sending is not.
+    let daemon = TestDaemon::spawn(Config::default());
+    let never = || -> Result<DaemonClient, String> { Err("would start a daemon".to_string()) };
+    let running = || -> Result<DaemonClient, String> { Ok(daemon.client()) };
+    let listing = || -> Result<Value, String> { Ok(json!({})) };
+    let backend = DaemonBackend::new(&never, &running, &listing);
+    let session = initialized("claude-code");
+    let call = |name: &str, args: Value| mcp_call_tool(&backend, name, &args, &session);
+
+    let listed = tool_json(call("sgian_panes", json!({})));
+    let pane_id = listed["panes"][0]["pane_id"]
+        .as_str()
+        .expect("a pane")
+        .to_string();
+    assert_eq!(listed["panes"][0]["kind"], json!("shell"));
+    assert_eq!(listed["panes"][0]["keyboard_held_by"], json!(null));
+    let status = tool_json(call(
+        "sgian_pane_keyboard",
+        json!({ "pane": pane_id, "action": "status" }),
+    ));
+    assert_eq!(status["held_by"], json!(null));
+    assert_eq!(status["you"], json!("mcp:claude-code"));
+    for (name, args) in [
+        (
+            "sgian_pane_keyboard",
+            json!({ "pane": pane_id, "action": "take", "note": "run ls" }),
+        ),
+        ("sgian_pane_send", json!({ "pane": pane_id, "text": "ls" })),
+    ] {
+        assert!(call(name, args)
+            .expect_err("read only")
+            .contains("not turned on"));
+    }
+    let lease: LeaseInfo = daemon
+        .client()
+        .request(DaemonRequest::LeaseStatus {
+            pane_id: pane_id.clone(),
+        })
+        .expect("lease");
+    assert_eq!(lease.holder, None);
+    daemon.shutdown();
+
+    // With sending turned on.
+    let daemon = TestDaemon::spawn(Config {
+        mcp_pane_control: Some("write".to_string()),
+        ..Config::default()
+    });
+    let client = daemon.client();
+    let running = || -> Result<DaemonClient, String> { Ok(daemon.client()) };
+    let backend = DaemonBackend::new(&never, &running, &listing);
+    let call = |name: &str, args: Value| mcp_call_tool(&backend, name, &args, &session);
+    let initial: WorkspaceSnapshot = client
+        .request(DaemonRequest::BootstrapWorkspace)
+        .expect("bootstrap");
+    let pane_id = initial.panes[0].id.clone();
+    client
+        .request::<CommandOk>(DaemonRequest::EnsurePaneTerminal {
+            pane_id: pane_id.clone(),
+        })
+        .expect("ensure terminal");
+
+    // Nothing is sent without the keyboard.
+    let refused =
+        call("sgian_pane_send", json!({ "pane": pane_id, "text": "ls" })).expect_err("no keyboard");
+    assert!(
+        refused.contains("you do not hold the keyboard"),
+        "{refused}"
+    );
+
+    // A person's keyboard is never taken, and nothing is sent past it.
+    client
+        .request::<LeaseInfo>(DaemonRequest::TakeLease {
+            pane_id: pane_id.clone(),
+            holder: "alice".to_string(),
+            force: false,
+            why: None,
+        })
+        .expect("alice takes");
+    let refused = call(
+        "sgian_pane_keyboard",
+        json!({ "pane": pane_id, "action": "take", "note": "run ls" }),
+    )
+    .expect_err("held by alice");
+    assert!(refused.contains("alice"), "{refused}");
+    let refused = call("sgian_pane_send", json!({ "pane": pane_id, "text": "ls" }))
+        .expect_err("held by alice");
+    assert!(
+        refused.contains("held by alice") && refused.contains("nothing was sent"),
+        "{refused}"
+    );
+    let listed = tool_json(call("sgian_panes", json!({})));
+    assert_eq!(listed["panes"][0]["keyboard_held_by"], json!("alice"));
+    // The agent cannot release a keyboard that is not its own.
+    call(
+        "sgian_pane_keyboard",
+        json!({ "pane": pane_id, "action": "release", "note": "done" }),
+    )
+    .expect_err("not the holder");
+    client
+        .request::<LeaseInfo>(DaemonRequest::ReleaseLease {
+            pane_id: pane_id.clone(),
+            holder: "alice".to_string(),
+            note: "over to you".to_string(),
+            generation: None,
+        })
+        .expect("alice releases");
+
+    // Take, send, release: each is in the pane's ledger under the agent's
+    // own holder.
+    let taken = tool_json(call(
+        "sgian_pane_keyboard",
+        json!({ "pane": pane_id, "action": "take", "note": "print a marker" }),
+    ));
+    assert_eq!(taken["held_by"], json!("mcp:claude-code"));
+    assert_eq!(taken["held_by_you"], json!(true));
+    let sent = tool_json(call(
+        "sgian_pane_send",
+        json!({ "pane": pane_id, "text": "echo SGIAN-MCP-$((40+2))" }),
+    ));
+    assert_eq!(sent["kind"], json!("shell"));
+    assert_eq!(sent["submitted"], json!(true));
+    // While the agent holds it, a write with no holder is refused, as for
+    // any lease.
+    client
+        .request::<CommandOk>(DaemonRequest::SendInput {
+            pane_id: pane_id.clone(),
+            input: "x".to_string(),
+        })
+        .expect_err("held by the agent");
+    #[cfg(unix)]
+    {
+        let waited = tool_json(call(
+            "sgian_pane_wait",
+            json!({ "pane": pane_id, "until": "text", "text": "SGIAN-MCP-42", "wait_ms": 30000 }),
+        ));
+        assert_eq!(waited["matched"], json!(true), "{waited}");
+        let screen = tool_json(call("sgian_pane_read", json!({ "pane": pane_id })));
+        assert_eq!(screen["source"], json!("screen"));
+        assert!(
+            screen["text"].as_str().unwrap().contains("SGIAN-MCP-42"),
+            "{screen}"
+        );
+        let tail = tool_json(call(
+            "sgian_pane_read",
+            json!({ "pane": pane_id, "last": 50 }),
+        ));
+        assert_eq!(tail["source"], json!("scrollback"));
+        assert!(
+            tail["text"].as_str().unwrap().contains("SGIAN-MCP-42"),
+            "{tail}"
+        );
+    }
+    let released = tool_json(call(
+        "sgian_pane_keyboard",
+        json!({ "pane": pane_id, "action": "release", "note": "printed the marker" }),
+    ));
+    assert_eq!(released["held_by"], json!(null));
+
+    let ledger: Value = client
+        .request(DaemonRequest::PaneLedger {
+            pane_id: pane_id.clone(),
+            limit: 0,
+            verify: false,
+        })
+        .expect("ledger");
+    let text = ledger.to_string();
+    for needle in [
+        "lease.taken",
+        "lease.released",
+        "mcp:claude-code",
+        "print a marker",
+        "printed the marker",
+    ] {
+        assert!(text.contains(needle), "{needle} missing from {text}");
+    }
+    daemon.shutdown();
+}

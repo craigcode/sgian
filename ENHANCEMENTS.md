@@ -467,6 +467,15 @@ existing identity scopes and ledger, with an installer per agent and app.
 This is what lets an agent inside the Claude, Codex or Antigravity desktop
 app drive Sgian panes, and so each other.
 
+- Design: `docs/design/mcp-consult.md` and `docs/design/mcp-pane-control.md`.
+- Shipped: `sgian mcp` with read-only consultations of an agent from
+  another provider, and `sgian mcp install` per agent. Pane tools: list,
+  read and wait on panes, and send to one while holding its keyboard lease
+  under the agent's own holder. Sending is off until
+  `mcp_pane_control = "write"`.
+- Open: a skill for the pane tools; showing an agent's keyboard and its
+  note in the clients; a check with a real MCP client.
+
 **Phase 5: desktop app bridge.** App sessions shown in the sidebar through
 hooks, hand-off by deep link (`claude://code/new`, `codex://threads/<id>`;
 both prefill and never send), and tiling app windows beside Sgian through

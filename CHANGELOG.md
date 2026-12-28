@@ -7,6 +7,20 @@ follow SemVer once the first public tag exists.
 
 ### Added
 
+- Pane tools in `sgian mcp`, so an agent in another app can work with the
+  panes of a workspace. `sgian_panes` lists them, `sgian_pane_read` reads
+  a shell pane's screen or scrollback and an agent pane's conversation,
+  and `sgian_pane_wait` waits for a pane to go idle, exit or show some
+  text. These work when a daemon is already running and never start one.
+  `sgian_pane_keyboard` and `sgian_pane_send` take a pane's keyboard and
+  type into it, or prompt the agent in it. They are off until you set
+  `mcp_pane_control` to `"write"` in the config (`"off"` turns the reading
+  tools off too; the default is `"read"`). An agent sends only while it
+  holds the pane's keyboard, which it takes under its own name
+  (`mcp:claude-code`) with a note saying why, never from someone who holds
+  it, and the pane's ledger records the take and the release. No tool
+  answers another agent's permission request, closes a pane or changes the
+  config. See [the design note](docs/design/mcp-pane-control.md).
 - Antigravity panes can run over the Agent Client Protocol: set
   `agent_antigravity_transport` to `"acp"` in the config (or
   `SGIAN_ANTIGRAVITY_TRANSPORT=acp`). The pane then keeps one `agy acp`

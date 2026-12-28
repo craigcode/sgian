@@ -62,8 +62,8 @@ after 60 seconds by default (`tool_timeout_sec`), Antigravity after 180, and
 a review takes longer than either. `wait_ms` is capped below the smallest
 default so one call never times out on the client side.
 
-Pane control tools from the original Phase 4 (list, snapshot, lines, send
-under a lease) sit beside these and are not specified here.
+Pane control tools from the original Phase 4 (list, read, wait, send under
+a lease) sit beside these and are specified in `mcp-pane-control.md`.
 
 ## The reviewer
 

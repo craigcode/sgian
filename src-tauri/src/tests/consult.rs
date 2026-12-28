@@ -729,6 +729,38 @@ impl McpBackend for RecordingBackend {
             .push(format!("result {consult_id} {wait_ms:?}"));
         Ok(json!({ "state": "done", "answer": "fine" }))
     }
+
+    // The pane tools have their own recorder in `mcp_panes.rs`.
+    fn pane_control(&self) -> Result<PaneControl, String> {
+        Err("no daemon".to_string())
+    }
+    fn panes(&self) -> Result<Value, String> {
+        unreachable!()
+    }
+    fn pane_read(&self, _pane: &str, _last: Option<usize>) -> Result<Value, String> {
+        unreachable!()
+    }
+    fn pane_wait(&self, _pane: &str, _until: PaneWait, _wait_ms: u64) -> Result<Value, String> {
+        unreachable!()
+    }
+    fn pane_keyboard(
+        &self,
+        _pane: &str,
+        _action: KeyboardAction,
+        _holder: &str,
+        _note: Option<String>,
+    ) -> Result<Value, String> {
+        unreachable!()
+    }
+    fn pane_send(
+        &self,
+        _pane: &str,
+        _holder: &str,
+        _text: String,
+        _submit: bool,
+    ) -> Result<Value, String> {
+        unreachable!()
+    }
 }
 
 fn mcp_roundtrip(backend: &RecordingBackend, input: &str, inside: bool) -> Vec<Value> {
@@ -789,7 +821,7 @@ fn mcp_server_starts_a_daemon_only_for_a_consultation() {
     .expect("serve");
     let replies = mcp_lines(out);
     assert_eq!(replies.len(), 2, "{replies:?}");
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 8);
     assert_eq!((spawns.get(), looks.get()), (0, 0));
 
     // Listing the reviewers looks for a running daemon and, finding none,
@@ -933,7 +965,16 @@ fn mcp_server_speaks_the_protocol_and_maps_tools_to_the_backend() {
         .collect();
     assert_eq!(
         names,
-        ["sgian_agents", "sgian_consult", "sgian_consult_result"]
+        [
+            "sgian_agents",
+            "sgian_consult",
+            "sgian_consult_result",
+            "sgian_panes",
+            "sgian_pane_read",
+            "sgian_pane_wait",
+            "sgian_pane_keyboard",
+            "sgian_pane_send"
+        ]
     );
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], json!("object"));
@@ -1130,10 +1171,14 @@ fn the_shipped_skill_is_a_valid_skill_and_names_the_real_tools() {
     assert!(front.lines().any(|line| line == "name: sgian-consult"));
     assert!(front.lines().any(|line| line.starts_with("description: ")));
     // Every tool the skill tells an agent to call is one the server offers,
-    // and it names all of them.
+    // and it names all the consultation tools. The pane tools are not this
+    // skill's subject (docs/design/mcp-pane-control.md).
     let tools = crate::mcp::mcp_tools();
     for tool in tools.as_array().expect("tools") {
         let name = tool["name"].as_str().expect("name");
+        if name.starts_with("sgian_pane") {
+            continue;
+        }
         assert!(body.contains(name), "skill does not mention {name}");
     }
     for word in body.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
@@ -1526,7 +1571,8 @@ fn antigravity_reviewer_runs_under_deny_rules_with_the_prompt_as_an_argument() {
 #[test]
 fn mcp_consult_takes_one_reviewer_or_several_never_both() {
     let backend = RecordingBackend::default();
-    let call = |args: Value| mcp_call_tool(&backend, "sgian_consult", &args, false);
+    let call =
+        |args: Value| mcp_call_tool(&backend, "sgian_consult", &args, &McpSession::new(false));
     assert_eq!(
         call(json!({"reviewers": ["codex", "claude"], "question": "ok?"})).expect("group"),
         json!({ "group_id": "g-1" })
