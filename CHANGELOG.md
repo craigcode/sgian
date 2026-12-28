@@ -28,6 +28,12 @@ follow SemVer once the first public tag exists.
   shows as data, and to leave approvals and the sending setting to you.
   An install checks both skill files first and changes nothing if either
   was written by someone else. `--json` gains `skill_paths`.
+- The reason for taking a keyboard is shown while it is held. A lease now
+  keeps the reason given when it was taken (`why`), and the web, macOS and
+  Windows clients show it in the keyboard badge's tooltip and in the
+  pane's accessibility label: "Keyboard held by bob: deploying". When the
+  holder is an agent working through `sgian mcp`, it says so: "Keyboard
+  held by the agent claude-code (over MCP): run the test suite".
 - Antigravity panes can run over the Agent Client Protocol: set
   `agent_antigravity_transport` to `"acp"` in the config (or
   `SGIAN_ANTIGRAVITY_TRANSPORT=acp`). The pane then keeps one `agy acp`

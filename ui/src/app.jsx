@@ -10,7 +10,7 @@ import { flushSync } from "react-dom";
 import { renderMarkdown } from "./markdown.js";
 import { resolveSearchKeyAction } from "./search.js";
 import { zoomedPaneId } from "./zoom.js";
-import { agentStatusLine } from "./events.js";
+import { agentStatusLine, leaseSummary } from "./events.js";
 import {
   groupPanesByProject,
   projectRollup,
@@ -118,7 +118,7 @@ function AgentBadge({ info }) {
 function LeaseBadge({ info, holder }) {
   if (!info) return null;
   const mine = Boolean(holder) && info.holder === holder;
-  const title = mine ? "You hold this pane's keyboard" : `Keyboard held by ${info.holder}`;
+  const title = leaseSummary(info, holder);
   return (
     <span
       className={`lease-badge${mine ? " lease-badge-mine" : ""}`}
@@ -1408,7 +1408,13 @@ function SessionOverview({ state, controller }) {
         <td data-label="Kind">{pane.kind}</td>
         <td data-label="Runtime">{runtime}</td>
         <td data-label="Agent">{agentAttentionLabel(agentInfo)}</td>
-        <td className="overview-keyboard" data-label="Keyboard">{holderText(state.leases.get(pane.id))}</td>
+        <td
+          className="overview-keyboard"
+          data-label="Keyboard"
+          title={leaseSummary(state.leases.get(pane.id), state.holder)}
+        >
+          {holderText(state.leases.get(pane.id))}
+        </td>
         <td
           className={warning ? "overview-output overview-output-warning" : "overview-output"}
           data-label="Output"

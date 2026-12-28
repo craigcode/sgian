@@ -854,6 +854,7 @@ pub(crate) fn frontend_event(event: DaemonEvent) -> Option<(&'static str, Value)
             holder,
             since_ms,
             note,
+            why,
         } => (
             "lease-state",
             json!({
@@ -862,6 +863,7 @@ pub(crate) fn frontend_event(event: DaemonEvent) -> Option<(&'static str, Value)
                 "holder": holder,
                 "since_ms": since_ms,
                 "note": note,
+                "why": why,
             }),
         ),
         // (T2) Normalized agent conversation events. The frontend payload keeps

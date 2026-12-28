@@ -61,6 +61,11 @@ pub(crate) struct HeldLease {
     /// current holder's session. 0 for leases persisted before generations.
     #[serde(default)]
     pub(crate) generation: u64,
+    /// The reason given when the keyboard was taken, shown to everyone
+    /// watching the pane while it is held. Absent for a take with no reason
+    /// and for leases persisted before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) why: Option<String>,
 }
 
 impl HeldLease {
@@ -73,6 +78,7 @@ impl HeldLease {
             refused_writes: 0,
             last_input_ms: None,
             generation,
+            why: None,
         }
     }
 }
@@ -96,6 +102,9 @@ pub struct LeaseInfo {
     /// The lease's generation (see `HeldLease::generation`); present while held.
     #[serde(default)]
     pub generation: Option<u64>,
+    /// Why the holder took the keyboard, when it said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 impl LeaseInfo {
@@ -116,6 +125,7 @@ impl LeaseInfo {
             refused_writes: lease.map(|held| held.refused_writes).unwrap_or(0),
             last_input_ms: lease.and_then(|held| held.last_input_ms),
             generation: lease.map(|held| held.generation),
+            why: lease.and_then(|held| held.why.clone()),
         }
     }
 }

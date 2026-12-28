@@ -681,6 +681,7 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
     {
         pane.LeaseHolder = info?.IsHeld == true ? info.Holder : null;
         pane.LeaseIsMine = pane.LeaseHolder is not null && pane.LeaseHolder == Holder;
+        pane.LeaseSummary = info?.IsHeld == true ? info.Summary(pane.LeaseIsMine) : null;
     }
 
     public async Task ResizeTerminalAsync(string paneId, ushort columns, ushort rows)

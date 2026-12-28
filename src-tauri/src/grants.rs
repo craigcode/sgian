@@ -1077,6 +1077,7 @@ impl DaemonServer {
                 holder: Some(holder),
                 since_ms: Some(now),
                 note: None,
+                why: None,
             });
         }
 

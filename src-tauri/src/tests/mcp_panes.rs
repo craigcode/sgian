@@ -518,6 +518,21 @@ fn pane_tools_read_by_default_and_send_only_under_their_own_lease() {
     ));
     assert_eq!(taken["held_by"], json!("mcp:claude-code"));
     assert_eq!(taken["held_by_you"], json!(true));
+    // The reason rides on the lease, so every client can show it while the
+    // agent holds the keyboard: in the status, and in a fresh snapshot.
+    let held: LeaseInfo = client
+        .request(DaemonRequest::LeaseStatus {
+            pane_id: pane_id.clone(),
+        })
+        .expect("lease");
+    assert_eq!(held.why.as_deref(), Some("print a marker"));
+    let snapshot: WorkspaceSnapshot = client
+        .request(DaemonRequest::BootstrapWorkspace)
+        .expect("bootstrap");
+    assert_eq!(
+        snapshot.leases[&pane_id].why.as_deref(),
+        Some("print a marker")
+    );
     let sent = tool_json(call(
         "sgian_pane_send",
         json!({ "pane": pane_id, "text": "echo SGIAN-MCP-$((40+2))" }),
@@ -560,6 +575,13 @@ fn pane_tools_read_by_default_and_send_only_under_their_own_lease() {
         json!({ "pane": pane_id, "action": "release", "note": "printed the marker" }),
     ));
     assert_eq!(released["held_by"], json!(null));
+    let unheld: LeaseInfo = client
+        .request(DaemonRequest::LeaseStatus {
+            pane_id: pane_id.clone(),
+        })
+        .expect("lease");
+    assert_eq!(unheld.why, None);
+    assert!(!json!(unheld).as_object().unwrap().contains_key("why"));
 
     let ledger: Value = client
         .request(DaemonRequest::PaneLedger {

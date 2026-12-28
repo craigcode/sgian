@@ -261,6 +261,14 @@ static void KeyboardLease()
     var leases = new Dictionary<string, LeaseInfo>(StringComparer.Ordinal);
     Equal("pane-1", LeaseState.Apply(Json("""{"pane_id":"pane-1","transition":"taken","holder":"amy","since_ms":7}"""), leases));
     Equal("amy", leases["pane-1"].Holder);
+    Equal("Keyboard held by amy", leases["pane-1"].Summary(mine: false));
+    Equal("You hold the keyboard", leases["pane-1"].Summary(mine: true));
+    Equal("pane-2", LeaseState.Apply(Json("""{"pane_id":"pane-2","transition":"taken","holder":"mcp:claude-code","since_ms":8,"why":" run the test suite "}"""), leases));
+    Equal(" run the test suite ", leases["pane-2"].Why);
+    Equal("Keyboard held by the agent claude-code (over MCP): run the test suite", leases["pane-2"].Summary(mine: false));
+    Equal("", new LeaseInfo().Summary(mine: false));
+    Equal("Keyboard held by bob: deploying", JsonSerializer.Deserialize<LeaseInfo>("""{"holder":"bob","since_ms":1,"why":"deploying"}""")!.Summary(mine: false));
+    leases.Remove("pane-2");
     Equal("pane-1", LeaseState.Apply(Json("""{"pane_id":"pane-1","transition":"released","holder":null,"note":"done"}"""), leases));
     Equal(0, leases.Count);
     Equal(true, LeaseState.Apply(Json("""{"event":"lease_state"}"""), leases) is null);

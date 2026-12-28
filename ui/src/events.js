@@ -199,12 +199,27 @@ export function handleAgentState(state, payload, callbacks) {
 export function normalizeLeaseInfo(entry) {
   if (!entry || typeof entry.holder !== "string" || !entry.holder) return null;
   const sinceMs = Number.isFinite(entry.since_ms) ? entry.since_ms : null;
-  return { holder: entry.holder, sinceMs };
+  const why = typeof entry.why === "string" && entry.why.trim() ? entry.why.trim() : null;
+  return { holder: entry.holder, sinceMs, why };
 }
 
 export function leaseEquals(a, b) {
   if (!a || !b) return a === b;
-  return a.holder === b.holder && a.sinceMs === b.sinceMs;
+  return a.holder === b.holder && a.sinceMs === b.sinceMs && (a.why ?? null) === (b.why ?? null);
+}
+
+/**
+ * One line saying who holds a pane's keyboard and, when they said, why. A
+ * holder that starts with `mcp:` is an agent writing through `sgian mcp`
+ * (docs/design/mcp-pane-control.md), and is named as one.
+ */
+export function leaseSummary(info, ownHolder) {
+  if (!info) return "";
+  if (ownHolder && info.holder === ownHolder) return "You hold this pane's keyboard";
+  const who = info.holder.startsWith("mcp:")
+    ? `the agent ${info.holder.slice(4)} (over MCP)`
+    : info.holder;
+  return info.why ? `Keyboard held by ${who}: ${info.why}` : `Keyboard held by ${who}`;
 }
 
 /**

@@ -114,7 +114,10 @@ Daemons advertising the `lease` capability also accept
 `take_lease {pane_id, holder, force?, why?}`, `release_lease {pane_id, holder,
 note}`, `lease_status {pane_id}`, and `send_input_as {pane_id, input, holder}`;
 the bootstrap snapshot carries a `leases` map for held panes and subscribers
-receive `lease_state` events. `write_to_pane` carries no holder and is refused
+receive `lease_state` events. A held lease's `LeaseInfo`, and the `taken`
+event, carry `why` when the holder gave a reason (additive; absent
+otherwise). Clients show it beside the holder, and name a holder that
+starts with `mcp:` as an agent writing through `sgian mcp`. `write_to_pane` carries no holder and is refused
 while a pane is held, so a client that wants to type into a held pane must
 take the lease and use `send_input_as`. See
 `docs/design/keyboard-lease-and-ledger.md`.

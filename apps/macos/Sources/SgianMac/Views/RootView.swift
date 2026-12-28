@@ -129,7 +129,7 @@ struct PaneHeader: View {
             }
             if let lease = model.lease(for: pane.id), let holder = lease.holder {
                 let mine = model.isOwnLease(lease)
-                let leaseSummary = mine ? "You hold this pane's keyboard" : "Keyboard held by \(holder)"
+                let leaseSummary = lease.summary(mine: mine)
                 Label(mine ? "you" : holder, systemImage: "keyboard")
                     .font(.caption)
                     .foregroundStyle(mine ? Color.green : Color.orange)
