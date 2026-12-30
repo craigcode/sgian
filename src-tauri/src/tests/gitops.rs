@@ -1392,6 +1392,8 @@ fn prompt_submit_hooks_checkpoint_shell_panes_in_worktrees() {
                 notification_type: None,
                 message: None,
                 session_id: Some("s1".to_string()),
+                error: None,
+                background_tasks: None,
             })
             .expect("signal")
     };

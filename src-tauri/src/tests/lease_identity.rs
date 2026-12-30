@@ -765,6 +765,20 @@ fn hooks_map_onto_attention_and_panes() {
         attention_from_hook("Stop", None),
         Some(AgentAttention::Idle)
     );
+    assert_eq!(
+        attention_from_hook("StopFailure", None),
+        Some(AgentAttention::Idle)
+    );
+    assert_eq!(stop_note_from_hook("Stop", None, None), None);
+    assert_eq!(stop_note_from_hook("PreToolUse", Some("x"), Some(3)), None);
+    assert_eq!(
+        stop_note_from_hook("StopFailure", None, None).and_then(|note| note.msg),
+        Some("Turn failed".to_string())
+    );
+    assert_eq!(
+        stop_note_from_hook("Stop", None, Some(1)).and_then(|note| note.msg),
+        Some("Paused: 1 background task running".to_string())
+    );
     assert_eq!(attention_from_hook("SessionStart", None), None);
     assert_eq!(attention_from_hook("", None), None);
 
@@ -822,6 +836,8 @@ fn hooks_map_onto_attention_and_panes() {
             notification_type: Some("permission_prompt".to_string()),
             message: Some("Claude needs your permission to use Bash".to_string()),
             session_id: Some("s1".to_string()),
+            error: None,
+            background_tasks: None,
         }
     );
     // Flags win over the payload; an empty payload needs --event.
@@ -844,6 +860,36 @@ fn hooks_map_onto_attention_and_panes() {
         1
     )
     .is_err());
+    // A stop hook's error name and its count of background tasks travel;
+    // the task list itself does not.
+    let stop: HookPayload = serde_json::from_str(
+        r#"{"hook_event_name":"Stop","background_tasks":[{"id":"a","command":"secret"},{"id":"b"}],"error":"rate_limit"}"#,
+    )
+    .expect("stop payload");
+    let DaemonRequest::AgentSignal {
+        error,
+        background_tasks,
+        ..
+    } = hook_request(&parse_hook_args(&[]).expect("bare"), &stop, 1).expect("request")
+    else {
+        panic!("wrong request");
+    };
+    assert_eq!(
+        (error.as_deref(), background_tasks),
+        (Some("rate_limit"), Some(2))
+    );
+    let odd: HookPayload =
+        serde_json::from_str(r#"{"hook_event_name":"Stop","background_tasks":"x","error":7}"#)
+            .expect("odd payload");
+    let DaemonRequest::AgentSignal {
+        error,
+        background_tasks,
+        ..
+    } = hook_request(&parse_hook_args(&[]).expect("bare"), &odd, 1).expect("request")
+    else {
+        panic!("wrong request");
+    };
+    assert_eq!((error, background_tasks), (None, None));
 }
 
 #[test]
@@ -857,7 +903,9 @@ fn identity_scopes_and_holder_binding_are_pure() {
             event: "Stop".into(),
             notification_type: None,
             message: None,
-            session_id: None
+            session_id: None,
+            error: None,
+            background_tasks: None,
         }),
         ClientScope::Read
     );
@@ -907,6 +955,7 @@ fn identity_scopes_and_holder_binding_are_pure() {
         created_at_ms: 1,
         last_seen_ms: 0,
         revoked_at_ms: None,
+        expires_at_ms: None,
     };
     let identity = ClientIdentity::from_record(&record);
     assert!(identity.has(ClientScope::Read), "read is implied");
@@ -1042,6 +1091,7 @@ fn client_credentials_gate_writes_and_attribute_leases_over_ipc() {
         .request(DaemonRequest::IdentityIssue {
             holder: "phone".into(),
             scopes: vec![],
+            ttl_secs: None,
         })
         .expect("issue viewer");
     let viewer_token = viewer["token"].as_str().expect("token").to_string();
@@ -1085,6 +1135,7 @@ fn client_credentials_gate_writes_and_attribute_leases_over_ipc() {
         .request(DaemonRequest::IdentityIssue {
             holder: "laptop".into(),
             scopes: vec!["write".into()],
+            ttl_secs: None,
         })
         .expect("issue laptop");
     let laptop_token = laptop["token"].as_str().expect("token").to_string();
@@ -1160,6 +1211,8 @@ fn client_credentials_gate_writes_and_attribute_leases_over_ipc() {
             notification_type: None,
             message: None,
             session_id: None,
+            error: None,
+            background_tasks: None,
         })
         .expect("refusal is a response");
     assert!(
@@ -1191,6 +1244,7 @@ fn client_credentials_gate_writes_and_attribute_leases_over_ipc() {
         .request(&DaemonRequest::IdentityIssue {
             holder: "x".into(),
             scopes: vec![],
+            ttl_secs: None,
         })
         .expect("refusal is a response");
     assert!(!mint.ok);
@@ -1259,6 +1313,7 @@ fn revoked_credential_cannot_subscribe_and_live_stream_ends() {
         .request(DaemonRequest::IdentityIssue {
             holder: "phone".into(),
             scopes: vec!["read".into()],
+            ttl_secs: None,
         })
         .expect("issue");
     let token = viewer["token"].as_str().expect("token").to_string();
@@ -1303,7 +1358,7 @@ fn revoked_credential_cannot_register_a_subscription_after_authorization() {
     )
     .expect("server");
     let issued = server
-        .handle_identity_issue("viewer", &["read".into()])
+        .handle_identity_issue("viewer", &["read".into()], None)
         .expect("issue");
     let id = issued["id"].as_str().expect("id");
     let identity = server
@@ -1341,12 +1396,14 @@ fn agent_control_honours_the_keyboard_lease_for_credentials() {
         .request(DaemonRequest::IdentityIssue {
             holder: "alice".into(),
             scopes: vec!["write".into()],
+            ttl_secs: None,
         })
         .expect("alice");
     let bob: Value = client
         .request(DaemonRequest::IdentityIssue {
             holder: "bob".into(),
             scopes: vec!["write".into()],
+            ttl_secs: None,
         })
         .expect("bob");
     let mut alice_conn =
@@ -1430,6 +1487,7 @@ fn identity_required_makes_the_root_token_read_and_admin_only() {
         .request(DaemonRequest::IdentityIssue {
             holder: "craig@desk".into(),
             scopes: vec!["write".into()],
+            ttl_secs: None,
         })
         .expect("root can still issue");
     let mut conn =
@@ -1738,6 +1796,8 @@ fn hook_signal_sets_the_owning_pane_badge_over_ipc() {
                 notification_type: kind.map(str::to_string),
                 message: Some("Claude needs your permission to use Bash".to_string()),
                 session_id: Some("s1".to_string()),
+                error: None,
+                background_tasks: None,
             })
             .expect("signal")
     };
@@ -1767,6 +1827,50 @@ fn hook_signal_sets_the_owning_pane_badge_over_ipc() {
         Some(AgentAttention::Idle)
     );
 
+    // A stop says more than "at rest": a failed turn and a turn that left
+    // background work running are shown until the agent does something else.
+    let stop = |event: &str, error: Option<&str>, tasks: Option<u32>| -> Option<AgentStatusNote> {
+        client
+            .request::<Value>(DaemonRequest::AgentSignal {
+                pid: shell_pid,
+                event: event.to_string(),
+                notification_type: None,
+                message: None,
+                session_id: Some("s1".to_string()),
+                error: error.map(str::to_string),
+                background_tasks: tasks,
+            })
+            .expect("stop signal");
+        let snapshot: WorkspaceSnapshot = client
+            .request(DaemonRequest::BootstrapWorkspace)
+            .expect("bootstrap after stop note");
+        let info = snapshot.agent_states.get(&pane_id).expect("agent state");
+        assert_eq!(
+            info.attention,
+            Some(if event == "PreToolUse" {
+                AgentAttention::Working
+            } else {
+                AgentAttention::Idle
+            })
+        );
+        info.status.clone()
+    };
+    let failed = stop("StopFailure", Some("rate_limit"), None).expect("failure note");
+    assert_eq!(failed.state, "error");
+    assert_eq!(
+        failed.msg.as_deref(),
+        Some("Turn failed: rate limit reached")
+    );
+    let paused = stop("Stop", None, Some(2)).expect("pause note");
+    assert_eq!(paused.state, "idle");
+    assert_eq!(
+        paused.msg.as_deref(),
+        Some("Paused: 2 background tasks running")
+    );
+    assert_eq!(stop("Stop", None, Some(0)), None, "a plain stop clears it");
+    stop("StopFailure", Some("some_new_error"), None).expect("unknown error");
+    assert_eq!(stop("PreToolUse", None, None), None, "work clears it");
+
     // Unknown process, and an event with nothing to say: acknowledged, not errors.
     let stray = signal(u32::MAX - 7, "Notification", Some("permission_prompt"));
     assert_eq!(stray["mapped"], json!(false));
@@ -1789,7 +1893,12 @@ fn hook_signal_sets_the_owning_pane_badge_over_ipc() {
         .iter()
         .filter(|record| record["type"] == json!("hook.received"))
         .collect();
-    assert_eq!(hooks.len(), 1, "{records:?}");
+    // A plain Stop is not ledgered; a failed or paused one is, with its note.
+    assert_eq!(hooks.len(), 4, "{records:?}");
+    assert_eq!(
+        hooks[1]["payload"]["status"]["msg"],
+        json!("Turn failed: rate limit reached")
+    );
     assert_eq!(
         hooks[0]["payload"]["notification_type"],
         json!("permission_prompt")
@@ -1803,8 +1912,72 @@ fn hook_signal_sets_the_owning_pane_badge_over_ipc() {
         .filter(|record| record["type"] == json!("attention.changed"))
         .filter_map(|record| record["payload"]["evidence"].as_str())
         .collect();
-    assert_eq!(evidence, vec!["hook", "hook"]);
+    assert_eq!(evidence, vec!["hook", "hook", "hook"]);
     daemon.shutdown();
+}
+
+#[test]
+fn an_interrupt_key_cuts_a_hooks_working_short() {
+    assert!(is_interrupt_key("\u{3}"));
+    assert!(is_interrupt_key("\u{1b}"));
+    assert!(
+        !is_interrupt_key("\u{1b}[A"),
+        "an arrow key is not an interrupt"
+    );
+    assert!(!is_interrupt_key("q"));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = OutputRouter::new(dir.path().join("scrollback"));
+    let working = |pane: &str| {
+        router.apply_official_attention_with(
+            pane,
+            "claude",
+            AgentAttention::Working,
+            Duration::from_secs(20),
+            "hook",
+        );
+    };
+    let attention = |pane: &str| router.agent_state(pane).attention;
+
+    // Without an interrupt the hook's reading holds against an idle screen.
+    working("held");
+    thread::sleep(Duration::from_millis(120));
+    router.apply_agent_classification("held", CLAUDE_IDLE_SCREEN);
+    assert_eq!(attention("held"), Some(AgentAttention::Working));
+
+    // With one, it holds for the grace window and then the screen decides.
+    working("cut");
+    router.note_interrupt_key_within("cut", Duration::from_millis(80));
+    router.apply_agent_classification("cut", CLAUDE_IDLE_SCREEN);
+    assert_eq!(
+        attention("cut"),
+        Some(AgentAttention::Working),
+        "inside the window"
+    );
+    thread::sleep(Duration::from_millis(120));
+    router.apply_agent_classification("cut", CLAUDE_IDLE_SCREEN);
+    assert_eq!(attention("cut"), Some(AgentAttention::Idle));
+
+    // A hook inside the window means the turn carried on: back to normal.
+    working("resumed");
+    router.note_interrupt_key_within("resumed", Duration::from_millis(80));
+    working("resumed");
+    thread::sleep(Duration::from_millis(120));
+    router.apply_agent_classification("resumed", CLAUDE_IDLE_SCREEN);
+    assert_eq!(attention("resumed"), Some(AgentAttention::Working));
+
+    // It never touches a pane that is not working under a hook.
+    router.apply_official_attention_with(
+        "waiting",
+        "claude",
+        AgentAttention::NeedsInput,
+        Duration::from_secs(20),
+        "hook",
+    );
+    router.note_interrupt_key_within("waiting", Duration::from_millis(10));
+    thread::sleep(Duration::from_millis(60));
+    router.apply_agent_classification("waiting", CLAUDE_IDLE_SCREEN);
+    assert_eq!(attention("waiting"), Some(AgentAttention::NeedsInput));
 }
 
 #[test]
@@ -4410,6 +4583,7 @@ fn security_audit_2026_10_18_ipc_and_serve_guards() {
         .request(DaemonRequest::IdentityIssue {
             holder: "viewer@phone".to_string(),
             scopes: vec!["read".to_string(), "write".to_string()],
+            ttl_secs: None,
         })
         .expect("issue credential");
     let token = issued["token"].as_str().expect("token");
@@ -4469,5 +4643,54 @@ fn security_audit_2026_10_18_ipc_and_serve_guards() {
     assert_eq!(status, 403);
 
     srv.stop();
+    daemon.shutdown();
+}
+
+#[test]
+fn a_credential_with_a_ttl_stops_working_by_itself() {
+    assert_eq!(parse_ttl("90"), Ok(90));
+    assert_eq!(parse_ttl("30m"), Ok(1_800));
+    assert_eq!(parse_ttl("8h"), Ok(28_800));
+    assert_eq!(parse_ttl("7d"), Ok(604_800));
+    for bad in ["", "0", "m", "-5", "1.5h", "5x", "99999999999999999999d"] {
+        assert!(parse_ttl(bad).is_err(), "{bad}");
+    }
+    let parsed = parse_identity_args(&args(&["issue", "--holder", "ci", "--ttl", "15m"]))
+        .expect("issue with ttl");
+    assert_eq!(parsed.ttl_secs, Some(900));
+
+    let daemon = TestDaemon::spawn(Config::default());
+    let root = daemon.client();
+    let issue = |ttl: Option<u64>| {
+        root.request::<Value>(DaemonRequest::IdentityIssue {
+            holder: "ci".to_string(),
+            scopes: vec!["read".to_string()],
+            ttl_secs: ttl,
+        })
+    };
+    assert!(issue(Some(0)).is_err());
+    assert!(issue(Some(CLIENT_TTL_MAX_SECS + 1)).is_err());
+    let lasting = issue(None).expect("no ttl");
+    assert!(lasting["expires_at_ms"].is_null());
+    let short = issue(Some(1)).expect("one second");
+    let expires = short["expires_at_ms"].as_u64().expect("expiry");
+    assert!(expires > short["created_at_ms"].as_u64().expect("created"));
+
+    let token = short["token"].as_str().expect("token").to_string();
+    let mut conn = connect_with_client_token(&daemon, &token).expect("works while fresh");
+    let fresh = conn.request(&DaemonRequest::ListPanes).expect("a read");
+    assert_eq!(fresh.error, None);
+    thread::sleep(Duration::from_millis(1100));
+    // The open connection is refused at once, and a new one cannot start.
+    let stale = conn.request(&DaemonRequest::ListPanes).expect("a response");
+    assert_eq!(stale.error.as_deref(), Some("client credential revoked"));
+    assert!(connect_with_client_token(&daemon, &token).is_err());
+    // The one without a ttl is untouched.
+    let lasting_token = lasting["token"].as_str().expect("token").to_string();
+    let mut lasting_conn = connect_with_client_token(&daemon, &lasting_token).expect("still works");
+    let read = lasting_conn
+        .request(&DaemonRequest::ListPanes)
+        .expect("read");
+    assert_eq!(read.error, None);
     daemon.shutdown();
 }

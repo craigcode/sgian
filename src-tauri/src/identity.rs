@@ -70,9 +70,21 @@ pub(crate) struct ClientRecord {
     pub(crate) last_seen_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) revoked_at_ms: Option<u64>,
+    /// When the credential stops working by itself (`identity issue
+    /// --ttl`). Absent = it works until revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expires_at_ms: Option<u64>,
 }
 
+/// The longest a credential's `--ttl` may be: a year.
+pub(crate) const CLIENT_TTL_MAX_SECS: u64 = 365 * 24 * 60 * 60;
+
 impl ClientRecord {
+    /// Not revoked and not past its expiry.
+    pub(crate) fn is_active(&self, now_ms: u64) -> bool {
+        self.revoked_at_ms.is_none() && self.expires_at_ms.is_none_or(|at| at > now_ms)
+    }
+
     /// The listing shape: everything but the hash.
     pub(crate) fn public(&self) -> Value {
         json!({
@@ -82,6 +94,7 @@ impl ClientRecord {
             "created_at_ms": self.created_at_ms,
             "last_seen_ms": self.last_seen_ms,
             "revoked_at_ms": self.revoked_at_ms,
+            "expires_at_ms": self.expires_at_ms,
         })
     }
 }

@@ -202,9 +202,12 @@ A single binary runs in three modes:
   first, then every running daemon) and sets the badge from the hook in
   well under a second: Notification (`permission_prompt`, `idle_prompt`,
   `elicitation_dialog`) → needs input, `UserPromptSubmit`/`PreToolUse` →
-  working, `Stop` → idle. Ledgered as `attention.changed` with evidence
-  `hook`, plus `hook.received` with the message for Notifications. Always
-  exits 0. Add it to `~/.claude/settings.json` (use the full path to the
+  working, `Stop` → idle. A `StopFailure` (the turn ended in an API error)
+  shows as failed with the reason, and a `Stop` that leaves background
+  tasks running shows as paused, until the agent does something else.
+  Ledgered as `attention.changed` with evidence `hook`, plus
+  `hook.received` with the message for Notifications and for a failed or
+  paused stop. Always exits 0. Add it to `~/.claude/settings.json` (use the full path to the
   binary if `sgian` is not on `PATH`):
 
   ```json
@@ -213,7 +216,8 @@ A single binary runs in three modes:
       "Notification":     [{ "hooks": [{ "type": "command", "command": "sgian ctl hook" }] }],
       "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "sgian ctl hook" }] }],
       "PreToolUse":       [{ "hooks": [{ "type": "command", "command": "sgian ctl hook" }] }],
-      "Stop":             [{ "hooks": [{ "type": "command", "command": "sgian ctl hook" }] }]
+      "Stop":             [{ "hooks": [{ "type": "command", "command": "sgian ctl hook" }] }],
+      "StopFailure":      [{ "hooks": [{ "type": "command", "command": "sgian ctl hook" }] }]
     }
   }
   ```
@@ -242,7 +246,9 @@ A single binary runs in three modes:
   `admin`; default `read`), and is the credential a second machine presents
   over an SSH-forwarded socket. Set `identity: required` in the config and
   the workspace token can only read and administer: every write then needs
-  a credential, so the ledger's "who" is evidence, not a claim.
+  a credential, so the ledger's "who" is evidence, not a claim. `--ttl`
+  (seconds, or `30m`, `8h`, `7d`) issues one that stops working by itself,
+  for a job that should not keep access after it ends.
 
   ```bash
   sgian ctl identity issue --holder craig@laptop --scope write   # prints the token once

@@ -150,3 +150,9 @@ workspace.
    at in a running app.
 4. Decide, after real use, whether interrupt belongs here, and whether
    sending to one's own pane should be refused.
+
+Added 2026-12-28 (`docs/design/warp-lessons.md`): a keyboard an agent took
+and left idle lapses after `mcp_lease_idle_secs`; text sent to a terminal
+pane with an agent in it goes in as a paste with Enter after it; and
+`sgian_pane_read` replaces recognisable credentials before the text
+reaches the agent.

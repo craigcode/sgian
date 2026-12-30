@@ -375,6 +375,7 @@ fn project_notes_honour_client_credentials() {
         .request(DaemonRequest::IdentityIssue {
             holder: "phone".into(),
             scopes: vec![],
+            ttl_secs: None,
         })
         .expect("issue viewer");
     let mut viewer_conn =
@@ -404,6 +405,7 @@ fn project_notes_honour_client_credentials() {
         .request(DaemonRequest::IdentityIssue {
             holder: "kranz-run-7".into(),
             scopes: vec!["write".into()],
+            ttl_secs: None,
         })
         .expect("issue writer");
     let mut writer_conn =

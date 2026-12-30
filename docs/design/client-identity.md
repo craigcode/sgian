@@ -9,7 +9,9 @@ becomes attributed), `credential` on lease ledger records, a peer-uid check
 on the Unix socket, `identity: open | required`; native clients store the
 credential per workspace in the login Keychain / the Windows credential
 vault behind a Settings → Identity field (environment overrides). Not
-built, by decision: an `impersonate` scope. The text below is the proposal
+built, by decision: an `impersonate` scope. Added 2026-12-28: `identity
+issue --ttl` for a credential that expires by itself
+(`docs/design/warp-lessons.md`). The text below is the proposal
 as written.
 
 ## What is wrong today

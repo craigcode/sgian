@@ -225,6 +225,27 @@ its credential's holder when it has one. Config gains `mcp_pane_control`
 (`off`, `read` or `write`; unset is `read`), which `get_config` returns and
 `sgian mcp` reads before each pane tool: taking a keyboard and sending
 need `write`. The key is applied by `sgian mcp`, not by the daemon.
+
+Additions from `docs/design/warp-lessons.md`, all additive:
+
+- `agent_signal` takes `error` (the API error a `StopFailure` hook names)
+  and `background_tasks` (how many a `Stop` hook lists as running).
+  `StopFailure` is an idle reading. A failed or paused stop is carried in
+  the pane's `status` note (`AgentPaneInfo.status`, and `status` on
+  `agent_state`) with state `error` or `idle` and a `msg`, when no OSC
+  7501 record speaks for the pane. So `status` can now be present while
+  the screen or a hook, not the program, decides `attention`.
+- Config gains `mcp_lease_idle_secs` (unset 1800, 0 never). A lease whose
+  holder starts with `mcp:` and that has had no input for that long is
+  removed by the daemon: a `lease_state` event with transition `revoked`,
+  no holder, and a `note` saying why.
+- `identity_issue` takes `ttl_secs` (1 to 31536000). The record, and each
+  entry of `identity_list`, carries `expires_at_ms` when one was given.
+  An expired credential is refused exactly like a revoked one, and is
+  then marked revoked.
+- `sgian_pane_read` returns `redacted_secrets`, the number of credentials
+  it replaced in `text`. `sgian_pane_send` to a terminal pane returns
+  `agent` when it found one there and sent the text as a paste.
 An agent backend, wherever one is named (`agent_backend` on a profile, the
 backend of an agent pane's spec, a `reviewer`), may now be `antigravity`
 beside `claude`, `droid`, `codex` and `gemini`; a client that decodes the

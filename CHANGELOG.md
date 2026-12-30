@@ -7,6 +7,34 @@ follow SemVer once the first public tag exists.
 
 ### Added
 
+- A failed or paused agent turn is shown as one. With the `StopFailure`
+  hook installed beside `Stop` (see the README), a Claude Code turn that
+  ends in an API error shows "Turn failed: rate limit reached" on the
+  pane, and one that stops with background work still running shows
+  "Paused: 2 background tasks running", until the agent does something
+  else. Both are in the pane's ledger.
+- An interrupt takes effect on the badge in about two seconds. A hook's
+  "working" used to hold for twenty seconds after Ctrl-C or Escape,
+  because an interrupted turn fires no hook.
+- `sgian_pane_send` submits to terminal agents reliably. When the pane
+  has an agent in it, the text goes in as one paste and Enter follows
+  separately, so a multi-line prompt is sent and not left in the input
+  box. A plain shell gets exactly what it got before.
+- An agent's idle keyboard lease lapses. A keyboard taken through
+  `sgian mcp` and left without input for 30 minutes is taken back, with a
+  `lease.revoked` record by `daemon`. Set `mcp_lease_idle_secs` to change
+  the time, or to 0 for never. A person's lease is never timed out.
+- `sgian ctl identity issue --ttl 8h` issues a credential that stops
+  working by itself. `identity list` shows when each expires.
+- `sgian_pane_read` replaces credentials it can recognise (API keys,
+  tokens, private keys, JSON web tokens) with `[redacted: ...]` before an
+  agent sees the text, and returns how many. The pane itself is unchanged
+  for the person looking at it.
+- A dependency policy, `src-tauri/deny.toml`, checked in CI: every crate's
+  licence is on an allowlist and none comes from outside crates.io.
+- Design notes have a shape (`docs/design/README.md`): numbered
+  invariants and a table saying how each is checked and when it last
+  passed. `docs/design/warp-lessons.md` is the first.
 - Pane tools in `sgian mcp`, so an agent in another app can work with the
   panes of a workspace. `sgian_panes` lists them, `sgian_pane_read` reads
   a shell pane's screen or scrollback and an agent pane's conversation,
