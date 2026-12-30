@@ -70,6 +70,13 @@ jobs:
         run: |
           cargo install cargo-audit --version 0.22.2 --locked
           cargo audit --file src-tauri/Cargo.lock
+      # Licences and sources (src-tauri/deny.toml). Known vulnerabilities are
+      # the audit step's job above, so this does not check them twice.
+      - name: Rust dependency policy
+        working-directory: src-tauri
+        run: |
+          cargo install cargo-deny --version 0.21.0 --locked
+          cargo deny check licenses bans sources
       - name: Native macOS client (SwiftUI + daemon IPC)
         env:
           SGIAN_NATIVE_INTEGRATION: "1"

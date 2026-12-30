@@ -1,0 +1,45 @@
+# Dependency policy for the daemon. CI runs
+# `cargo deny check licenses bans sources`: every crate's licence is on the
+# list below and nothing comes from outside crates.io. Known vulnerabilities
+# are checked by `cargo audit` in the same job; the [advisories] table is
+# here for anyone who runs a full `cargo deny check`.
+
+[graph]
+all-features = true
+
+[advisories]
+# Each entry needs a reason. Remove it when the crate is updated.
+ignore = []
+
+[licenses]
+# Licences Sgian (MIT) can ship with. A new one is a decision, not a
+# formality: read it before adding it here.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "0BSD",
+    # File-level copyleft: changes to those files must be shared, linking is
+    # free. Tauri's HTML and CSS crates (cssparser, selectors) and option-ext.
+    "MPL-2.0",
+    # Public-domain dedication (notify).
+    "CC0-1.0",
+    # The Mozilla root certificate data (webpki-root-certs).
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+# The vendored portable-pty is a path dependency with no version.
+wildcards = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

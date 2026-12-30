@@ -395,6 +395,7 @@ fn loopback_tcp_listener_requires_client_token_and_serves_framed_ipc() {
         .request(DaemonRequest::IdentityIssue {
             holder: "remote-operator".to_string(),
             scopes: vec!["read".to_string(), "write".to_string(), "admin".to_string()],
+            ttl_secs: None,
         })
         .expect("issue client credential");
     let cred_id = issued["id"].as_str().unwrap().to_string();
@@ -553,6 +554,7 @@ fn ssh_tunnel_manager_attaches_to_remote_windows_loopback_daemon_and_reuses_tunn
         .request(DaemonRequest::IdentityIssue {
             holder: "laptop-op".to_string(),
             scopes: vec!["read".to_string(), "write".to_string()],
+            ttl_secs: None,
         })
         .expect("issue credential");
     let client_token = issued["token"].as_str().unwrap().to_string();
@@ -939,6 +941,7 @@ fn daemon_client_machine_reconnect_recovers_after_tunnel_drop() {
         .request(DaemonRequest::IdentityIssue {
             holder: "reconnect-op".to_string(),
             scopes: vec!["read".to_string(), "write".to_string()],
+            ttl_secs: None,
         })
         .expect("issue credential");
     let credential_val = issued["token"].as_str().unwrap().to_string();

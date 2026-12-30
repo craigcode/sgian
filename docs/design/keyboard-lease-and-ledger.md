@@ -115,7 +115,11 @@ characters. Notes: trimmed, 1 to 4,096 bytes.
 
 The lease is per pane, not per process: a pane whose shell exits keeps its
 lease until released, revoked, or the pane is closed. Closing a held pane
-ledgers `lease.revoked { why: "pane closed" }`. Leases persist in
+ledgers `lease.revoked { why: "pane closed" }`. A lease held by an MCP
+client (holder `mcp:…`) that has had no input for `mcp_lease_idle_secs`
+(unset 1800, 0 never) is taken back the same way: `lease.revoked { by:
+"daemon", why: "no input for N min" }`. A person's lease has no clock.
+Leases persist in
 `workspace.json` (additive `leases` map) so a daemon restart does not silently
 drop who was in control.
 

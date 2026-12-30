@@ -1437,6 +1437,7 @@ fn ssm_mock_mgs_end_to_end_multiplexing_auth_and_tunnel_reuse() {
         .request(DaemonRequest::IdentityIssue {
             holder: "ssm-operator".to_string(),
             scopes: vec!["read".to_string(), "write".to_string()],
+            ttl_secs: None,
         })
         .expect("issue credential");
     let cred_value = issued["token"].as_str().unwrap().to_string();
@@ -1608,6 +1609,7 @@ fn ssm_mock_mgs_websocket_blip_resumes_session_and_verifies_remote_ledger() {
         .request(DaemonRequest::IdentityIssue {
             holder: "ssm-resumer".to_string(),
             scopes: vec!["read".to_string(), "write".to_string()],
+            ttl_secs: None,
         })
         .expect("issue credential");
     let cred_value = issued["token"].as_str().unwrap().to_string();
@@ -1792,6 +1794,7 @@ fn ssm_mock_mgs_kms_encrypted_discovery_multiplexing_resume_and_tamper_refusal()
         .request(DaemonRequest::IdentityIssue {
             holder: "ssm-kms-operator".to_string(),
             scopes: vec!["read".to_string(), "write".to_string()],
+            ttl_secs: None,
         })
         .expect("issue credential");
     let cred_value = issued["token"].as_str().unwrap().to_string();

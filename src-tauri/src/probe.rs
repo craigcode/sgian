@@ -311,6 +311,16 @@ pub(crate) fn pane_for_pid(
 /// partial hook set (Notification only) cannot pin a stale badge for long.
 pub(crate) const HOOK_ATTENTION_TTL: Duration = Duration::from_secs(20);
 
+/// How long a hook's "working" survives an interrupt key with no further
+/// hook. An interrupted turn fires no hook at all, so without this the badge
+/// would say working until `HOOK_ATTENTION_TTL` ran out.
+pub(crate) const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
+
+/// Input that is nothing but an interrupt: Ctrl-C or a lone Escape.
+pub(crate) fn is_interrupt_key(data: &str) -> bool {
+    data == "\u{3}" || data == "\u{1b}"
+}
+
 /// Map a Claude Code hook onto pane attention. `event` is the payload's
 /// `hook_event_name`; `notification_type` the Notification kind. `None` =
 /// nothing to say (the hook is acknowledged and ignored).
@@ -330,7 +340,76 @@ pub(crate) fn attention_from_hook(
         "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "SubagentStart" => {
             Some(AgentAttention::Working)
         }
-        "Stop" | "SubagentStop" => Some(AgentAttention::Idle),
+        "Stop" | "StopFailure" | "SubagentStop" => Some(AgentAttention::Idle),
+        _ => None,
+    }
+}
+
+/// The API errors Claude Code names in a `StopFailure` hook, in words. An
+/// unknown name is shown as given, cleaned and clipped.
+fn stop_failure_reason(error: &str) -> String {
+    let known = match error {
+        "rate_limit" => "rate limit reached",
+        "overloaded" => "the service is overloaded",
+        "authentication_failed" => "sign-in failed",
+        "billing_error" => "billing problem",
+        "invalid_request" => "invalid request",
+        "model_not_found" => "model not found",
+        "server_error" => "server error",
+        "max_output_tokens" => "output limit reached",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return known.to_string();
+    }
+    let cleaned: String = error
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect::<String>()
+        .replace('_', " ");
+    cleaned.trim().to_string()
+}
+
+/// What a stop hook says beyond "the agent is at rest": the turn failed
+/// (`StopFailure`, with the API error's name), or it stopped with background
+/// work still running, which is a pause and not a finish (`Stop` with
+/// `background_tasks`). `None` for every other hook, which clears the note.
+pub(crate) fn stop_note_from_hook(
+    event: &str,
+    error: Option<&str>,
+    background_tasks: Option<u32>,
+) -> Option<AgentStatusNote> {
+    let note = |state: &str, msg: String| AgentStatusNote {
+        state: state.to_string(),
+        kind: None,
+        msg: Some(msg),
+        title: None,
+        progress: None,
+    };
+    match event.trim() {
+        "StopFailure" => {
+            let reason = error.map(stop_failure_reason).unwrap_or_default();
+            Some(note(
+                "error",
+                if reason.is_empty() {
+                    "Turn failed".to_string()
+                } else {
+                    format!("Turn failed: {reason}")
+                },
+            ))
+        }
+        "Stop" => match background_tasks {
+            Some(1) => Some(note(
+                "idle",
+                "Paused: 1 background task running".to_string(),
+            )),
+            Some(count) if count > 1 => Some(note(
+                "idle",
+                format!("Paused: {count} background tasks running"),
+            )),
+            _ => None,
+        },
         _ => None,
     }
 }
