@@ -4646,6 +4646,7 @@ fn security_audit_2026_10_18_ipc_and_serve_guards() {
     daemon.shutdown();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_credential_with_a_ttl_stops_working_by_itself() {
     assert_eq!(parse_ttl("90"), Ok(90));

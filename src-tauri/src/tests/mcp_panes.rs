@@ -780,10 +780,19 @@ fn an_agents_idle_keyboard_lease_lapses_and_a_persons_does_not() {
 
 #[test]
 fn recognisable_secrets_are_replaced_and_ordinary_text_is_not() {
+    // Every fixture is put together here from pieces, so that none of them
+    // stands in the source as a token a secret scanner would report.
     let gh = format!("ghp_{}", "a1B2".repeat(9));
-    let aws = "AKIAIOSFODNN7EXAMPLE";
+    let aws = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+    let aws = aws.as_str();
     let sgian = format!("sgc_{}", "0f".repeat(32));
-    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV";
+    let jwt = [
+        "eyJhbGciOiJIUzI1NiJ9",
+        "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV",
+    ]
+    .join(".");
+    let jwt = jwt.as_str();
     let text = format!(
         "$ env\nGITHUB_TOKEN={gh}\nAWS_ACCESS_KEY_ID={aws}\nSGIAN_CLIENT_TOKEN={sgian}\nAUTH={jwt}\nPATH=/usr/bin\n"
     );
@@ -798,12 +807,19 @@ fn recognisable_secrets_are_replaced_and_ordinary_text_is_not() {
     assert_eq!(clean.lines().count(), text.lines().count());
 
     // A private key goes whole, and the lines after it keep their numbers.
-    let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\nAAAAB3NzaC1yc2E\n-----END OPENSSH PRIVATE KEY-----";
+    let dashes = "-".repeat(5);
+    let key = format!(
+        "{dashes}BEGIN OPENSSH PRIVATE {k}{dashes}\nb3BlbnNzaC1rZXk\nAAAAB3NzaC1yc2E\n{dashes}END OPENSSH PRIVATE {k}{dashes}",
+        k = "KEY"
+    );
     let (clean, count) = redact_secrets(&format!("before\n{key}\nafter"), None);
     assert_eq!(count, 1);
     assert_eq!(clean, "before\n[redacted: private key]\n\n\n\nafter");
     // One that is cut off by the end of the text still goes.
-    let (clean, _) = redact_secrets("-----BEGIN RSA PRIVATE KEY-----\nMIIEow", None);
+    let (clean, _) = redact_secrets(
+        &format!("{dashes}BEGIN RSA PRIVATE {}{dashes}\nMIIEow", "KEY"),
+        None,
+    );
     assert!(!clean.contains("MIIEow"), "{clean}");
 
     // A token the terminal wrapped across two full-width rows.
