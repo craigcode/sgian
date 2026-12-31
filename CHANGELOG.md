@@ -211,6 +211,8 @@ Windows client does not show worktrees, diffs or checkpoints yet.
 - A failed or paused turn's note no longer disappears after a minute.
   Claude Code's reminder that it is still waiting was treated as the agent
   moving on.
+  A hook's reading and its note now reach clients in one `agent_state`
+  event, where the note used to follow in a second one.
 - An interrupted agent turn now leaves an "Interrupted" line in the
   conversation where it stopped, in the web, macOS and Windows clients.
   The turn footer only ever described the last turn, so the mark was lost

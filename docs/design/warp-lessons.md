@@ -118,6 +118,7 @@ replaced too.
 
 | # | Check | How | Verified |
 | --- | --- | --- | --- |
+| 1 | `a_hook_sends_its_attention_and_note_in_one_event` | test | 2026-12-31 |
 | 1 | `hook_signal_sets_the_owning_pane_badge_over_ipc` | test | 2026-12-28 |
 | 1 | A real Claude Code turn ending in an API error | manual | 2026-12-31: an expired sign-in showed "Turn failed: sign-in failed", ledgered, and still there after the one-minute reminder |
 | 2 | same test | test | 2026-12-28 |
@@ -146,9 +147,6 @@ replaced too.
 - The Enter delay for Claude Code (150 ms) worked once. The ones for
   Codex and others are guesses until a real agent is driven this way. If
   an agent drops the Enter, raise its delay in `enter_delay`.
-- When the reminder arrives, clients get one `agent_state` without the
-  note and then one with it. The note is right afterwards; a client that
-  redraws on every event may blink.
 - `StopFailure` is not in the hook list most people have installed; the
   README's example now includes it.
 - Redaction covers what an agent reads over MCP. The served web client,
