@@ -3772,15 +3772,14 @@ impl DaemonServer {
         } else {
             None
         };
-        self.router.apply_official_attention_with(
-            &pane_id,
-            "claude",
-            attention,
-            HOOK_ATTENTION_TTL,
-            "hook",
-        );
         // Every hook replaces what the last stop said: a failure or a pause
         // is shown until the agent does something else.
+        self.router.apply_hook_attention(
+            &pane_id,
+            attention,
+            HOOK_ATTENTION_TTL,
+            stop_note.clone().or(kept_note),
+        );
         if stop_note.is_some() {
             let _ = self.ledger_record(
                 &pane_id,
@@ -3792,7 +3791,6 @@ impl DaemonServer {
                 }),
             );
         }
-        self.router.set_hook_note(&pane_id, stop_note.or(kept_note));
         // An agent in a shell pane is about to start a turn: the same moment
         // a chat-style pane is checkpointed at. The hook waits on this reply,
         // so the capture is bounded. A read-only credential never gets here
