@@ -650,6 +650,31 @@ pub(crate) fn run_daemon_with_config_and_warnings(
         });
     }
 
+    // Take back keyboards that agents left idle (`mcp_lease_idle_secs`).
+    // Weak for the same reason as the probe thread above.
+    {
+        let lease_server = Arc::downgrade(&server);
+        thread::spawn(move || {
+            let mut next_round = Instant::now() + Duration::from_secs(5);
+            loop {
+                let Some(server) = lease_server.upgrade() else {
+                    return;
+                };
+                if server.shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                if Instant::now() >= next_round {
+                    let _guard = tracing::dispatcher::set_default(&server.log_dispatch);
+                    server.expire_idle_agent_leases();
+                    server.expire_credentials();
+                    next_round = Instant::now() + Duration::from_secs(5);
+                }
+                drop(server);
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+    }
+
     install_shutdown_signal_handlers();
     tracing::info!(
         workspace_key = %server.workspace_key,

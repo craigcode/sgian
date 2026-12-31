@@ -727,6 +727,11 @@ struct Config {
     /// `read`. See docs/design/mcp-pane-control.md.
     #[serde(default)]
     mcp_pane_control: Option<String>,
+    /// How long an agent may hold a keyboard it took through `sgian mcp`
+    /// without typing before the daemon takes it back. Unset = 1800 (30
+    /// minutes); 0 = never. People's leases are never timed out.
+    #[serde(default)]
+    mcp_lease_idle_secs: Option<u64>,
     /// (M4) The `kranz` CLI used to read a bound pane's mission state and to
     /// mirror hand-back notes into its inbox. Unset resolves `SGIAN_KRANZ_BIN`
     /// and then `kranz` on PATH.
@@ -875,6 +880,7 @@ impl Config {
             consult_timeout_ms: other.consult_timeout_ms.or(self.consult_timeout_ms),
             consult_max_running: other.consult_max_running.or(self.consult_max_running),
             mcp_pane_control: other.mcp_pane_control.or(self.mcp_pane_control),
+            mcp_lease_idle_secs: other.mcp_lease_idle_secs.or(self.mcp_lease_idle_secs),
             kranz_bin: other.kranz_bin.or(self.kranz_bin),
             worktree_dir: other.worktree_dir.or(self.worktree_dir),
             auto_checkpoint: other.auto_checkpoint.or(self.auto_checkpoint),
@@ -972,6 +978,14 @@ impl Config {
     }
 
     /// (M3b) The official agent probe cadence; `None` when disabled.
+    /// See `mcp_lease_idle_secs`. `None` = an agent's lease never lapses.
+    fn mcp_lease_idle(&self) -> Option<Duration> {
+        match self.mcp_lease_idle_secs.unwrap_or(1800) {
+            0 => None,
+            secs => Some(Duration::from_secs(secs)),
+        }
+    }
+
     fn agent_probe_interval(&self) -> Option<Duration> {
         match self.agent_probe_interval_ms.unwrap_or(2000) {
             0 => None,
@@ -1188,6 +1202,7 @@ impl Config {
             "consult_timeout_ms": self.consult_timeout_ms,
             "consult_max_running": self.consult_max_running,
             "mcp_pane_control": self.mcp_pane_control,
+            "mcp_lease_idle_secs": self.mcp_lease_idle_secs,
             "kranz_bin": self.kranz_bin,
             "worktree_dir": self.worktree_dir,
             "auto_checkpoint": self.auto_checkpoint,
@@ -1761,6 +1776,9 @@ enum DaemonRequest {
         holder: String,
         #[serde(default)]
         scopes: Vec<String>,
+        /// Seconds until the credential stops working by itself; additive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u64>,
     },
     IdentityList,
     IdentityRevoke {
@@ -1789,6 +1807,13 @@ enum DaemonRequest {
         message: Option<String>,
         #[serde(default)]
         session_id: Option<String>,
+        /// The API error a `StopFailure` hook names; additive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// How many background tasks a `Stop` hook lists as still running;
+        /// additive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background_tasks: Option<u32>,
     },
     ResizePaneTerminal {
         pane_id: String,
@@ -2848,6 +2873,16 @@ mod consult;
 use consult::*;
 mod mcp;
 mod mcp_install;
+mod submit;
+use submit::*;
+mod secret_scan;
+use secret_scan::*;
+/// The free text a hook payload carries, as `handle_agent_signal` takes it.
+struct HookText<'a> {
+    message: Option<&'a str>,
+    session_id: Option<&'a str>,
+}
+
 struct DaemonServer {
     registry: Mutex<PaneRegistry>,
     terminals: Mutex<TerminalStore>,
@@ -3696,10 +3731,14 @@ impl DaemonServer {
         pid: u32,
         event: &str,
         notification_type: Option<&str>,
-        message: Option<&str>,
-        session_id: Option<&str>,
+        said: HookText<'_>,
+        stop_note: Option<AgentStatusNote>,
         caller_holder: Option<&str>,
     ) -> Value {
+        let HookText {
+            message,
+            session_id,
+        } = said;
         let Some(attention) = attention_from_hook(event, notification_type) else {
             return json!({ "mapped": false, "reason": format!("hook event '{event}' carries no attention") });
         };
@@ -3732,6 +3771,20 @@ impl DaemonServer {
             HOOK_ATTENTION_TTL,
             "hook",
         );
+        // Every hook replaces what the last stop said: a failure or a pause
+        // is shown until the agent does something else.
+        if stop_note.is_some() {
+            let _ = self.ledger_record(
+                &pane_id,
+                "hook.received",
+                json!({
+                    "event": event.chars().take(64).collect::<String>(),
+                    "status": stop_note,
+                    "attention": attention,
+                }),
+            );
+        }
+        self.router.set_hook_note(&pane_id, stop_note);
         // An agent in a shell pane is about to start a turn: the same moment
         // a chat-style pane is checkpointed at. The hook waits on this reply,
         // so the capture is bounded. A read-only credential never gets here
@@ -5339,9 +5392,11 @@ impl DaemonServer {
                 note,
                 generation,
             } => self.handle_release_lease(&pane_id, &holder, &note, generation, None),
-            DaemonRequest::IdentityIssue { holder, scopes } => {
-                self.handle_identity_issue(&holder, &scopes)
-            }
+            DaemonRequest::IdentityIssue {
+                holder,
+                scopes,
+                ttl_secs,
+            } => self.handle_identity_issue(&holder, &scopes, ttl_secs),
             DaemonRequest::IdentityList => self.handle_identity_list(),
             DaemonRequest::IdentityRevoke { id } => self.handle_identity_revoke(&id),
             DaemonRequest::Whoami => {
@@ -5530,12 +5585,17 @@ impl DaemonServer {
                 notification_type,
                 message,
                 session_id,
+                error,
+                background_tasks,
             } => Ok(self.handle_agent_signal(
                 pid,
                 &event,
                 notification_type.as_deref(),
-                message.as_deref(),
-                session_id.as_deref(),
+                HookText {
+                    message: message.as_deref(),
+                    session_id: session_id.as_deref(),
+                },
+                stop_note_from_hook(&event, error.as_deref(), background_tasks),
                 None,
             )),
             DaemonRequest::ProjectLedger { name, limit } => {
@@ -6420,6 +6480,9 @@ impl DaemonServer {
             self.check_lease_write(pane_id, holder, generation)?;
             self.lock_terminals()?.write_to_pane(pane_id, data)?;
             self.note_lease_write(pane_id, data.len());
+            if is_interrupt_key(data) {
+                self.router.note_interrupt_key(pane_id);
+            }
             Ok(())
         }
     }
@@ -6454,7 +6517,92 @@ impl DaemonServer {
             .record(pane_id, kind, payload, true)
     }
 
+    /// Take back every keyboard an agent took through `sgian mcp` and then
+    /// left untouched for `mcp_lease_idle_secs`: an agent that forgot to
+    /// release, or whose session ended, must not hold a pane for good. The
+    /// clock restarts on each write and each prompt sent to the pane. Each
+    /// lapse is a `lease.revoked` record by `daemon`. Runs on a timer and
+    /// before every lease read, so nobody sees a lease that has lapsed.
+    pub(crate) fn expire_idle_agent_leases(&self) {
+        let Some(idle) = self
+            .config
+            .read()
+            .ok()
+            .and_then(|config| config.mcp_lease_idle())
+        else {
+            return;
+        };
+        let now = now_millis();
+        let idle_ms = idle.as_millis().min(u64::MAX as u128) as u64;
+        let lapsed: Vec<(String, HeldLease)> = {
+            let Ok(mut leases) = self.lock_leases() else {
+                return;
+            };
+            let panes: Vec<String> = leases
+                .iter()
+                .filter(|(_, held)| {
+                    held.holder.starts_with(mcp::MCP_HOLDER_PREFIX)
+                        && now.saturating_sub(held.last_input_ms.unwrap_or(0).max(held.since_ms))
+                            >= idle_ms
+                })
+                .map(|(pane_id, _)| pane_id.clone())
+                .collect();
+            panes
+                .into_iter()
+                .filter_map(|pane_id| leases.remove(&pane_id).map(|held| (pane_id, held)))
+                .collect()
+        };
+        if lapsed.is_empty() {
+            return;
+        }
+        let minutes = idle.as_secs().div_ceil(60);
+        for (pane_id, held) in &lapsed {
+            let why = format!("no input for {minutes} min");
+            let _ = self.ledger_record(
+                pane_id,
+                "lease.revoked",
+                json!({
+                    "holder": held.holder,
+                    "by": "daemon",
+                    "why": why,
+                    "held_ms": now.saturating_sub(held.since_ms),
+                    "writes": held.writes,
+                    "bytes_typed": held.bytes_typed,
+                    "refused_writes": held.refused_writes,
+                }),
+            );
+            tracing::info!(
+                workspace_key = %self.workspace_key,
+                pane_id = %pane_id,
+                event = "lease_lapsed",
+                holder = %held.holder,
+                "idle agent keyboard lease taken back"
+            );
+            self.router.broadcast(&DaemonEvent::LeaseState {
+                pane_id: pane_id.clone(),
+                transition: LeaseTransition::Revoked,
+                holder: None,
+                since_ms: None,
+                note: Some(why),
+                why: None,
+            });
+        }
+        let _ = self.persist();
+    }
+
+    /// Restart a held pane's idle clock without counting a write: a prompt
+    /// sent to an agent pane is the holder at work.
+    fn touch_lease(&self, pane_id: &str) {
+        if let Ok(mut leases) = self.lock_leases() {
+            if let Some(held) = leases.get_mut(pane_id) {
+                held.last_input_ms = Some(now_millis());
+                self.dirty.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
     fn lease_info(&self, pane_id: &str) -> Result<LeaseInfo, String> {
+        self.expire_idle_agent_leases();
         let policy = self.lease_policy();
         let leases = self.lock_leases()?;
         Ok(LeaseInfo::from_lease(
@@ -6467,6 +6615,7 @@ impl DaemonServer {
 
     /// Lease info for every HELD pane (the bootstrap snapshot's `leases` map).
     fn lease_infos(&self) -> HashMap<String, LeaseInfo> {
+        self.expire_idle_agent_leases();
         let policy = self.lease_policy();
         let now = now_millis();
         match self.lock_leases() {
@@ -6502,6 +6651,7 @@ impl DaemonServer {
         holder: Option<&str>,
         generation: Option<u64>,
     ) -> Result<(), String> {
+        self.expire_idle_agent_leases();
         let policy = self.lease_policy();
         let mut leases = self.lock_leases()?;
         let verdict = can_write(policy, leases.get(pane_id), holder)
@@ -6540,6 +6690,7 @@ impl DaemonServer {
         credential: Option<&str>,
     ) -> Result<Value, String> {
         self.ensure_pane_exists(pane_id)?;
+        self.expire_idle_agent_leases();
         let holder = validate_holder(holder)?;
         let why = match why {
             Some(reason) => Some(validate_bounded_text(reason, "why", LEASE_WHY_MAX_BYTES)?),
@@ -6654,6 +6805,7 @@ impl DaemonServer {
         credential: Option<&str>,
     ) -> Result<Value, String> {
         self.ensure_pane_exists(pane_id)?;
+        self.expire_idle_agent_leases();
         let holder = validate_holder(holder)?;
         let note = validate_bounded_text(note, "hand-back note", LEASE_NOTE_MAX_BYTES)?;
         let now = now_millis();
@@ -7072,7 +7224,7 @@ impl DaemonServer {
         if !clients
             .clients
             .iter()
-            .any(|record| record.id == id && record.revoked_at_ms.is_none())
+            .any(|record| record.id == id && record.is_active(now_millis()))
         {
             return Err(("client credential revoked".into(), stream));
         }
@@ -7089,7 +7241,7 @@ impl DaemonServer {
             clients
                 .clients
                 .iter()
-                .any(|record| record.id == id && record.revoked_at_ms.is_none())
+                .any(|record| record.id == id && record.is_active(now_millis()))
         })
     }
 
@@ -7102,7 +7254,7 @@ impl DaemonServer {
         let mut found = None;
         let mut persist = false;
         for record in clients.clients.iter_mut() {
-            if record.revoked_at_ms.is_none() && constant_time_eq(&record.token_hash, &hash) {
+            if record.is_active(now_millis()) && constant_time_eq(&record.token_hash, &hash) {
                 // A status line reports every turn; rewrite the file at most
                 // once a minute per credential.
                 if now.saturating_sub(record.last_seen_ms) >= 60_000 {
@@ -7122,8 +7274,21 @@ impl DaemonServer {
         found
     }
 
-    fn handle_identity_issue(&self, holder: &str, scopes: &[String]) -> Result<Value, String> {
+    fn handle_identity_issue(
+        &self,
+        holder: &str,
+        scopes: &[String],
+        ttl_secs: Option<u64>,
+    ) -> Result<Value, String> {
         let holder = validate_holder(holder)?;
+        if let Some(ttl) = ttl_secs {
+            if ttl == 0 || ttl > CLIENT_TTL_MAX_SECS {
+                return Err(format!(
+                    "ttl must be between 1 second and {} days",
+                    CLIENT_TTL_MAX_SECS / 86_400
+                ));
+            }
+        }
         let mut parsed: Vec<ClientScope> = Vec::new();
         for raw in scopes {
             for part in raw.split(',') {
@@ -7155,6 +7320,8 @@ impl DaemonServer {
             created_at_ms: now_millis(),
             last_seen_ms: 0,
             revoked_at_ms: None,
+            expires_at_ms: ttl_secs
+                .map(|ttl| now_millis().saturating_add(ttl.saturating_mul(1000))),
         };
         let snapshot = {
             let mut clients = self
@@ -7164,7 +7331,7 @@ impl DaemonServer {
             let active = clients
                 .clients
                 .iter()
-                .filter(|c| c.revoked_at_ms.is_none())
+                .filter(|c| c.is_active(now_millis()))
                 .count();
             if active >= MAX_CLIENT_RECORDS {
                 return Err(format!(
@@ -7202,6 +7369,32 @@ impl DaemonServer {
             .iter()
             .map(ClientRecord::public)
             .collect::<Vec<_>>()))
+    }
+
+    /// Revoke every credential that has passed its expiry, which also ends
+    /// the event streams it opened. A request on an expired credential is
+    /// refused the moment it expires (`ClientRecord::is_active`); this is
+    /// what cuts a stream that is only listening. Runs on the lease timer.
+    pub(crate) fn expire_credentials(&self) {
+        let now = now_millis();
+        let expired: Vec<String> = self
+            .clients
+            .lock()
+            .map(|clients| {
+                clients
+                    .clients
+                    .iter()
+                    .filter(|record| {
+                        record.revoked_at_ms.is_none()
+                            && record.expires_at_ms.is_some_and(|at| at <= now)
+                    })
+                    .map(|record| record.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in expired {
+            let _ = self.handle_identity_revoke(&id);
+        }
     }
 
     fn handle_identity_revoke(&self, id: &str) -> Result<Value, String> {
@@ -7323,12 +7516,17 @@ impl DaemonServer {
                 notification_type,
                 message,
                 session_id,
+                error,
+                background_tasks,
             } => Ok(self.handle_agent_signal(
                 pid,
                 &event,
                 notification_type.as_deref(),
-                message.as_deref(),
-                session_id.as_deref(),
+                HookText {
+                    message: message.as_deref(),
+                    session_id: session_id.as_deref(),
+                },
+                stop_note_from_hook(&event, error.as_deref(), background_tasks),
                 identity.credential.as_ref().and(identity.holder.as_deref()),
             )),
             DaemonRequest::TakeLease {
@@ -7853,6 +8051,7 @@ impl DaemonServer {
         message_id: Option<&str>,
     ) -> Result<Value, String> {
         self.ensure_agent_pane(pane_id)?;
+        self.touch_lease(pane_id);
         if text.trim().is_empty() {
             return Err("agent message cannot be empty".to_string());
         }

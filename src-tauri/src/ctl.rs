@@ -381,6 +381,12 @@ pub(crate) struct HookPayload {
     pub(crate) message: Option<String>,
     #[serde(default)]
     pub(crate) session_id: Option<String>,
+    /// `StopFailure`: the API error's name.
+    #[serde(default)]
+    pub(crate) error: Option<Value>,
+    /// `Stop`: the background work still running. Only its count is sent.
+    #[serde(default)]
+    pub(crate) background_tasks: Option<Value>,
 }
 
 /// Build the daemon request for a hook: flags win over the payload, the pid
@@ -405,6 +411,16 @@ pub(crate) fn hook_request(
             .or_else(|| payload.notification_type.clone()),
         message: payload.message.clone(),
         session_id: payload.session_id.clone(),
+        error: payload
+            .error
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(|error| error.chars().take(80).collect()),
+        background_tasks: payload
+            .background_tasks
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(|tasks| tasks.len().min(u32::MAX as usize) as u32),
     })
 }
 
@@ -491,9 +507,28 @@ pub(crate) struct IdentityArgs {
     pub(crate) holder: Option<String>,
     pub(crate) scopes: Vec<String>,
     pub(crate) id: Option<String>,
+    pub(crate) ttl_secs: Option<u64>,
 }
 
-/// `identity [list] | issue --holder H [--scope read,write,admin] | revoke ID`.
+/// `--ttl`: a whole number of seconds, or one with `s`, `m`, `h` or `d`.
+pub(crate) fn parse_ttl(raw: &str) -> Result<u64, String> {
+    let raw = raw.trim();
+    let (digits, unit) = match raw.char_indices().last() {
+        Some((at, 's')) => (&raw[..at], 1),
+        Some((at, 'm')) => (&raw[..at], 60),
+        Some((at, 'h')) => (&raw[..at], 3_600),
+        Some((at, 'd')) => (&raw[..at], 86_400),
+        _ => (raw, 1),
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|count| count.checked_mul(unit))
+        .filter(|secs| *secs > 0)
+        .ok_or_else(|| format!("invalid --ttl '{raw}': use a number of seconds, or 30m, 8h, 7d"))
+}
+
+/// `identity [list] | issue --holder H [--scope read,write,admin] [--ttl T] | revoke ID`.
 pub(crate) fn parse_identity_args(args: &[String]) -> Result<IdentityArgs, String> {
     let verb = match args.first().map(String::as_str) {
         None | Some("list") => IdentityVerb::List,
@@ -506,6 +541,7 @@ pub(crate) fn parse_identity_args(args: &[String]) -> Result<IdentityArgs, Strin
         holder: None,
         scopes: Vec::new(),
         id: None,
+        ttl_secs: None,
     };
     let mut positionals: Vec<String> = Vec::new();
     let mut index = if args.is_empty() { 0 } else { 1 };
@@ -525,6 +561,13 @@ pub(crate) fn parse_identity_args(args: &[String]) -> Result<IdentityArgs, Strin
                         .cloned()
                         .ok_or_else(|| "--scope requires a list".to_string())?,
                 );
+                index += 1;
+            }
+            "--ttl" => {
+                parsed.ttl_secs = Some(parse_ttl(
+                    args.get(index + 1)
+                        .ok_or_else(|| "--ttl requires a duration".to_string())?,
+                )?);
                 index += 1;
             }
             other if other.starts_with('-') && other.len() > 1 => {
@@ -589,10 +632,17 @@ pub(crate) fn control_identity(
                     record["id"].as_str().unwrap_or("-"),
                     record["holder"].as_str().unwrap_or("-"),
                     scopes_text(record),
-                    if record["revoked_at_ms"].is_null() {
-                        "active"
+                    if !record["revoked_at_ms"].is_null() {
+                        "revoked".to_string()
                     } else {
-                        "revoked"
+                        match record["expires_at_ms"].as_u64() {
+                            Some(at) if at <= now_millis() => "expired".to_string(),
+                            Some(at) => format!(
+                                "active, expires in {} min",
+                                (at - now_millis()).div_ceil(60_000)
+                            ),
+                            None => "active".to_string(),
+                        }
                     }
                 )
                 .map_err(|error| format!("failed to write stdout: {error}"))?;
@@ -603,6 +653,7 @@ pub(crate) fn control_identity(
             let record: Value = client.request(DaemonRequest::IdentityIssue {
                 holder: parsed.holder.unwrap_or_default(),
                 scopes: parsed.scopes,
+                ttl_secs: parsed.ttl_secs,
             })?;
             if json_output {
                 return write_json_stdout(&record);
@@ -6383,14 +6434,17 @@ Commands (PANE is a pane id or title; defaults to the active pane):
                                   credential (SGIAN_CLIENT_TOKEN) or the
                                   workspace token. Never binds beyond loopback.
   identity [list]               Issued client credentials (id, holder, scopes)
-  identity issue --holder NAME [--scope read,write,admin]
+  identity issue --holder NAME [--scope read,write,admin] [--ttl T]
                                 Issue a per-client credential; the token is
                                   printed once. The client exports it as
                                   SGIAN_CLIENT_TOKEN (or names a file in
                                   SGIAN_CLIENT_TOKEN_FILE); its holder is then
                                   fixed to NAME and --as anything else is refused.
                                   Default scope: read. Config `identity: required`
-                                  makes every write need a credential.
+                                  makes every write need a credential. --ttl T
+                                  (seconds, or 30m, 8h, 7d) makes it stop working
+                                  by itself: for a job that should not keep
+                                  access after it ends.
   identity revoke <ID>          Revoke a credential (its connections are cut at
                                   their next request)
   whoami                        This connection's credential, holder, scopes

@@ -448,6 +448,7 @@ fn consultation_needs_write_scope_and_binds_the_asker_to_the_credential() {
             .request(DaemonRequest::IdentityIssue {
                 holder: holder.to_string(),
                 scopes,
+                ttl_secs: None,
             })
             .expect("issue");
         issued["token"].as_str().unwrap().to_string()

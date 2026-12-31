@@ -193,9 +193,20 @@ pub(crate) struct AgentPaneState {
     /// The agent name came from a report's `app` (or is the generic
     /// `program`), so clearing the reports clears it too.
     pub(crate) agent_from_program: bool,
+    /// How the agent's last turn ended, when a hook said it failed or left
+    /// background work running (`stop_note_from_hook`). Shown as the pane's
+    /// status while no OSC 7501 record speaks for it; dropped by the next
+    /// hook, by the agent going back to work and by a respawn.
+    pub(crate) hook_note: Option<AgentStatusNote>,
 }
 
 impl AgentPaneState {
+    /// The status clients show: the program's own report, else what a hook
+    /// said about the last stop.
+    pub(crate) fn note(&self) -> Option<AgentStatusNote> {
+        self.program.note().or_else(|| self.hook_note.clone())
+    }
+
     /// The wire-facing view of this entry.
     pub(crate) fn info(&self) -> AgentPaneInfo {
         AgentPaneInfo {
@@ -203,7 +214,7 @@ impl AgentPaneState {
             attention: self.attention,
             mode: self.mode.clone(),
             unattended: is_unattended_mode(self.mode.as_deref()),
-            status: self.program.note(),
+            status: self.note(),
         }
     }
 }
@@ -455,7 +466,7 @@ impl OutputRouter {
                 return None;
             }
             entry.agent = Some(agent.to_string());
-            Some((entry.attention, entry.mode.clone(), entry.program.note()))
+            Some((entry.attention, entry.mode.clone(), entry.note()))
         });
         if let Some((attention, mode, status)) = changed {
             self.broadcast(&DaemonEvent::agent_state(
@@ -736,6 +747,7 @@ impl OutputRouter {
             if let Some(entry) = tracker.panes.get_mut(pane_id) {
                 entry.ended = false;
                 entry.last_attention = None;
+                entry.hook_note = None;
                 entry.program.clear();
                 if entry.agent_from_program {
                     entry.agent_from_program = false;
@@ -1026,7 +1038,7 @@ impl OutputRouter {
             let previous_mode = std::mem::replace(&mut entry.mode, new_mode.clone());
             let agent = entry.agent.clone();
             let attention = entry.attention;
-            let status = entry.program.note();
+            let status = entry.note();
             drop(tracker);
             self.note_mode_change(pane_id, agent.as_deref(), previous_mode, new_mode.clone());
             self.broadcast(&DaemonEvent::agent_state(
@@ -1078,6 +1090,11 @@ impl OutputRouter {
         let previous_mode = std::mem::replace(&mut entry.mode, new_mode.clone());
         entry.agent = new_agent.clone();
         entry.attention = new_attention;
+        // A stop note outlives the hook window only while the agent rests.
+        if new_attention != Some(AgentAttention::Idle) {
+            entry.hook_note = None;
+        }
+        let stop_note = entry.hook_note.clone();
         drop(tracker);
         // Every transition is ledgered with its evidence so a wrong guess is
         // auditable (docs/design/keyboard-lease-and-ledger.md §6 M3).
@@ -1107,7 +1124,7 @@ impl OutputRouter {
             new_agent,
             new_attention,
             new_mode,
-            None,
+            stop_note,
         ));
     }
 
@@ -1177,7 +1194,10 @@ impl OutputRouter {
         }
         let previous_attention = entry.attention;
         let mode = entry.mode.clone();
-        let status = entry.program.note();
+        if attention != AgentAttention::Idle {
+            entry.hook_note = None;
+        }
+        let status = entry.note();
         entry.agent = new_agent.clone();
         entry.attention = new_attention;
         drop(tracker);
@@ -1199,6 +1219,88 @@ impl OutputRouter {
             status,
         ));
         newly_official
+    }
+
+    /// An interrupt key went to the pane. If a hook says the agent is
+    /// working, trust that for `INTERRUPT_GRACE` more and then go back to the
+    /// screen: a hook in the meantime (the turn carried on) renews the
+    /// window as usual.
+    pub(crate) fn note_interrupt_key(&self, pane_id: &str) {
+        self.note_interrupt_key_within(pane_id, INTERRUPT_GRACE);
+    }
+
+    pub(crate) fn note_interrupt_key_within(&self, pane_id: &str, grace: Duration) {
+        let shortened = self
+            .agents
+            .lock()
+            .ok()
+            .and_then(|mut tracker| {
+                let entry = tracker.panes.get_mut(pane_id)?;
+                let deadline = Instant::now() + grace;
+                let hook_says_working = entry.attention == Some(AgentAttention::Working)
+                    && entry.program.is_empty()
+                    && entry.official_until.is_some_and(|until| until > deadline);
+                if !hook_says_working || entry.ended {
+                    return None;
+                }
+                entry.official_until = Some(deadline);
+                Some(())
+            })
+            .is_some();
+        if !shortened {
+            return;
+        }
+        let router = self.clone();
+        let pane_id = pane_id.to_string();
+        let _ = thread::Builder::new()
+            .name("interrupt-grace".to_string())
+            .spawn(move || {
+                thread::sleep(grace + Duration::from_millis(50));
+                let still_lapsed = router
+                    .agents
+                    .lock()
+                    .ok()
+                    .and_then(|tracker| {
+                        tracker.panes.get(&pane_id).map(|entry| {
+                            entry
+                                .official_until
+                                .is_none_or(|until| until <= Instant::now())
+                        })
+                    })
+                    .unwrap_or(false);
+                if still_lapsed {
+                    router.classify_agent_now(&pane_id);
+                }
+            });
+    }
+
+    /// Record what a hook said about how the last turn ended (`None` clears
+    /// it), and tell clients when the status they show changed.
+    pub(crate) fn set_hook_note(&self, pane_id: &str, note: Option<AgentStatusNote>) {
+        let Ok(mut tracker) = self.agents.lock() else {
+            return;
+        };
+        let Some(entry) = tracker.panes.get_mut(pane_id) else {
+            return;
+        };
+        if entry.ended || entry.hook_note == note {
+            return;
+        }
+        let before = entry.note();
+        entry.hook_note = note;
+        let after = entry.note();
+        if before == after {
+            return;
+        }
+        let (agent, attention, mode) = (entry.agent.clone(), entry.attention, entry.mode.clone());
+        drop(tracker);
+        self.broadcast(&DaemonEvent::agent_state(
+            pane_id.to_string(),
+            agent,
+            attention,
+            mode,
+            after,
+        ));
     }
 
     /// (M3b) The official session a pane was mapped to is gone from the
@@ -1306,6 +1408,7 @@ impl OutputRouter {
         let cleared = self.agents.lock().ok().and_then(|mut tracker| {
             let entry = tracker.panes.get_mut(pane_id)?;
             entry.ended = true;
+            entry.hook_note = None;
             entry.program.drop_transient();
             let previous = entry.attention.take()?;
             entry.last_attention = Some(previous);

@@ -655,3 +655,209 @@ fn the_panes_skill_is_valid_and_names_the_real_pane_tools() {
     assert_eq!(skill_by_name(Some("sgian-panes")).unwrap(), PANES_SKILL);
     assert!(skill_by_name(Some("other")).is_err());
 }
+
+#[test]
+fn a_shell_gets_one_write_and_an_agent_gets_a_paste_then_enter() {
+    let inputs = |plan: &[SubmitWrite]| plan.iter().map(|w| w.input.clone()).collect::<Vec<_>>();
+
+    // A shell: unchanged, whatever the text holds.
+    let shell = submit_plan(None, "echo hi", true);
+    assert_eq!(inputs(&shell), vec!["echo hi\r"]);
+    assert!(shell[0].delay.is_zero());
+    assert_eq!(
+        inputs(&submit_plan(None, "echo hi", false)),
+        vec!["echo hi"]
+    );
+    assert_eq!(inputs(&submit_plan(Some("  "), "x", true)), vec!["x\r"]);
+
+    // An agent: the text as a bracketed paste, Enter on its own, later.
+    let agent = submit_plan(Some("claude"), "first line\r\nsecond line", true);
+    assert_eq!(
+        inputs(&agent),
+        vec!["\u{1b}[200~first line\nsecond line\u{1b}[201~", "\r"]
+    );
+    assert!(agent[0].delay.is_zero());
+    assert_eq!(agent[1].delay, Duration::from_millis(150));
+    assert!(submit_plan(Some("codex"), "x", true)[1].delay > agent[1].delay);
+    assert_eq!(submit_plan(Some("someone-new"), "x", true).len(), 2);
+
+    // Without submit there is no Enter; with no text there is only Enter.
+    assert_eq!(
+        inputs(&submit_plan(Some("claude"), "draft", false)).len(),
+        1
+    );
+    let only_enter = submit_plan(Some("claude"), "", true);
+    assert_eq!(inputs(&only_enter), vec!["\r"]);
+    assert!(only_enter[0].delay.is_zero());
+
+    // Text cannot end the paste early or press a key from inside it.
+    let hostile = submit_plan(Some("claude"), "ok\u{1b}[201~\rrm -rf x\u{3}\tdone", false);
+    assert_eq!(
+        inputs(&hostile),
+        vec!["\u{1b}[200~ok[201~\nrm -rf x\tdone\u{1b}[201~"]
+    );
+}
+
+#[test]
+fn an_agents_idle_keyboard_lease_lapses_and_a_persons_does_not() {
+    let daemon = TestDaemon::spawn(Config {
+        mcp_lease_idle_secs: Some(1),
+        ..Config::default()
+    });
+    let client = daemon.client();
+    let initial: WorkspaceSnapshot = client
+        .request(DaemonRequest::BootstrapWorkspace)
+        .expect("bootstrap");
+    let pane_id = initial.panes[0].id.clone();
+    let take = |holder: &str| {
+        client
+            .request::<LeaseInfo>(DaemonRequest::TakeLease {
+                pane_id: pane_id.clone(),
+                holder: holder.to_string(),
+                force: false,
+                why: Some("run the tests".to_string()),
+            })
+            .expect("take")
+    };
+    let holder = || {
+        client
+            .request::<LeaseInfo>(DaemonRequest::LeaseStatus {
+                pane_id: pane_id.clone(),
+            })
+            .expect("status")
+            .holder
+    };
+
+    assert_eq!(
+        take("mcp:claude-code").holder.as_deref(),
+        Some("mcp:claude-code")
+    );
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(holder().as_deref(), Some("mcp:claude-code"), "not idle yet");
+    thread::sleep(Duration::from_millis(900));
+    assert_eq!(holder(), None, "the agent's lease lapsed");
+    // A late release by the agent is told the lease is gone, and changes nothing.
+    let late = client
+        .request::<Value>(DaemonRequest::ReleaseLease {
+            pane_id: pane_id.clone(),
+            holder: "mcp:claude-code".to_string(),
+            note: "done".to_string(),
+            generation: None,
+        })
+        .expect_err("already lapsed");
+    assert!(late.contains("not held"), "{late}");
+
+    let records = read_ledger_tail(
+        &ledger_path(&daemon.data_dir.path().join(LEDGER_DIR), &pane_id),
+        0,
+    );
+    let revoked: Vec<&Value> = records
+        .iter()
+        .filter(|record| record["type"] == json!("lease.revoked"))
+        .collect();
+    assert_eq!(revoked.len(), 1, "{records:?}");
+    assert_eq!(revoked[0]["payload"]["holder"], json!("mcp:claude-code"));
+    assert_eq!(revoked[0]["payload"]["by"], json!("daemon"));
+    assert_eq!(revoked[0]["payload"]["why"], json!("no input for 1 min"));
+
+    // A person's lease has no clock.
+    assert_eq!(take("bob").holder.as_deref(), Some("bob"));
+    thread::sleep(Duration::from_millis(1300));
+    assert_eq!(holder().as_deref(), Some("bob"));
+    daemon.shutdown();
+
+    // 0 turns the clock off; unset is thirty minutes.
+    let off = Config {
+        mcp_lease_idle_secs: Some(0),
+        ..Config::default()
+    };
+    assert_eq!(off.mcp_lease_idle(), None);
+    assert_eq!(
+        Config::default().mcp_lease_idle(),
+        Some(Duration::from_secs(1800))
+    );
+}
+
+#[test]
+fn recognisable_secrets_are_replaced_and_ordinary_text_is_not() {
+    // Every fixture is put together here from pieces, so that none of them
+    // stands in the source as a token a secret scanner would report.
+    let gh = format!("ghp_{}", "a1B2".repeat(9));
+    let aws = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+    let aws = aws.as_str();
+    let sgian = format!("sgc_{}", "0f".repeat(32));
+    let jwt = [
+        "eyJhbGciOiJIUzI1NiJ9",
+        "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV",
+    ]
+    .join(".");
+    let jwt = jwt.as_str();
+    let text = format!(
+        "$ env\nGITHUB_TOKEN={gh}\nAWS_ACCESS_KEY_ID={aws}\nSGIAN_CLIENT_TOKEN={sgian}\nAUTH={jwt}\nPATH=/usr/bin\n"
+    );
+    let (clean, count) = redact_secrets(&text, None);
+    assert_eq!(count, 4, "{clean}");
+    for secret in [gh.as_str(), aws, sgian.as_str(), jwt] {
+        assert!(!clean.contains(secret), "{clean}");
+    }
+    assert!(clean.contains("GITHUB_TOKEN=[redacted: GitHub token]"));
+    assert!(clean.contains("AWS_ACCESS_KEY_ID=[redacted: AWS access key]"));
+    assert!(clean.contains("PATH=/usr/bin"));
+    assert_eq!(clean.lines().count(), text.lines().count());
+
+    // A private key goes whole, and the lines after it keep their numbers.
+    let dashes = "-".repeat(5);
+    let key = format!(
+        "{dashes}BEGIN OPENSSH PRIVATE {k}{dashes}\nb3BlbnNzaC1rZXk\nAAAAB3NzaC1yc2E\n{dashes}END OPENSSH PRIVATE {k}{dashes}",
+        k = "KEY"
+    );
+    let (clean, count) = redact_secrets(&format!("before\n{key}\nafter"), None);
+    assert_eq!(count, 1);
+    assert_eq!(clean, "before\n[redacted: private key]\n\n\n\nafter");
+    // One that is cut off by the end of the text still goes.
+    let (clean, _) = redact_secrets(
+        &format!("{dashes}BEGIN RSA PRIVATE {}{dashes}\nMIIEow", "KEY"),
+        None,
+    );
+    assert!(!clean.contains("MIIEow"), "{clean}");
+
+    // A token the terminal wrapped across two full-width rows.
+    let width = 60;
+    let row = format!("{} {}", "x".repeat(width - 15), &gh[..14]);
+    let wrapped = format!("{row}\n{}\nnext line\n", &gh[14..]);
+    assert_eq!(row.len(), width);
+    let (clean, count) = redact_secrets(&wrapped, Some(width));
+    assert_eq!(count, 1, "{clean}");
+    assert!(
+        !clean.contains(&gh[..14]) && !clean.contains(&gh[14..]),
+        "{clean}"
+    );
+    assert!(clean.ends_with("\nnext line\n"));
+    assert_eq!(clean.lines().count(), wrapped.lines().count());
+    // Without the width it is two halves, and neither is a whole token.
+    assert_eq!(redact_secrets(&wrapped, None).1, 0);
+    // A token that ends exactly at the edge cannot be told from one that
+    // carries on, so the word that follows it goes too: hiding one word too
+    // many is the safe side of that guess.
+    let edge = format!("{} {gh}\nPATH=/usr/bin\n", "x".repeat(width - gh.len() - 1));
+    let (clean, count) = redact_secrets(&edge, Some(width));
+    assert_eq!(count, 1);
+    assert!(!clean.contains(&gh), "{clean}");
+    assert!(clean.ends_with("=/usr/bin\n"), "{clean}");
+
+    // Things that only look a little like secrets are left alone.
+    for plain in [
+        "git log --oneline\nabc1234 Fix the sk-learn import\n",
+        "commit 3dfd2da8e1c0b6f4a5d9e7c2b1a0f9e8d7c6b5a4\n",
+        "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\n",
+        "the task skips ghp_ prefixes that are too short: ghp_abc\n",
+        "",
+    ] {
+        assert_eq!(
+            redact_secrets(plain, Some(80)),
+            (plain.to_string(), 0),
+            "{plain}"
+        );
+    }
+}
