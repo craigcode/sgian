@@ -8157,6 +8157,15 @@ impl DaemonServer {
                 }
                 prepared.arm_killer(&killer_slot)
             };
+            // An interrupt that arrived while the process was starting found
+            // nothing to stop: stop it now.
+            if shared.lock().is_ok_and(|shared| shared.interrupted) {
+                if let Ok(mut guard) = killer_slot.lock() {
+                    if let Some(killer) = guard.take() {
+                        killer.kill();
+                    }
+                }
+            }
             {
                 let mut events_guard = match events.lock() {
                     Ok(guard) => guard,
@@ -8517,10 +8526,13 @@ impl DaemonServer {
                 .ok_or_else(|| format!("agent session not found: {pane_id}"))?
         };
         if backend.adapter().per_turn_process {
+            // The turn ends when its process has gone, and the reader says
+            // so. Ending it here would let a waiting prompt start beside a
+            // process that is still stopping, whose end would then free the
+            // pane a second time and drop the new process's killer.
             if let Ok(mut guard) = shared.lock() {
                 if guard.turn_running {
                     guard.interrupted = true;
-                    guard.turn_running = false;
                 }
             }
             if let Ok(mut guard) = killer_slot.lock() {
