@@ -3764,6 +3764,14 @@ impl DaemonServer {
                 }
             }
         }
+        // Claude Code's reminder that it is still waiting, a minute after
+        // any stop, is not the agent doing something else: what the stop
+        // said stays.
+        let kept_note = if is_idle_reminder(event, notification_type) {
+            self.router.hook_note(&pane_id)
+        } else {
+            None
+        };
         self.router.apply_official_attention_with(
             &pane_id,
             "claude",
@@ -3784,7 +3792,7 @@ impl DaemonServer {
                 }),
             );
         }
-        self.router.set_hook_note(&pane_id, stop_note);
+        self.router.set_hook_note(&pane_id, stop_note.or(kept_note));
         // An agent in a shell pane is about to start a turn: the same moment
         // a chat-style pane is checkpointed at. The hook waits on this reply,
         // so the capture is bounded. A read-only credential never gets here

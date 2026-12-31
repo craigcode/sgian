@@ -1274,6 +1274,12 @@ impl OutputRouter {
             });
     }
 
+    /// What a hook last said about how a turn ended, if it still stands.
+    pub(crate) fn hook_note(&self, pane_id: &str) -> Option<AgentStatusNote> {
+        let tracker = self.agents.lock().ok()?;
+        tracker.panes.get(pane_id)?.hook_note.clone()
+    }
+
     /// Record what a hook said about how the last turn ended (`None` clears
     /// it), and tell clients when the status they show changed.
     pub(crate) fn set_hook_note(&self, pane_id: &str, note: Option<AgentStatusNote>) {
