@@ -14,6 +14,11 @@ printf 'argv %s\n' "$*" >> "$LOG"
 if [ "$1" = "exec" ]; then
   prompt="$(cat)"
   printf 'exec-prompt %s\n' "$prompt" >> "$LOG"
+  case "$prompt" in *SLOWEXIT*)
+    # A CLI that takes a moment to stop when told to.
+    trap 'sleep 0.6; printf "exec-gone\n" >> "$LOG"; exit 143' TERM
+    ;;
+  esac
   case "$prompt" in *HOLD*)
     # Stay in the turn until the test lets go (or 30 s pass).
     tries=0
@@ -864,6 +869,55 @@ fn the_prompt_queue_is_bounded_and_goes_with_the_pane() {
         })
         .expect("restart");
     assert!(queued(&client, &pane.id).is_empty());
+    daemon.shutdown();
+}
+
+/// The interrupted process can take a moment to go. Until it has, the pane
+/// is still in that turn: the next prompt must wait for it, and the old
+/// process's end must not free the pane a second time.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_turn_ends_before_the_next_queued_prompt_starts() {
+    let fake = FakeCodex::install("broken");
+    let (daemon, _cwd) = fake.daemon();
+    let client = daemon.client();
+    let pane = codex_pane(&client);
+
+    send(&client, &pane.id, "HOLD SLOWEXIT first");
+    for index in 0..3 {
+        send_reply(&client, &pane.id, &format!("HOLD waiting {index}")).expect("queue");
+    }
+    client
+        .request::<CommandOk>(DaemonRequest::InterruptAgent {
+            pane_id: pane.id.clone(),
+        })
+        .expect("interrupt");
+    wait_for(|| fake.log().contains("exec-prompt HOLD waiting 0"));
+    assert_eq!(queued(&client, &pane.id).len(), 2);
+    let log = fake.log();
+    let gone = log.find("exec-gone").expect("the first process had gone");
+    let next = log
+        .find("exec-prompt HOLD waiting 0")
+        .expect("next started");
+    assert!(gone < next, "the next prompt started early: {log}");
+
+    // One prompt left the queue, not two, and the turn that is running
+    // can still be interrupted.
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(queued(&client, &pane.id).len(), 2);
+    let events = pane_events(&client, &pane.id);
+    let ends: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["kind"] == "turn_complete")
+        .collect();
+    assert_eq!(ends.len(), 1, "{events:?}");
+    assert_eq!(ends[0]["subtype"], json!("interrupted"));
+    client
+        .request::<CommandOk>(DaemonRequest::InterruptAgent {
+            pane_id: pane.id.clone(),
+        })
+        .expect("interrupt the second turn");
+    wait_for(|| queued(&client, &pane.id).len() == 1);
     daemon.shutdown();
 }
 

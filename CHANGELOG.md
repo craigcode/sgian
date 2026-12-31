@@ -204,6 +204,10 @@ Windows client does not show worktrees, diffs or checkpoints yet.
 
 ### Fixes
 
+- Interrupting a Codex, Gemini or Antigravity pane that runs one process a
+  turn no longer lets the next waiting prompt start while the stopped
+  process is still shutting down. Two prompts could run at once in the
+  pane, and the second could not be interrupted.
 - A failed or paused turn's note no longer disappears after a minute.
   Claude Code's reminder that it is still waiting was treated as the agent
   moving on.
