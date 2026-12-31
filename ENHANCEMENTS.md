@@ -462,6 +462,15 @@ steer when the provider supports it mid-turn, queue otherwise.
 - Open: making the app-server and ACP the defaults once they have had
   real use.
 
+**From Warp (2026-12-28).** Warp's client is open source under AGPL-3.0,
+so ideas only. Built, in `docs/design/warp-lessons.md`: a failed or
+paused stop shown on the pane, a two-second grace after an interrupt key,
+pastes with a separate Enter for terminal agents, an idle lapse for
+agents' keyboard leases, credentials that expire, a dependency policy in
+CI, numbered invariants in design notes, and credentials replaced in what
+an agent reads over MCP. Not built: single-request credentials, and a
+record per shell command.
+
 **Phase 4: `sgian mcp`.** An MCP server exposing pane control under the
 existing identity scopes and ledger, with an installer per agent and app.
 This is what lets an agent inside the Claude, Codex or Antigravity desktop
