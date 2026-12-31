@@ -1868,6 +1868,18 @@ fn hook_signal_sets_the_owning_pane_badge_over_ipc() {
         Some("Paused: 2 background tasks running")
     );
     assert_eq!(stop("Stop", None, Some(0)), None, "a plain stop clears it");
+    // The reminder Claude Code sends a minute after any stop leaves the note.
+    stop("StopFailure", Some("authentication_failed"), None).expect("sign-in note");
+    signal(shell_pid, "Notification", Some("idle_prompt"));
+    let snapshot: WorkspaceSnapshot = client
+        .request(DaemonRequest::BootstrapWorkspace)
+        .expect("bootstrap after reminder");
+    let info = snapshot.agent_states.get(&pane_id).expect("agent state");
+    assert_eq!(info.attention, Some(AgentAttention::NeedsInput));
+    assert_eq!(
+        info.status.as_ref().and_then(|note| note.msg.as_deref()),
+        Some("Turn failed: sign-in failed")
+    );
     stop("StopFailure", Some("some_new_error"), None).expect("unknown error");
     assert_eq!(stop("PreToolUse", None, None), None, "work clears it");
 
@@ -1894,7 +1906,7 @@ fn hook_signal_sets_the_owning_pane_badge_over_ipc() {
         .filter(|record| record["type"] == json!("hook.received"))
         .collect();
     // A plain Stop is not ledgered; a failed or paused one is, with its note.
-    assert_eq!(hooks.len(), 4, "{records:?}");
+    assert_eq!(hooks.len(), 6, "{records:?}");
     assert_eq!(
         hooks[1]["payload"]["status"]["msg"],
         json!("Turn failed: rate limit reached")
@@ -1912,7 +1924,7 @@ fn hook_signal_sets_the_owning_pane_badge_over_ipc() {
         .filter(|record| record["type"] == json!("attention.changed"))
         .filter_map(|record| record["payload"]["evidence"].as_str())
         .collect();
-    assert_eq!(evidence, vec!["hook", "hook", "hook"]);
+    assert_eq!(evidence, vec!["hook"; 5]);
     daemon.shutdown();
 }
 

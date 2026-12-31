@@ -1,7 +1,7 @@
 # What Sgian took from Warp
 
-Status: built 2026-12-28. Not looked at in a running app, and not checked
-with a real agent, except where the table says so.
+Status: built 2026-12-28. Checked in part with a real Claude Code pane on
+2026-12-31 (see the table). Not looked at in a running app.
 
 ## Problem
 
@@ -67,7 +67,10 @@ status note with state `error` and a `Stop` with running tasks into one
 with state `idle`, and the router keeps it per pane (`hook_note`) as the
 status to show when the program in the pane has not reported one over OSC
 7501. The next hook replaces it; a move away from idle and a respawn drop
-it. A failed or paused stop is ledgered as `hook.received`. Chat-style
+it. One hook is the exception: Claude Code sends an `idle_prompt`
+Notification a minute after any stop, to say it is still waiting. That is
+not the agent doing something else, so the note stays. The check with a
+real agent found this: without it a failed turn's note lasted a minute. A failed or paused stop is ledgered as `hook.received`. Chat-style
 agent panes are not involved: their turn's end already carries its
 subtype in the conversation.
 
@@ -116,15 +119,15 @@ replaced too.
 | # | Check | How | Verified |
 | --- | --- | --- | --- |
 | 1 | `hook_signal_sets_the_owning_pane_badge_over_ipc` | test | 2026-12-28 |
-| 1 | A real Claude Code turn ending in an API error | manual | no: not provoked |
+| 1 | A real Claude Code turn ending in an API error | manual | 2026-12-31: an expired sign-in showed "Turn failed: sign-in failed", ledgered, and still there after the one-minute reminder |
 | 2 | same test | test | 2026-12-28 |
 | 2 | A real turn stopping with a background task | manual | no |
 | 3 | `hooks_map_onto_attention_and_panes` (the task list is reduced to a count) | test | 2026-12-28 |
 | 4 | `an_interrupt_key_cuts_a_hooks_working_short` | test | 2026-12-28 |
-| 4 | Pressing Escape in a real Claude Code pane with hooks installed | manual | no |
+| 4 | Pressing Escape in a real Claude Code pane with hooks installed | manual | no: needs a turn that runs, and the sign-in on the test machine had expired |
 | 5 | same test | test | 2026-12-28 |
 | 6 | `a_shell_gets_one_write_and_an_agent_gets_a_paste_then_enter` | test | 2026-12-28 |
-| 6 | A real agent submitting a multi-line prompt sent this way | manual | no |
+| 6 | A real agent submitting a multi-line prompt sent this way | manual | 2026-12-31: Claude Code 2.1.281 took a three-line prompt as one message and submitted it. Codex and Antigravity not tried |
 | 7 | same test; the in-process send test still passes | test | 2026-12-28 |
 | 8 | same test | test | 2026-12-28 |
 | 9 | `an_agents_idle_keyboard_lease_lapses_and_a_persons_does_not` | test | 2026-12-28 |
@@ -140,8 +143,12 @@ replaced too.
 
 ## Open
 
-- The per-agent Enter delays are guesses until a real agent is driven
-  this way. If an agent drops the Enter, raise its delay in `enter_delay`.
+- The Enter delay for Claude Code (150 ms) worked once. The ones for
+  Codex and others are guesses until a real agent is driven this way. If
+  an agent drops the Enter, raise its delay in `enter_delay`.
+- When the reminder arrives, clients get one `agent_state` without the
+  note and then one with it. The note is right afterwards; a client that
+  redraws on every event may blink.
 - `StopFailure` is not in the hook list most people have installed; the
   README's example now includes it.
 - Redaction covers what an agent reads over MCP. The served web client,
