@@ -384,18 +384,8 @@ fn write_destination_token(
     }
     // A leftover predictable .tmp file could itself be a link or have broad
     // permissions. Create a fresh private file and check it before any write.
-    let mut temp = tempfile::NamedTempFile::new_in(&dir)
-        .map_err(|error| format!("failed to create machine token: {error}"))?;
-    #[cfg(windows)]
-    windows_transport::check_new_token_file(temp.as_file())?;
-    writeln!(temp, "{token}")
-        .and_then(|_| temp.as_file().sync_all())
+    write_private_atomic(&final_path, format!("{token}\n").as_bytes())
         .map_err(|error| format!("failed to write machine token: {error}"))?;
-    temp.persist(&final_path)
-        .map_err(|error| format!("failed to replace machine token: {error}"))?;
-    if let Ok(directory) = File::open(&dir) {
-        let _ = directory.sync_all();
-    }
     Ok(final_path)
 }
 

@@ -2272,9 +2272,7 @@ pub(crate) fn run_ssm_plugin_capture_from_args(args: &[String]) -> Result<(), St
 
     let encoded = serde_json::to_vec(&creds)
         .map_err(|e| format!("failed to serialize captured SSM credentials: {e}"))?;
-    let temp = capture_path.with_extension("cap.tmp");
-    write_file_atomic(&temp, &capture_path, &encoded, false)?;
-    Ok(())
+    write_private_atomic(&capture_path, &encoded)
 }
 
 pub(crate) fn resolve_aws_bin() -> String {

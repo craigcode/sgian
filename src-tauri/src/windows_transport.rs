@@ -101,13 +101,58 @@ fn current_user_sid_string() -> Option<String> {
     }
 }
 
-/// Refuse to write a secret when a custom data directory broadly shares
-/// newly created files through its inherited ACL.
-pub(super) fn check_new_token_file(file: &std::fs::File) -> Result<(), String> {
-    let meta = file
-        .metadata()
-        .map_err(|error| format!("failed to inspect new token file: {error}"))?;
-    check_token_file(file, &meta)
+/// Create a new private file even when the process's default owner is the
+/// Administrators group or the parent directory grants inherited access.
+pub(super) fn create_private_file(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+
+    let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if name.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    name.push(0);
+    let sid =
+        current_user_sid_string().ok_or_else(|| io::Error::other("cannot determine file owner"))?;
+    // O: sets the owner explicitly. D:P blocks inheritance. FA grants file
+    // access solely to that user, from the very first open.
+    let sd = descriptor_from_sddl(&format!("O:{sid}D:P(A;;FA;;;{sid})"));
+    if sd.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    // SAFETY: name is terminated and attributes owns a live descriptor
+    // throughout CreateFileW. Sharing deletion permits atomic persistence.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &attributes,
+            CREATE_NEW,
+            FILE_FLAG_OPEN_REPARSE_POINT | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            std::ptr::null_mut(),
+        )
+    };
+    // LocalFree can change the last error. Preserve AlreadyExists for the
+    // daemon's concurrent creator and tempfile's collision retry.
+    let error = (handle == INVALID_HANDLE_VALUE).then(io::Error::last_os_error);
+    free_security_descriptor(sd);
+    if let Some(error) = error {
+        return Err(error);
+    }
+    // SAFETY: a successful CREATE_NEW transfers one owned handle to File.
+    let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    check_token_file(&file, &file.metadata()?).map_err(io::Error::other)?;
+    Ok(file)
 }
 
 /// Check the handle opened with FILE_FLAG_OPEN_REPARSE_POINT. SYSTEM and
@@ -198,11 +243,6 @@ pub(super) fn check_token_file(
 /// Returns NULL on any failure; callers MUST then fail CLOSED (refuse to
 /// create/listen on the pipe) rather than fall back to default-ACL security.
 fn build_owner_security_descriptor() -> windows_sys::Win32::Security::PSECURITY_DESCRIPTOR {
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows_sys::Win32::Security::PSECURITY_DESCRIPTOR;
-
     let sid = match current_user_sid_string() {
         Some(sid) => sid,
         None => return std::ptr::null_mut(),
@@ -210,8 +250,16 @@ fn build_owner_security_descriptor() -> windows_sys::Win32::Security::PSECURITY_
     // D:P            -> protected DACL (ignore inheritable ACEs)
     // (A;;GA;;;<sid>)-> allow GENERIC_ALL to the owner SID only
     // S:(ML;;NW;;;ME)-> mandatory label: medium integrity, no-write-up
-    let sddl = format!("D:P(A;;GA;;;{sid})S:(ML;;NW;;;ME)");
-    let wide_sddl = wide(&sddl);
+    descriptor_from_sddl(&format!("D:P(A;;GA;;;{sid})S:(ML;;NW;;;ME)"))
+}
+
+fn descriptor_from_sddl(sddl: &str) -> windows_sys::Win32::Security::PSECURITY_DESCRIPTOR {
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::PSECURITY_DESCRIPTOR;
+
+    let wide_sddl = wide(sddl);
     let mut psd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     let ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -228,7 +276,7 @@ fn build_owner_security_descriptor() -> windows_sys::Win32::Security::PSECURITY_
     }
 }
 
-/// Free a security descriptor produced by `build_owner_security_descriptor`.
+/// Free a security descriptor produced by `descriptor_from_sddl`.
 fn free_security_descriptor(sd: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR) {
     if !sd.is_null() {
         unsafe {
@@ -1025,6 +1073,71 @@ impl Drop for WindowsNamedPipeListener {
 mod windows_pipe_tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn managed_tokens_are_user_owned_with_a_protected_single_user_dacl() {
+        use std::os::windows::io::AsRawHandle;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{
+            EqualSid, GetAce, GetSecurityDescriptorControl, ACCESS_ALLOWED_ACE,
+            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+        };
+        let assert_private = |path: &Path| {
+            let file = std::fs::File::open(path).unwrap();
+            check_token_file(&file, &file.metadata().unwrap()).unwrap();
+            let mut descriptor = null_mut();
+            let mut owner = null_mut();
+            let mut acl = null_mut();
+            let mut ace = null_mut();
+            let mut control = 0;
+            let mut revision = 0;
+            // SAFETY: the file remains open, and the owner, ACL and ACE
+            // pointers are borrowed from the descriptor until it is freed.
+            let private = unsafe {
+                GetSecurityInfo(
+                    file.as_raw_handle(),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    &mut owner,
+                    null_mut(),
+                    &mut acl,
+                    null_mut(),
+                    &mut descriptor,
+                ) == 0
+                    && GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0
+                    && control & SE_DACL_PROTECTED != 0
+                    && !owner.is_null()
+                    && !acl.is_null()
+                    && (*acl).AceCount == 1
+                    && GetAce(acl, 0, &mut ace) != 0
+                    && (*ace.cast::<ACCESS_ALLOWED_ACE>()).Header.AceType == 0
+                    && EqualSid(
+                        owner,
+                        std::ptr::addr_of_mut!((*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast(),
+                    ) != 0
+            };
+            free_security_descriptor(descriptor);
+            assert!(private, "expected one protected grant to the user");
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::TOKEN_FILE);
+        let token = crate::load_or_create_token(dir.path()).unwrap();
+        assert_private(&path);
+        assert_eq!(
+            create_private_file(&path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(crate::load_or_create_token(dir.path()).unwrap() == token);
+
+        let saved = dir.path().join("machine.token");
+        for data in ["first", "replacement"] {
+            crate::write_private_atomic(&saved, data.as_bytes()).unwrap();
+            assert_private(&saved);
+            assert_eq!(crate::read_token(&saved).unwrap().as_deref(), Some(data));
+        }
+    }
 
     #[test]
     fn cancellation_race_preserves_completed_bytes_and_real_io_errors() {

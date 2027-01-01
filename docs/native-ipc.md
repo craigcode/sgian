@@ -69,7 +69,10 @@ A supplied `SGIAN_CLIENT_TOKEN` takes precedence over
 `SGIAN_CLIENT_TOKEN_FILE`. An invalid explicit override stops the connection.
 Token files must be regular files owned by the current user. Symlinks
 and Windows reparse points are refused. Use mode `0600` on Unix. Windows
-allows the user, SYSTEM and Administrators. The file limit is 4,098 bytes
+allows the user, SYSTEM and Administrators. Sgian creates new Windows token
+files with the current user as owner and a protected access list granting
+only that user access. It does not change ownership of existing files.
+The file limit is 4,098 bytes
 including line endings. Its first line must contain a nonempty UTF-8
 credential of at most 4,096 bytes.
 

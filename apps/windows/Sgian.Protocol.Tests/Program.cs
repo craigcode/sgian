@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using Sgian.Protocol;
@@ -538,13 +540,32 @@ static void CredentialRecovery()
     Throws<DaemonProtocolException>(() => TokenFile.ResolveOverride("", null));
     Throws<DaemonProtocolException>(() => TokenFile.ResolveOverride(null, Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))));
     if (!OperatingSystem.IsWindows()) return;
-    var path = Path.GetTempFileName();
+
+    // An elevated runner can default to a group owner. Construct the
+    // expected private file explicitly, independent of the temp folder ACL.
+    using var identity = WindowsIdentity.GetCurrent();
+    var owner = identity.User ?? throw new Exception("Missing Windows user SID");
+    var security = new FileSecurity();
+    security.SetOwner(owner);
+    security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+    security.AddAccessRule(new FileSystemAccessRule(owner, FileSystemRights.FullControl, AccessControlType.Allow));
+    var path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+    var file = new FileInfo(path);
+    file.Create(FileMode.CreateNew, FileSystemRights.Write, FileShare.None, 4096,
+        FileOptions.None, security).Dispose();
     try
     {
         Throws<DaemonProtocolException>(() => TokenFile.Read(path));
         File.WriteAllText(path, "reader\r\n");
         Equal("reader", TokenFile.Read(path));
         File.WriteAllText(path, new string('x', 4099));
+        Throws<DaemonProtocolException>(() => TokenFile.Read(path));
+
+        // The same valid bytes must be refused once another group can read.
+        File.WriteAllText(path, "reader\r\n");
+        var guests = new SecurityIdentifier(WellKnownSidType.BuiltinGuestsSid, null);
+        security.AddAccessRule(new FileSystemAccessRule(guests, FileSystemRights.Read, AccessControlType.Allow));
+        file.SetAccessControl(security);
         Throws<DaemonProtocolException>(() => TokenFile.Read(path));
     }
     finally { File.Delete(path); }

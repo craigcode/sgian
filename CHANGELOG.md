@@ -204,6 +204,9 @@ Windows client does not show worktrees, diffs or checkpoints yet.
 
 ### Fixes
 
+- On Windows, create new daemon and machine tokens with the current user
+  as owner even when running elevated. Recognize short Windows paths such
+  as `RUNNER~1` when launching a provider.
 - Require TLS on SSM data channels and keep negotiated protection across
   reconnects. Refuse repeated handshakes and damaged messages. Check the
   local tunnel peer on supported Unix platforms. A failed write stops the

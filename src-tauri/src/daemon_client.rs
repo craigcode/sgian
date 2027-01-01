@@ -599,12 +599,15 @@ pub(crate) fn load_or_create_token(data_dir: &Path) -> Result<String, String> {
     }
 
     let token = create_token()?;
-    let mut file = match OpenOptions::new()
+    #[cfg(windows)]
+    let created = windows_transport::create_private_file(&token_path);
+    #[cfg(not(windows))]
+    let created = OpenOptions::new()
         .write(true)
         .create_new(true)
         .private_mode()
-        .open(&token_path)
-    {
+        .open(&token_path);
+    let mut file = match created {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             // Recheck the winner's open descriptor, never chmod a path
@@ -615,8 +618,6 @@ pub(crate) fn load_or_create_token(data_dir: &Path) -> Result<String, String> {
         Err(error) => return Err(format!("failed to create daemon token: {error}")),
     };
 
-    #[cfg(windows)]
-    windows_transport::check_new_token_file(&file)?;
     file.write_all(token.as_bytes())
         .and_then(|_| file.write_all(b"\n"))
         .map_err(|error| format!("failed to write daemon token: {error}"))?;
@@ -713,7 +714,11 @@ pub(crate) fn save_clients_file(path: &Path, file: &ClientsFile) -> Result<(), S
 /// Each writer owns a unique, private file from creation through replacement.
 pub(crate) fn write_private_atomic(path: &Path, encoded: &[u8]) -> Result<(), String> {
     let dir = path.parent().ok_or("missing output directory")?;
-    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|error| {
+    #[cfg(windows)]
+    let created = tempfile::Builder::new().make_in(dir, windows_transport::create_private_file);
+    #[cfg(not(windows))]
+    let created = tempfile::NamedTempFile::new_in(dir);
+    let mut temp = created.map_err(|error| {
         format!(
             "failed to create temporary file for {}: {error}",
             path.display()
