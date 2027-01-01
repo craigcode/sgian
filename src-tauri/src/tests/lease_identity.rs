@@ -1868,6 +1868,18 @@ fn hook_signal_sets_the_owning_pane_badge_over_ipc() {
         Some("Paused: 2 background tasks running")
     );
     assert_eq!(stop("Stop", None, Some(0)), None, "a plain stop clears it");
+    // The reminder Claude Code sends a minute after any stop leaves the note.
+    stop("StopFailure", Some("authentication_failed"), None).expect("sign-in note");
+    signal(shell_pid, "Notification", Some("idle_prompt"));
+    let snapshot: WorkspaceSnapshot = client
+        .request(DaemonRequest::BootstrapWorkspace)
+        .expect("bootstrap after reminder");
+    let info = snapshot.agent_states.get(&pane_id).expect("agent state");
+    assert_eq!(info.attention, Some(AgentAttention::NeedsInput));
+    assert_eq!(
+        info.status.as_ref().and_then(|note| note.msg.as_deref()),
+        Some("Turn failed: sign-in failed")
+    );
     stop("StopFailure", Some("some_new_error"), None).expect("unknown error");
     assert_eq!(stop("PreToolUse", None, None), None, "work clears it");
 
@@ -1894,7 +1906,7 @@ fn hook_signal_sets_the_owning_pane_badge_over_ipc() {
         .filter(|record| record["type"] == json!("hook.received"))
         .collect();
     // A plain Stop is not ledgered; a failed or paused one is, with its note.
-    assert_eq!(hooks.len(), 4, "{records:?}");
+    assert_eq!(hooks.len(), 6, "{records:?}");
     assert_eq!(
         hooks[1]["payload"]["status"]["msg"],
         json!("Turn failed: rate limit reached")
@@ -1912,8 +1924,88 @@ fn hook_signal_sets_the_owning_pane_badge_over_ipc() {
         .filter(|record| record["type"] == json!("attention.changed"))
         .filter_map(|record| record["payload"]["evidence"].as_str())
         .collect();
-    assert_eq!(evidence, vec!["hook", "hook", "hook"]);
+    assert_eq!(evidence, vec!["hook"; 5]);
     daemon.shutdown();
+}
+
+/// A hook's reading and its stop note reach clients in one `agent_state`:
+/// never the new attention with the last note gone, then the note again.
+#[test]
+fn a_hook_sends_its_attention_and_note_in_one_event() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = OutputRouter::new(dir.path().join("scrollback"));
+    let (client_stream, server_stream) = test_transport_pair().expect("transport pair");
+    router
+        .add_subscriber(server_stream, 1)
+        .expect("subscribe within the cap");
+    client_stream
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .expect("set read timeout");
+    let mut reader = BufReader::new(client_stream);
+    let mut next = || -> Option<DaemonEvent> {
+        let mut line = String::new();
+        reader.read_line(&mut line).ok()?;
+        serde_json::from_str(&line).ok()
+    };
+    let failed = AgentStatusNote {
+        state: "error".to_string(),
+        kind: None,
+        msg: Some("Turn failed: sign-in failed".to_string()),
+        title: None,
+        progress: None,
+    };
+    let ttl = Duration::from_secs(20);
+    let state = |attention, status: Option<AgentStatusNote>| DaemonEvent::AgentState {
+        pane_id: "pane-1".to_string(),
+        agent: Some("claude".to_string()),
+        attention: Some(attention),
+        mode: None,
+        unattended: false,
+        status,
+    };
+
+    router.apply_hook_attention("pane-1", AgentAttention::Working, ttl, None);
+    assert_eq!(next(), Some(state(AgentAttention::Working, None)));
+
+    // The failed stop: idle and the note together.
+    router.apply_hook_attention("pane-1", AgentAttention::Idle, ttl, Some(failed.clone()));
+    assert_eq!(
+        next(),
+        Some(state(AgentAttention::Idle, Some(failed.clone())))
+    );
+
+    // The waiting reminder keeps the note: one event, with it.
+    router.apply_hook_attention(
+        "pane-1",
+        AgentAttention::NeedsInput,
+        ttl,
+        Some(failed.clone()),
+    );
+    assert_eq!(
+        next(),
+        Some(state(AgentAttention::NeedsInput, Some(failed.clone())))
+    );
+
+    // The same reading and note again says nothing.
+    router.apply_hook_attention(
+        "pane-1",
+        AgentAttention::NeedsInput,
+        ttl,
+        Some(failed.clone()),
+    );
+    assert_eq!(next(), None, "nothing changed");
+
+    // A note that goes while the reading stays is still told.
+    router.apply_hook_attention("pane-1", AgentAttention::NeedsInput, ttl, None);
+    assert_eq!(next(), Some(state(AgentAttention::NeedsInput, None)));
+
+    // A reading from elsewhere still clears a stop note when the agent
+    // moves on.
+    router.apply_hook_attention("pane-1", AgentAttention::Idle, ttl, Some(failed));
+    assert!(next().is_some());
+    router.apply_official_attention("pane-1", "claude", AgentAttention::Working, ttl);
+    assert_eq!(next(), Some(state(AgentAttention::Working, None)));
+    assert_eq!(next(), None, "one event each");
 }
 
 #[test]

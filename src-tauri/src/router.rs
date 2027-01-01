@@ -1175,6 +1175,33 @@ impl OutputRouter {
         ttl: Duration,
         evidence: &'static str,
     ) -> bool {
+        self.apply_official(pane_id, agent, attention, ttl, evidence, None)
+    }
+
+    /// A hook's reading and what it said about how the turn ended (`None`
+    /// clears it), applied together so clients get one `agent_state` with
+    /// both, never the new attention with the old note or without one.
+    pub(crate) fn apply_hook_attention(
+        &self,
+        pane_id: &str,
+        attention: AgentAttention,
+        ttl: Duration,
+        note: Option<AgentStatusNote>,
+    ) -> bool {
+        self.apply_official(pane_id, "claude", attention, ttl, "hook", Some(note))
+    }
+
+    /// `hook_note` is `Some` when the caller decides the stop note; left
+    /// `None`, a reading other than idle clears it.
+    fn apply_official(
+        &self,
+        pane_id: &str,
+        agent: &str,
+        attention: AgentAttention,
+        ttl: Duration,
+        evidence: &'static str,
+        hook_note: Option<Option<AgentStatusNote>>,
+    ) -> bool {
         let Ok(mut tracker) = self.agents.lock() else {
             return false;
         };
@@ -1189,28 +1216,34 @@ impl OutputRouter {
         entry.official_until = Some(Instant::now() + ttl);
         let new_agent = Some(agent.to_string());
         let new_attention = Some(attention);
-        if entry.agent == new_agent && entry.attention == new_attention {
+        let reading_changed = entry.agent != new_agent || entry.attention != new_attention;
+        let status_before = entry.note();
+        match hook_note {
+            Some(note) => entry.hook_note = note,
+            None if reading_changed && attention != AgentAttention::Idle => entry.hook_note = None,
+            None => {}
+        }
+        let status = entry.note();
+        if !reading_changed && status == status_before {
             return newly_official;
         }
         let previous_attention = entry.attention;
         let mode = entry.mode.clone();
-        if attention != AgentAttention::Idle {
-            entry.hook_note = None;
-        }
-        let status = entry.note();
         entry.agent = new_agent.clone();
         entry.attention = new_attention;
         drop(tracker);
-        self.ledger_note(
-            pane_id,
-            "attention.changed",
-            json!({
-                "agent": new_agent,
-                "from": previous_attention,
-                "to": new_attention,
-                "evidence": evidence,
-            }),
-        );
+        if reading_changed {
+            self.ledger_note(
+                pane_id,
+                "attention.changed",
+                json!({
+                    "agent": new_agent,
+                    "from": previous_attention,
+                    "to": new_attention,
+                    "evidence": evidence,
+                }),
+            );
+        }
         self.broadcast(&DaemonEvent::agent_state(
             pane_id.to_string(),
             new_agent,
@@ -1274,33 +1307,10 @@ impl OutputRouter {
             });
     }
 
-    /// Record what a hook said about how the last turn ended (`None` clears
-    /// it), and tell clients when the status they show changed.
-    pub(crate) fn set_hook_note(&self, pane_id: &str, note: Option<AgentStatusNote>) {
-        let Ok(mut tracker) = self.agents.lock() else {
-            return;
-        };
-        let Some(entry) = tracker.panes.get_mut(pane_id) else {
-            return;
-        };
-        if entry.ended || entry.hook_note == note {
-            return;
-        }
-        let before = entry.note();
-        entry.hook_note = note;
-        let after = entry.note();
-        if before == after {
-            return;
-        }
-        let (agent, attention, mode) = (entry.agent.clone(), entry.attention, entry.mode.clone());
-        drop(tracker);
-        self.broadcast(&DaemonEvent::agent_state(
-            pane_id.to_string(),
-            agent,
-            attention,
-            mode,
-            after,
-        ));
+    /// What a hook last said about how a turn ended, if it still stands.
+    pub(crate) fn hook_note(&self, pane_id: &str) -> Option<AgentStatusNote> {
+        let tracker = self.agents.lock().ok()?;
+        tracker.panes.get(pane_id)?.hook_note.clone()
     }
 
     /// (M3b) The official session a pane was mapped to is gone from the

@@ -321,6 +321,12 @@ pub(crate) fn is_interrupt_key(data: &str) -> bool {
     data == "\u{3}" || data == "\u{1b}"
 }
 
+/// Whether a hook is the `idle_prompt` Notification: the agent saying again,
+/// after a while at rest, that it is waiting.
+pub(crate) fn is_idle_reminder(event: &str, notification_type: Option<&str>) -> bool {
+    event.trim() == "Notification" && notification_type.map(str::trim) == Some("idle_prompt")
+}
+
 /// Map a Claude Code hook onto pane attention. `event` is the payload's
 /// `hook_event_name`; `notification_type` the Notification kind. `None` =
 /// nothing to say (the hook is acknowledged and ignored).

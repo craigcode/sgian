@@ -3764,15 +3764,22 @@ impl DaemonServer {
                 }
             }
         }
-        self.router.apply_official_attention_with(
-            &pane_id,
-            "claude",
-            attention,
-            HOOK_ATTENTION_TTL,
-            "hook",
-        );
+        // Claude Code's reminder that it is still waiting, a minute after
+        // any stop, is not the agent doing something else: what the stop
+        // said stays.
+        let kept_note = if is_idle_reminder(event, notification_type) {
+            self.router.hook_note(&pane_id)
+        } else {
+            None
+        };
         // Every hook replaces what the last stop said: a failure or a pause
         // is shown until the agent does something else.
+        self.router.apply_hook_attention(
+            &pane_id,
+            attention,
+            HOOK_ATTENTION_TTL,
+            stop_note.clone().or(kept_note),
+        );
         if stop_note.is_some() {
             let _ = self.ledger_record(
                 &pane_id,
@@ -3784,7 +3791,6 @@ impl DaemonServer {
                 }),
             );
         }
-        self.router.set_hook_note(&pane_id, stop_note);
         // An agent in a shell pane is about to start a turn: the same moment
         // a chat-style pane is checkpointed at. The hook waits on this reply,
         // so the capture is bounded. A read-only credential never gets here
@@ -8157,6 +8163,15 @@ impl DaemonServer {
                 }
                 prepared.arm_killer(&killer_slot)
             };
+            // An interrupt that arrived while the process was starting found
+            // nothing to stop: stop it now.
+            if shared.lock().is_ok_and(|shared| shared.interrupted) {
+                if let Ok(mut guard) = killer_slot.lock() {
+                    if let Some(killer) = guard.take() {
+                        killer.kill();
+                    }
+                }
+            }
             {
                 let mut events_guard = match events.lock() {
                     Ok(guard) => guard,
@@ -8517,10 +8532,13 @@ impl DaemonServer {
                 .ok_or_else(|| format!("agent session not found: {pane_id}"))?
         };
         if backend.adapter().per_turn_process {
+            // The turn ends when its process has gone, and the reader says
+            // so. Ending it here would let a waiting prompt start beside a
+            // process that is still stopping, whose end would then free the
+            // pane a second time and drop the new process's killer.
             if let Ok(mut guard) = shared.lock() {
                 if guard.turn_running {
                     guard.interrupted = true;
-                    guard.turn_running = false;
                 }
             }
             if let Ok(mut guard) = killer_slot.lock() {
