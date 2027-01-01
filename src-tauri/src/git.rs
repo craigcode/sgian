@@ -9,8 +9,13 @@
 //! may itself have been started from inside a hook or a worktree, and a
 //! leaked `GIT_INDEX_FILE` would make a checkpoint write to the wrong index.
 
+use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::io::Read;
+use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::fd::AsFd as PipeHandle;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle as PipeHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -33,6 +38,7 @@ pub(crate) struct GitOutput {
     pub(crate) ok: bool,
     pub(crate) code: Option<i32>,
     pub(crate) stdout: String,
+    pub(crate) truncated: bool,
     pub(crate) stderr: String,
 }
 
@@ -72,6 +78,14 @@ impl<'a> Git<'a> {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.output_with_limit(args, Capture::Complete)
+    }
+
+    fn output_with_limit<I, S>(&self, args: I, limit: Capture) -> Result<GitOutput, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let mut command = Command::new("git");
         command.arg("-C").arg(self.dir);
         // Stable, unpaged, non-interactive output whatever the user's config.
@@ -93,18 +107,25 @@ impl<'a> Git<'a> {
             command.env(key, value);
         }
         hide_console_window(&mut command);
-        let output = match self.deadline {
-            None => command
-                .output()
-                .map_err(|error| format!("could not run git: {error}"))?,
-            Some(deadline) => output_before(&mut command, deadline, "git")?,
-        };
-        Ok(GitOutput {
-            ok: output.status.success(),
-            code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        output_before(&mut command, self.deadline, "git", limit)
+    }
+
+    /// A display-only prefix. Structured output must use run, which refuses
+    /// partial records rather than treating a truncated list as complete.
+    pub(crate) fn run_prefix<I, S>(&self, args: I, cap: usize) -> Result<(String, bool), String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let output = self.output_with_limit(args, Capture::Prefix(cap))?;
+        if !output.ok {
+            return Err(git_failure(&output));
+        }
+        let mut text = output.stdout;
+        if !output.truncated {
+            text.truncate(text.trim_end_matches(['\n', '\r']).len());
+        }
+        Ok((text, output.truncated))
     }
 
     /// Run git, returning trimmed stdout, or git's own message on failure.
@@ -133,54 +154,214 @@ impl<'a> Git<'a> {
 /// The error a call that ran out of time fails with.
 pub(crate) const GIT_TIMED_OUT: &str = "git did not finish in time";
 
-/// `Command::output` with a deadline: both streams are drained on their own
-/// threads (a full pipe would otherwise stall git and look like a timeout),
-/// and the child is killed if it outlives the deadline.
-pub(crate) fn output_before(
-    command: &mut Command,
-    deadline: Instant,
-    program: &str,
-) -> Result<std::process::Output, String> {
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("could not run {program}: {error}"))?;
-    fn drain(stream: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut stream) = stream {
-                let _ = stream.read_to_end(&mut bytes);
-            }
-            bytes
+const STRUCTURED_MAX_BYTES: usize = 8 * 1024 * 1024;
+const STDERR_MAX_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Capture {
+    Complete,
+    Prefix(usize),
+    Tail(usize),
+}
+
+struct Pipe<R> {
+    reader: R,
+    limit: Capture,
+    bytes: VecDeque<u8>,
+    truncated: bool,
+    eof: bool,
+}
+
+impl<R: Read + PipeHandle> Pipe<R> {
+    fn new(reader: R, limit: Capture) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+            fcntl_setfl(&reader, fcntl_getfl(&reader)? | OFlags::NONBLOCK)?;
+        }
+        Ok(Self {
+            reader,
+            limit,
+            bytes: VecDeque::new(),
+            truncated: false,
+            eof: false,
         })
     }
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(if program == "git" {
-                    GIT_TIMED_OUT.to_string()
-                } else {
-                    format!("{program} did not finish in time")
-                });
+
+    /// Drain at most one chunk, including after the retention limit. Taking
+    /// turns prevents a busy stdout from starving stderr or the deadline.
+    fn drain(&mut self) -> io::Result<bool> {
+        if self.eof {
+            return Ok(false);
+        }
+        let mut buf = [0u8; 16384];
+        #[cfg(windows)]
+        let buf = {
+            use windows_sys::Win32::{Foundation::ERROR_BROKEN_PIPE, System::Pipes::PeekNamedPipe};
+            let mut available = 0;
+            // SAFETY: the pipe is owned by this single reader, and the only
+            // output pointer is to a live u32. Never block waiting for bytes.
+            if unsafe {
+                PeekNamedPipe(
+                    self.reader.as_raw_handle(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut available,
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+                    self.eof = true;
+                    return Ok(false);
+                }
+                return Err(error);
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("could not wait for {program}: {error}"));
+            if available == 0 {
+                return Ok(false);
+            }
+            let count = (available as usize).min(buf.len());
+            &mut buf[..count]
+        };
+        let n = match self.reader.read(&mut buf[..]) {
+            Ok(0) => {
+                self.eof = true;
+                return Ok(false);
+            }
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Ok(false)
+            }
+            Err(e) => return Err(e),
+        };
+        let cap = match self.limit {
+            Capture::Complete => STRUCTURED_MAX_BYTES,
+            Capture::Prefix(n) | Capture::Tail(n) => n,
+        };
+        let overflow = (self.bytes.len() + n).saturating_sub(cap);
+        self.truncated |= overflow > 0;
+        if matches!(self.limit, Capture::Tail(_)) {
+            self.bytes.drain(..overflow.min(self.bytes.len()));
+            self.bytes.extend(&buf[n.saturating_sub(cap)..n]);
+        } else {
+            self.bytes.extend(&buf[..n - overflow]);
+        }
+        Ok(true)
+    }
+
+    fn text(self) -> String {
+        String::from_utf8_lossy(&Vec::from(self.bytes)).into_owned()
+    }
+}
+
+/// Capture both pipes on this thread, without waiting on a reader thread
+/// after the child exits. Leave the leader unreaped until EOF on both pipes:
+/// a hook inheriting a pipe is still subject to the same deadline, and on
+/// Unix the process group ID cannot be recycled while the leader is unreaped.
+pub(crate) fn output_before(
+    command: &mut Command,
+    deadline: Option<Instant>,
+    program: &str,
+    limit: Capture,
+) -> Result<GitOutput, String> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    let mut child = {
+        use std::os::unix::process::CommandExt;
+        command
+            .process_group(0)
+            .spawn()
+            .map_err(|error| format!("could not run {program}: {error}"))?
+    };
+    #[cfg(windows)]
+    let (mut child, job) = crate::windows_job::KillOnCloseJob::spawn(command)
+        .map_err(|error| format!("could not run {program}: {error}"))?;
+    let result = (|| -> io::Result<_> {
+        let mut out = Pipe::new(child.stdout.take().unwrap(), limit)?;
+        let mut err = Pipe::new(
+            child.stderr.take().unwrap(),
+            Capture::Tail(STDERR_MAX_BYTES),
+        )?;
+        loop {
+            if deadline.is_some_and(|at| Instant::now() >= at) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let stdout_ready = out.drain()?;
+            let stderr_ready = err.drain()?;
+            if stdout_ready || stderr_ready {
+                continue;
+            }
+            if out.eof && err.eof {
+                if let Some(status) = child.try_wait()? {
+                    return Ok((status, out, err));
+                }
+            }
+            #[cfg(unix)]
+            if !out.eof || !err.eof {
+                use rustix::event::{poll, PollFd, PollFlags, Timespec};
+                let mut fds = [
+                    PollFd::new(&out.reader, PollFlags::IN),
+                    PollFd::new(&err.reader, PollFlags::IN),
+                ];
+                let fds = if out.eof {
+                    &mut fds[1..]
+                } else if err.eof {
+                    &mut fds[..1]
+                } else {
+                    &mut fds[..]
+                };
+                let timeout = Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 5_000_000,
+                };
+                match poll(fds, Some(&timeout)) {
+                    Ok(_) | Err(rustix::io::Errno::INTR) => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    })();
+    let (status, out, err) = result.map_err(|error| {
+        #[cfg(unix)]
+        {
+            // SAFETY: process_group(0) created this owned, unreaped group.
+            unsafe {
+                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
             }
         }
-    };
-    Ok(std::process::Output {
-        status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        #[cfg(windows)]
+        job.terminate();
+        let _ = child.kill();
+        let _ = child.wait();
+        if error.kind() == io::ErrorKind::TimedOut {
+            if program == "git" {
+                GIT_TIMED_OUT.into()
+            } else {
+                format!("{program} did not finish in time")
+            }
+        } else {
+            format!("could not collect {program} output: {error}")
+        }
+    })?;
+    if status.success() && out.truncated && matches!(limit, Capture::Complete) {
+        return Err(format!(
+            "{program} output exceeds the {STRUCTURED_MAX_BYTES}-byte limit"
+        ));
+    }
+    Ok(GitOutput {
+        ok: status.success(),
+        code: status.code(),
+        truncated: out.truncated,
+        stdout: out.text(),
+        stderr: err.text(),
     })
 }
 

@@ -92,6 +92,9 @@ struct PullRequest: Codable, Equatable, Sendable {
     var base: String
     var head: String
     var checks: [PullRequestCheck]
+
+    /// A remote daemon supplies the URL. Offer to open only ordinary web links.
+    var externalURL: URL? { TerminalLinkPolicy.externalURL(url) }
 }
 
 struct PullRequestStatus: Decodable, Sendable {

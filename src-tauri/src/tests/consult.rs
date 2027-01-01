@@ -162,6 +162,7 @@ printf '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}
 fn consult_ledger(client: &DaemonClient, pane_id: &str) -> Vec<Value> {
     let ledger: Value = client
         .request(DaemonRequest::PaneLedger {
+            page: None,
             pane_id: pane_id.to_string(),
             limit: 0,
             verify: true,
@@ -310,6 +311,7 @@ fn consultation_runs_a_read_only_reviewer_and_ledgers_start_and_finish() {
     // A person's follow-up in the reviewer pane is still read-only.
     let _: Value = client
         .request(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             pane_id: pane_id.clone(),
             text: "and the tests?".to_string(),
             message_id: None,
@@ -671,6 +673,7 @@ fn finished_claude_reviewer_stays_stopped_across_a_daemon_restart() {
     // A person's follow-up starts it, still restricted.
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane_id.clone(),
             text: "and the lexer?".to_string(),

@@ -29,10 +29,35 @@ fn remote_urls_name_their_github_repository() {
         "https://github.com/owner",
         "https://github.com/a/b/c",
         "git@github.com:owner/app name",
+        "https://-flag/owner/app",
+        "https://example.com:-1/owner/app",
+        "https://example..com/owner/app",
+        "ssh://git@not a host/owner/app",
+        "git@-host:owner/app.git",
+        "https://example.com/something@other.host/owner/app",
+        "https://example.com/../app",
         "",
     ] {
         assert_eq!(repo_from_url(url), None, "{url}");
     }
+}
+
+#[test]
+fn temporary_commit_and_pr_files_are_private_and_distinct() {
+    let test = TestRepo::new();
+    let first = ship::message_file(&test.repo, "first").unwrap();
+    let second = ship::message_file(&test.repo, "second").unwrap();
+    assert_ne!(first.path(), second.path());
+    let path = first.path().to_owned();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "first");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+    }
+    drop(first);
+    assert!(!path.exists());
+    assert_eq!(fs::read_to_string(second.path()).unwrap(), "second");
 }
 
 #[test]
@@ -122,6 +147,10 @@ fn failed_logs_are_tidied_to_their_end_without_escapes() {
     assert!(truncated);
     assert!(text.len() <= ship::LOG_TAIL_BYTES);
     assert!(text.ends_with(&"x".repeat(300)));
+    let (text, truncated) = tidy_log(&format!("{}END", "λ".repeat(ship::LOG_TAIL_BYTES)));
+    assert!(truncated);
+    assert!(text.len() <= ship::LOG_TAIL_BYTES);
+    assert!(text.ends_with("END"));
 }
 
 #[test]
@@ -609,6 +638,7 @@ esac
 
     let records: Value = client
         .request(DaemonRequest::PaneLedger {
+            page: None,
             pane_id: ledger,
             limit: 0,
             verify: false,

@@ -55,6 +55,10 @@ impl DaemonConnection {
         client_token_override: Option<&str>,
         read_timeout: Option<Duration>,
     ) -> Result<Self, String> {
+        let resolved_client_token = match client_token_override {
+            Some(token) => Some(token.to_owned()),
+            None => client_token_from_env()?,
+        };
         let stream = match tcp_endpoint {
             Some(addr) => transport_connect_loopback(addr).map_err(|error| {
                 format!("failed to connect to daemon loopback endpoint {addr}: {error}")
@@ -66,10 +70,12 @@ impl DaemonConnection {
         // keeps the old blocking behavior.
         let _ = stream.set_read_timeout(read_timeout);
         let _ = stream.set_write_timeout(read_timeout);
-        let resolved_client_token = client_token_override
-            .map(str::to_string)
-            .or_else(client_token_from_env);
-        Self::handshake(stream, token, resolved_client_token.as_deref())
+        let root = if resolved_client_token.is_some() {
+            ""
+        } else {
+            token
+        };
+        Self::handshake(stream, root, resolved_client_token.as_deref())
     }
 
     /// Adjust this connection's read deadline. Event subscriptions clear it
@@ -146,9 +152,14 @@ impl DaemonConnection {
         }
         match self.read_event()? {
             Some(DaemonEvent::SubscribeAck) => Ok(()),
-            Some(other) => Err(format!(
-                "expected the subscribe ack as the first event, got {other:?}"
-            )),
+            Some(other) => {
+                // The error can reach stderr. Do not print pane contents.
+                let event = serde_json::to_value(other).unwrap_or_default();
+                Err(format!(
+                    "expected the subscribe ack as the first event, got {}",
+                    event["event"].as_str().unwrap_or("unknown event")
+                ))
+            }
             None => Err("daemon closed before acknowledging the subscription".to_string()),
         }
     }
@@ -583,26 +594,25 @@ pub(crate) fn windows_daemon_mutex_is_held(workspace_key: &str) -> Result<bool, 
 pub(crate) fn load_or_create_token(data_dir: &Path) -> Result<String, String> {
     ensure_private_dir(data_dir)?;
     let token_path = data_dir.join(TOKEN_FILE);
-    if let Some(token) = read_token(&token_path)? {
-        set_private_file_permissions(&token_path)?;
+    if let Some(token) = read_private_token(&token_path, true)? {
         return Ok(token);
     }
 
     let token = create_token()?;
-    let mut file = match OpenOptions::new()
+    #[cfg(windows)]
+    let created = windows_transport::create_private_file(&token_path);
+    #[cfg(not(windows))]
+    let created = OpenOptions::new()
         .write(true)
         .create_new(true)
         .private_mode()
-        .open(&token_path)
-    {
+        .open(&token_path);
+    let mut file = match created {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Another process won the create race; re-read its token. Apply the
-            // same owner-only re-chmod the normal path applies — the winner's
-            // chmod may not have landed yet, and a pre-existing lax-mode file is
-            // repaired either way.
-            set_private_file_permissions(&token_path)?;
-            return read_token(&token_path)?
+            // Recheck the winner's open descriptor, never chmod a path
+            // obtained through a failed create.
+            return read_private_token(&token_path, true)?
                 .ok_or_else(|| format!("daemon token file is empty: {}", token_path.display()));
         }
         Err(error) => return Err(format!("failed to create daemon token: {error}")),
@@ -616,16 +626,62 @@ pub(crate) fn load_or_create_token(data_dir: &Path) -> Result<String, String> {
 }
 
 pub(crate) fn read_token(path: &Path) -> Result<Option<String>, String> {
-    match fs::read_to_string(path) {
-        Ok(data) => Ok(data
-            .lines()
-            .next()
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-            .map(ToString::to_string)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("failed to read daemon token: {error}")),
+    read_private_token(path, false)
+}
+
+fn read_private_token(path: &Path, _managed_root: bool) -> Result<Option<String>, String> {
+    const LIMIT: u64 = 4098; // 4096 bytes plus optional CRLF
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("failed to open token file: {error}")),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("failed to inspect token file: {error}"))?;
+    if !metadata.is_file() || metadata.len() > LIMIT {
+        return Err("expected a regular token file of at most 4098 bytes".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid has no arguments or preconditions.
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            return Err("token file must belong to the current user".into());
+        }
+        if metadata.mode() & 0o077 != 0 {
+            // An empty daemon.token has no secret yet. Preserve recovery
+            // behavior only for that file, never for a credential override.
+            if !_managed_root || metadata.len() != 0 {
+                return Err("token file must be owner-only (0600)".into());
+            }
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|error| format!("failed to protect empty token file: {error}"))?;
+        }
+    }
+    #[cfg(windows)]
+    windows_transport::check_token_file(&file, &metadata)?;
+    let mut data = String::new();
+    file.take(LIMIT + 1)
+        .read_to_string(&mut data)
+        .map_err(|error| format!("failed to read token file: {error}"))?;
+    let token = data.lines().next().unwrap_or_default().trim();
+    if data.len() as u64 > LIMIT || token.len() > 4096 || token.chars().any(char::is_control) {
+        return Err("invalid token file".into());
+    }
+    Ok((!token.is_empty()).then(|| token.to_owned()))
 }
 
 /// (M6) Load `clients.json`; missing means none, unreadable means none with a
@@ -652,22 +708,33 @@ pub(crate) fn load_clients_file(path: &Path) -> ClientsFile {
 pub(crate) fn save_clients_file(path: &Path, file: &ClientsFile) -> Result<(), String> {
     let encoded = serde_json::to_vec_pretty(file)
         .map_err(|error| format!("failed to encode clients file: {error}"))?;
-    let temp = path.with_extension("json.tmp");
-    {
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .private_mode()
-            .open(&temp)
-            .map_err(|error| format!("failed to write {}: {error}", temp.display()))?;
-        out.write_all(&encoded)
-            .and_then(|_| out.sync_all())
-            .map_err(|error| format!("failed to write {}: {error}", temp.display()))?;
+    write_private_atomic(path, &encoded)
+}
+
+/// Each writer owns a unique, private file from creation through replacement.
+pub(crate) fn write_private_atomic(path: &Path, encoded: &[u8]) -> Result<(), String> {
+    let dir = path.parent().ok_or("missing output directory")?;
+    #[cfg(windows)]
+    let created = tempfile::Builder::new().make_in(dir, windows_transport::create_private_file);
+    #[cfg(not(windows))]
+    let created = tempfile::NamedTempFile::new_in(dir);
+    let mut temp = created.map_err(|error| {
+        format!(
+            "failed to create temporary file for {}: {error}",
+            path.display()
+        )
+    })?;
+    set_private_file_permissions(temp.path())?;
+    temp.write_all(encoded)
+        .and_then(|_| temp.as_file().sync_all())
+        .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+    temp.persist(path)
+        .map_err(|error| format!("failed to replace {}: {error}", path.display()))?;
+    // Match the workspace writer's best-effort directory sync after rename.
+    if let Ok(directory) = File::open(dir) {
+        let _ = directory.sync_all();
     }
-    set_private_file_permissions(&temp)?;
-    fs::rename(&temp, path)
-        .map_err(|error| format!("failed to replace {}: {error}", path.display()))
+    Ok(())
 }
 
 /// Whether `peer_uid` can answer on this platform; where it can, a failed
@@ -851,6 +918,7 @@ pub(crate) fn frontend_event(event: DaemonEvent) -> Option<(&'static str, Value)
         DaemonEvent::LeaseState {
             pane_id,
             transition,
+            generation,
             holder,
             since_ms,
             note,
@@ -860,6 +928,7 @@ pub(crate) fn frontend_event(event: DaemonEvent) -> Option<(&'static str, Value)
             json!({
                 "pane_id": pane_id,
                 "transition": transition,
+                "generation": generation,
                 "holder": holder,
                 "since_ms": since_ms,
                 "note": note,

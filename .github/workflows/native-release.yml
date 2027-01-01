@@ -41,6 +41,7 @@ jobs:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
+          umask 077
           # Capture the current default keychain and search list BEFORE
           # mutating them so the teardown step can restore them (matters on
           # shared/self-hosted runners).
@@ -160,10 +161,12 @@ jobs:
         if: steps.signing.outputs.mode == 'trusted'
         shell: pwsh
         run: |
-          nuget install Microsoft.Trusted.Signing.Client -Version 1.0.95 -x -OutputDirectory "$env:RUNNER_TEMP/trusted-signing"
-          $dlib = Get-ChildItem "$env:RUNNER_TEMP/trusted-signing" -Recurse -Filter Azure.CodeSigning.Dlib.dll | Where-Object { $_.FullName -match '[\\/]x64[\\/]' } | Select-Object -First 1
-          if (-not $dlib) { throw "Azure.CodeSigning.Dlib.dll (x64) not found in the package" }
-          "SGIAN_TRUSTED_SIGNING_DLIB=$($dlib.FullName)" >> $env:GITHUB_ENV
+          $package = New-TemporaryFile
+          $directory = Join-Path $env:RUNNER_TEMP "sgian-trusted-$([guid]::NewGuid())"
+          Invoke-WebRequest -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.trusted.signing.client/1.0.95/microsoft.trusted.signing.client.1.0.95.nupkg' -OutFile $package.FullName
+          $dlib = python scripts/prepare-trusted-signing.py $package.FullName $directory
+          if ($LASTEXITCODE -ne 0 -or -not $dlib) { throw "Trusted Signing package verification failed" }
+          "SGIAN_TRUSTED_SIGNING_DLIB=$dlib" >> $env:GITHUB_ENV
       - name: Build and verify signed native Windows package
         shell: pwsh
         env:

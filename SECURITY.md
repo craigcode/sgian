@@ -25,7 +25,17 @@ credentials via `aws ssm`, verifying SHA-256 `PayloadDigest` on every binary
 `AgentMessage` frame with a strict `10 MiB` pre-allocation cap, negotiating
 AES-256-GCM session encryption when KMS `EncChallenge` is requested (and failing
 closed on invalid or tampered KMS challenges), and still requiring a valid Sgian
-`client_token` on the forwarded loopback IPC stream); the daemon never listens on `0.0.0.0` or external interfaces.
+`client_token` on the forwarded loopback IPC stream). The daemon never listens
+on `0.0.0.0` or external interfaces.
+
+Discovery and forwarding require TLS even when KMS is enabled. Only test
+builds accept plaintext mock channels on literal loopback IPs. Each SSM
+session can negotiate once. Resuming that session preserves its keys and
+handshake state. Repeated negotiation, out-of-order control frames, invalid
+message digests and failed data writes stop the session. SSM transport
+ledger events require write scope. A read-only connection stays read-only
+and logs a warning when the daemon declines an event.
+
 Two opt-in `127.0.0.1`-only loopback listeners exist for SSH port forwarding:
 1. `remote_loopback_port` (`--listen-loopback <PORT>`, #116), primarily so a
    Windows daemon whose named pipe cannot be forwarded by OpenSSH `-L` can be
@@ -33,16 +43,34 @@ Two opt-in `127.0.0.1`-only loopback listeners exist for SSH port forwarding:
    valid per-client `client_token` on every connection (rejecting a bare
    workspace `daemon.token`, since loopback TCP carries no kernel peer-UID/SID
    check).
-2. `sgian ctl serve`, which hosts the web client on `127.0.0.1` for a device on
-   an SSH tunnel, acts as its own process's credential, is read-only unless
-   `--allow-write` (typing and leases, never configuration), and requires a
-   per-run session key that it prints once as a URL and keeps as an `HttpOnly`
-   `SameSite=Strict` cookie.
-Tokens, configuration, conversation logs, and scrollback are stored in the
-user's platform application-data directory. Conversation logs and terminal
-scrollback may contain sensitive information; do not include them in public
-bug reports. `ctl diagnostic` produces a reduced support bundle, which should
-still be reviewed before sharing.
+2. `sgian ctl serve` hosts a static web client on loopback for use over an
+   SSH tunnel. Only the static assets are public. A per-run bearer key travels
+   in the private link's fragment. The page removes the fragment and uses a
+   same-origin header on commands and the event stream. The key stays in
+   memory. Anyone who has the link and can reach the port can use the view
+   until the serving process ends. Stop older servers before upgrading.
+   Reopen the link after a refresh.
+
+   The default is read-only. `--allow-write` permits terminal input, agent
+   controls (including permission decisions) and keyboard leases. These are
+   powerful operations that can run commands. `--allow-management` additionally
+   permits pane and layout changes, worktree removal, checkpoint restoration,
+   commits, pushes, pull requests and check logs. The daemon still enforces
+   the serving credential's scopes. Admin operations are always blocked.
+
+Read-only credentials can inspect the workspace, its panes and managed
+worktrees. Selecting other repositories directly requires write or admin
+scope. An explicitly configured invalid credential stops the connection.
+See [saved machine credentials](docs/native-ipc.md#saved-machine-credentials-and-migration)
+for target binding, file permissions and upgrade steps.
+
+Treat the application data directory as private. It holds tokens, configuration,
+conversation logs and scrollback. Ledgers survive pane closure and can contain
+session identifiers, hook messages and hand-back notes. Keep these files out
+of public bug reports. Review the reduced `ctl diagnostic` bundle before sharing.
+If revocation reports a storage error, repair storage and confirm revocation
+before restarting. Active streams close immediately and the running daemon
+retries persistence.
 
 Agent permissions default to manual approval. More permissive modes are an
 explicit operator choice and are badged `unattended` across clients, `ctl
@@ -54,8 +82,12 @@ can read the user's files or credentials. Kranz execution grants (`ctl grant`,
 HMAC-SHA256 capability against `<repo>/.kranz/serve.grant.key` (`0600`),
 confine canonical `cwd` inside the served repository, execute `argv` verbatim
 without a shell, clear the environment to `env_allow` names only, reject
-replays, hold a `kranz:<run>` keyboard lease by default, and record durable
-`grant.exec` / `grant.refused` ledger receipts. Invalid configuration prevents
+replays across daemon restarts, hold a `kranz:<run>` keyboard lease by
+default, and record durable `grant.exec` / `grant.refused` ledger receipts.
+A grant can last up to 24 hours and may be issued at most 60 seconds
+ahead of the daemon clock. The daemon reserves each ID in its private
+`grant-replay.json` before launch. Keep this file with the workspace data.
+A failed reservation prevents launch. Invalid configuration prevents
 daemon startup, and a failed live reload preserves the last valid policy.
 
 Sgian itself sends no telemetry and proxies no model calls, **but child agent

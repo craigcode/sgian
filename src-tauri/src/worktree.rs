@@ -21,7 +21,9 @@
 //! the checkout, and a listed path that is not ignored is skipped rather than
 //! copied over a tracked file.
 
+use std::ffi::OsStr;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
@@ -481,7 +483,7 @@ pub(crate) fn parse_include_line(line: &str) -> Option<Result<PathBuf, String>> 
         return Some(Err("not a path".to_string()));
     }
     let safe = path.components().all(|part| match part {
-        Component::Normal(segment) => segment != ".git",
+        Component::Normal(segment) => safe_include_name(segment),
         _ => false,
     });
     if !safe {
@@ -494,11 +496,11 @@ pub(crate) fn parse_include_line(line: &str) -> Option<Result<PathBuf, String>> 
 
 /// Copy the ignored paths `.worktreeinclude` lists from `repo` into `target`.
 /// Never fails the create: every problem is reported per path.
-fn copy_included(repo: &Path, target: &Path) -> (Vec<String>, Vec<IncludeSkip>) {
+pub(crate) fn copy_included(repo: &Path, target: &Path) -> (Vec<String>, Vec<IncludeSkip>) {
     let mut copied = Vec::new();
     let mut skipped = Vec::new();
     let include = repo.join(INCLUDE_FILE);
-    let Ok(metadata) = fs::metadata(&include) else {
+    let Ok(metadata) = fs::symlink_metadata(&include) else {
         return (copied, skipped);
     };
     let mut skip = |path: &str, reason: &str| {
@@ -507,11 +509,31 @@ fn copy_included(repo: &Path, target: &Path) -> (Vec<String>, Vec<IncludeSkip>) 
             reason: reason.to_string(),
         })
     };
+    if linked(&metadata) || !metadata.is_file() {
+        skip(INCLUDE_FILE, "must be a regular file, not a link");
+        return (copied, skipped);
+    }
+    let (Ok(source), Ok(destination)) = (IncludeDir::root(repo), IncludeDir::root(target)) else {
+        skip(
+            INCLUDE_FILE,
+            "could not open the checkout directories safely",
+        );
+        return (copied, skipped);
+    };
     if metadata.len() > INCLUDE_FILE_MAX_BYTES {
         skip(INCLUDE_FILE, "file is larger than 256 KiB; nothing copied");
         return (copied, skipped);
     }
-    let Ok(text) = fs::read_to_string(&include) else {
+    let mut text = String::new();
+    if source
+        .read_file(OsStr::new(INCLUDE_FILE))
+        .and_then(|file| {
+            file.take(INCLUDE_FILE_MAX_BYTES + 1)
+                .read_to_string(&mut text)
+        })
+        .is_err()
+        || text.len() as u64 > INCLUDE_FILE_MAX_BYTES
+    {
         skip(INCLUDE_FILE, "could not be read as UTF-8; nothing copied");
         return (copied, skipped);
     };
@@ -530,52 +552,213 @@ fn copy_included(repo: &Path, target: &Path) -> (Vec<String>, Vec<IncludeSkip>) 
                 continue;
             }
         };
-        let label = relative.to_string_lossy().replace('\\', "/");
-        let source = repo.join(&relative);
-        let Ok(source_meta) = fs::symlink_metadata(&source) else {
-            skip(&label, "does not exist in the repository");
-            continue;
-        };
-        if source_meta.file_type().is_symlink() {
-            skip(&label, "is a symbolic link");
-            continue;
-        }
-        // Only ignored paths: a tracked file is already in the checkout, and
-        // copying over it would carry uncommitted edits into the new branch.
-        if !Git::at(repo).succeeds(["check-ignore", "--quiet", "--", &label]) {
-            skip(&label, "is not ignored by git");
-            continue;
-        }
-        let destination = target.join(&relative);
-        if destination.exists() {
-            skip(&label, "already exists in the worktree");
-            continue;
-        }
-        let mut budget = INCLUDE_MAX_FILES_PER_ENTRY;
-        match copy_tree(&source, &destination, &mut budget) {
-            Ok(()) => copied.push(label),
+        let label = relative.to_string_lossy();
+        let result = (|| {
+            let parent = relative.parent().unwrap_or(Path::new(""));
+            let name = relative.file_name().ok_or("missing filename")?;
+            let src = source.walk(parent, false)?;
+            let metadata = src.metadata(name)?;
+            if linked(&metadata) {
+                return Err("is a symbolic link".to_string());
+            }
+            if !Git::at(repo).succeeds(["check-ignore", "--quiet", "--", &label]) {
+                return Err("is not ignored by git".to_string());
+            }
+            let dst = destination.walk(parent, true)?;
+            if fs::symlink_metadata(dst.path.join(name)).is_ok() {
+                return Err("already exists in the worktree".to_string());
+            }
+            let mut budget = INCLUDE_MAX_FILES_PER_ENTRY;
+            copy_tree(&src, &dst, name, &mut budget)
+        })();
+        match result {
+            Ok(()) => copied.push(label.replace(std::path::MAIN_SEPARATOR, "/")),
             Err(error) => skip(&label, &error),
         }
     }
     (copied, skipped)
 }
 
-/// Copy a file or directory, skipping symbolic links and nested `.git`.
-fn copy_tree(source: &Path, destination: &Path, budget: &mut usize) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(source).map_err(|error| error.to_string())?;
-    if metadata.file_type().is_symlink() {
+fn safe_include_name(name: &OsStr) -> bool {
+    let text = name.to_string_lossy();
+    !(text
+        .trim_end_matches([' ', '.'])
+        .eq_ignore_ascii_case(".git")
+        || (cfg!(windows) && text.contains(':')))
+}
+
+fn linked(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
+/// Walk one component at a time on both sides, including every nested copy.
+/// On Unix, keep the validated directory open and use no-follow openat so a
+/// rename between validation and use cannot redirect a read or write.
+struct IncludeDir {
+    path: PathBuf,
+    #[cfg(unix)]
+    handle: fs::File,
+}
+
+impl IncludeDir {
+    fn root(path: &Path) -> Result<Self, String> {
+        if linked(&fs::symlink_metadata(path).map_err(|e| e.to_string())?) {
+            return Err("checkout root is a symbolic link".into());
+        }
+        let path = plain_canonical(path)?;
+        #[cfg(unix)]
+        let handle = {
+            use rustix::fs::{open, Mode, OFlags};
+            open(
+                &path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| e.to_string())?
+            .into()
+        };
+        Ok(Self {
+            path,
+            #[cfg(unix)]
+            handle,
+        })
+    }
+
+    fn metadata(&self, name: &OsStr) -> Result<fs::Metadata, String> {
+        fs::symlink_metadata(self.path.join(name)).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                "does not exist in the repository".into()
+            } else {
+                e.to_string()
+            }
+        })
+    }
+
+    fn walk(&self, relative: &Path, create: bool) -> Result<Self, String> {
+        let mut current = Self {
+            path: self.path.clone(),
+            #[cfg(unix)]
+            handle: self.handle.try_clone().map_err(|e| e.to_string())?,
+        };
+        for name in relative {
+            let path = current.path.join(name);
+            if create
+                && matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            {
+                current.mkdir(name)?;
+            }
+            current = current.child(name)?;
+        }
+        Ok(current)
+    }
+
+    fn mkdir(&self, name: &OsStr) -> Result<(), String> {
+        #[cfg(unix)]
+        return rustix::fs::mkdirat(&self.handle, name, rustix::fs::Mode::RWXU)
+            .map_err(|e| e.to_string());
+        #[cfg(not(unix))]
+        fs::create_dir(self.path.join(name)).map_err(|e| e.to_string())
+    }
+
+    fn child(&self, name: &OsStr) -> Result<Self, String> {
+        let meta = self.metadata(name)?;
+        if linked(&meta) || !meta.is_dir() {
+            return Err("a parent directory is a symbolic link or is not a directory".into());
+        }
+        let path = plain_canonical(&self.path.join(name))?;
+        if path.parent() != Some(self.path.as_path()) {
+            return Err("directory resolves outside the checkout".into());
+        }
+        #[cfg(unix)]
+        let handle = {
+            use rustix::fs::{openat, Mode, OFlags};
+            openat(
+                &self.handle,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| e.to_string())?
+            .into()
+        };
+        Ok(Self {
+            path,
+            #[cfg(unix)]
+            handle,
+        })
+    }
+
+    fn read_file(&self, name: &OsStr) -> io::Result<fs::File> {
+        let path = self.path.join(name);
+        if path.canonicalize()?.parent() != Some(self.path.canonicalize()?.as_path()) {
+            return Err(io::Error::other("file resolves outside the checkout"));
+        }
+        #[cfg(unix)]
+        let file: fs::File = {
+            use rustix::fs::{openat, Mode, OFlags};
+            openat(
+                &self.handle,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )?
+            .into()
+        };
+        #[cfg(not(unix))]
+        let file = fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("not a regular file"));
+        }
+        Ok(file)
+    }
+
+    fn create_file(&self, name: &OsStr) -> io::Result<fs::File> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{openat, Mode, OFlags};
+            Ok(openat(
+                &self.handle,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?
+            .into())
+        }
+        #[cfg(not(unix))]
+        fs::File::create_new(self.path.join(name))
+    }
+}
+
+fn copy_tree(
+    src: &IncludeDir,
+    dst: &IncludeDir,
+    name: &OsStr,
+    budget: &mut usize,
+) -> Result<(), String> {
+    let metadata = src.metadata(name)?;
+    if linked(&metadata) || !safe_include_name(name) {
         return Ok(());
     }
     if metadata.is_dir() {
-        fs::create_dir_all(destination).map_err(|error| error.to_string())?;
-        for entry in fs::read_dir(source).map_err(|error| error.to_string())? {
-            let entry = entry.map_err(|error| error.to_string())?;
-            if entry.file_name() == ".git" {
-                continue;
-            }
-            copy_tree(&entry.path(), &destination.join(entry.file_name()), budget)?;
+        let src = src.child(name)?;
+        dst.mkdir(name)?;
+        let dst = dst.child(name)?;
+        for entry in fs::read_dir(&src.path).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            copy_tree(&src, &dst, &entry.file_name(), budget)?;
         }
         return Ok(());
+    }
+    if !metadata.is_file() {
+        return Err("not a regular file".into());
     }
     if *budget == 0 {
         return Err(format!(
@@ -583,10 +766,21 @@ fn copy_tree(source: &Path, destination: &Path, budget: &mut usize) -> Result<()
         ));
     }
     *budget -= 1;
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut input = src.read_file(name).map_err(|e| e.to_string())?;
+    let mut output = dst.create_file(name).map_err(|e| e.to_string())?;
+    io::copy(&mut input, &mut output).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = input
+            .metadata()
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o777;
+        output
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| e.to_string())?;
     }
-    // `fs::copy` keeps permission bits, so a `0600` `.env` stays `0600`.
-    fs::copy(source, destination).map_err(|error| error.to_string())?;
     Ok(())
 }

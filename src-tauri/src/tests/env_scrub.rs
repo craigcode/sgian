@@ -295,14 +295,38 @@ fn parse_exit_marker_ignores_echoed_command_and_reads_code() {
 }
 
 #[test]
-fn scrub_diagnostic_log_line_redacts_secrets() {
-    assert_eq!(scrub_diagnostic_log_line("token=abc"), "[redacted]");
+fn diagnostic_exports_only_approved_metadata_even_for_legacy_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join(LOG_FILE);
+    let private = "unlabelled-content-in-a-support-bundle";
+    fs::write(&log, format!(
+        "WARN agent CLI stderr {private} event=\"agent_stderr\"\n{private}\nevent={private}\nINFO event=pane_end"
+    )).unwrap();
+    let status = VerboseStatus {
+        subscribers: 3,
+        panes: vec![PaneStatus {
+            pane: Pane {
+                id: "pane-1".into(),
+                kind: PaneKind::Agent,
+                title: private.into(),
+                created_at_ms: 0,
+            },
+            state: PaneRuntimeState::Live,
+        }],
+        active_pane_id: Some("pane-1".into()),
+        cwd: private.into(),
+        uptime_secs: 42,
+        config: json!({"env": {private: private}, "profiles":[{"name":private}],
+            "shell_args":[private], "restore_policy":private, "idle_shutdown_secs":5}),
+    };
+    let report = diagnostic_report(&status, &log);
+    assert!(!report.to_string().contains(private));
     assert_eq!(
-        scrub_diagnostic_log_line("Cookie: session=xyz"),
-        "[redacted]"
+        report["daemon_log_tail"],
+        json!(["agent_stderr", "pane_end"])
     );
-    assert_eq!(scrub_diagnostic_log_line("url?sig=deadbeef"), "[redacted]");
-    assert_eq!(scrub_diagnostic_log_line("plain info"), "plain info");
+    assert_eq!(report["config"]["idle_shutdown_secs"], 5);
+    assert_eq!(report["panes"][0]["kind"], "agent");
 }
 
 #[test]
@@ -674,10 +698,13 @@ fn pane_shell_profile_survives_daemon_restart() {
         "workspace.json should include pane_shells: {raw}"
     );
 
+    // A policy change while the daemon is down must be effective before
+    // the first spawn. Explicit profile values still win over scrubbing.
+    config.scrub_env = vec!["OFFLINE_EDIT".into(), "SGIAN_PROFILE_MARK".into()];
     let reloaded = DaemonServer::with_config(
         cwd.path().to_path_buf(),
         data_dir.path().to_path_buf(),
-        config,
+        config.clone(),
     )
     .expect("reload daemon");
     // Bootstrap auto-spawns restored panes (same path the GUI uses).
@@ -686,6 +713,9 @@ fn pane_shell_profile_survives_daemon_restart() {
         .expect("bootstrap should respawn");
     {
         let terminals = reloaded.lock_terminals().expect("lock");
+        let plan = terminals.plan_spawn(&pane_id);
+        assert_eq!(plan.scrub_env, config.scrub_env);
+        assert_eq!(plan.env["SGIAN_PROFILE_MARK"], "persisted");
         let override_shell = terminals
             .pane_shells
             .get(&pane_id)

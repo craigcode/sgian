@@ -409,7 +409,10 @@ pub(crate) fn run(
     let mut patch = if options.stat_only {
         String::new()
     } else {
-        git().run(build(&["--patch", "--no-ext-diff"]))?
+        let (prefix, clipped) =
+            git().run_prefix(build(&["--patch", "--no-ext-diff"]), PATCH_MAX_BYTES)?;
+        truncated |= clipped;
+        prefix
     };
     truncated |= truncate_at_char(&mut patch, PATCH_MAX_BYTES);
 

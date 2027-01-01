@@ -781,13 +781,13 @@ fn subscriber_cap_rejects_beyond_limit_and_recovers_after_disconnect() {
 fn slow_subscriber_is_dropped_when_its_queue_fills() {
     let scrollback_dir = tempfile::tempdir().expect("temp scrollback dir");
     let router = OutputRouter::new(scrollback_dir.path().to_path_buf());
-    let (client, server) = UnixStream::pair().expect("unix stream pair");
+    let (mut client, server) = UnixStream::pair().expect("unix stream pair");
     router
-        .add_subscriber(TransportStream::Local(server), 1)
+        .add_subscriber_with_ack(TransportStream::Local(server), 1, Some("viewer"), false)
         .expect("subscribe within the cap");
     assert_eq!(router.subscriber_count(), 1);
 
-    // Never read from `client`. Payloads large enough to fill the socket
+    // Keep the client stalled. Payloads large enough to fill the socket
     // buffer fast make the queue fill deterministically: once it does, the
     // broadcast fan-out drops the subscriber synchronously.
     let event = DaemonEvent::PtyOutput {
@@ -799,5 +799,15 @@ fn slow_subscriber_is_dropped_when_its_queue_fills() {
     }
 
     wait_for(|| router.subscriber_count() == 0);
-    drop(client);
+    // A later revoke cannot see the removed entry. Resuming reads may
+    // return in-flight socket bytes, but never the full queue of old events.
+    assert_eq!(router.revoke_subscribers("viewer"), 0);
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let bytes = std::io::copy(&mut client, &mut std::io::sink()).expect("writer closed");
+    assert!(
+        bytes < (SUBSCRIBER_QUEUE_LIMIT * 32 * 1024) as u64,
+        "writer drained queued events after eviction"
+    );
 }

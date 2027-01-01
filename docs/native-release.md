@@ -130,6 +130,17 @@ signtool's plug-in. Either way it stamps the package version, signs the daemon
 and portable app, verifies the MSIX, and restores the source manifest
 afterward. It removes only certificates imported by that build.
 
+The macOS job applies `umask 077` before creating any keychain or
+certificate files. The Windows Trusted Signing job downloads
+[Microsoft.Trusted.Signing.Client 1.0.95](https://www.nuget.org/packages/Microsoft.Trusted.Signing.Client/1.0.95).
+The owner has unlisted this version. The workflow verifies the package
+and x64 DLL against the SHA-256 values in
+[`prepare-trusted-signing.py`](../scripts/prepare-trusted-signing.py)
+before unpacking the x64 files in a fresh directory. For a signing client
+upgrade, review the package source and contents, check the package against
+NuGet's published SHA-512, update both pins and the download URL together,
+and validate the signing path on Windows.
+
 ## Create a candidate
 
 1. Confirm the prepared `0.2.0` version and release notes. `v0.1.0` is already
@@ -145,7 +156,11 @@ afterward. It removes only certificates imported by that build.
    key embedded in the app.
 5. Windows produces an Authenticode-signed MSIX; Linux produces a signed-updater
    AppImage and Debian package. Final assembly verifies signatures, checksums,
-   versions and download URLs before preparing any output.
+   versions and download URLs before preparing any output. The build job's
+   `SHA256SUMS-linux.txt` must list the exact Debian package, AppImage and
+   AppImage signature once each with matching digests. This detects transfer
+   errors. The manifest travels alongside the files and cannot independently
+   authenticate the Debian package.
 6. The workflow creates or updates a **draft** `vX.Y.Z` release. Re-runs refuse to
    replace a published release or a draft tag that points at another commit.
    No workflow automatically publishes the candidate.

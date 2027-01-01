@@ -13,14 +13,65 @@ internal static class WorkspaceSettingsDialog
     public static async Task ShowAsync(XamlRoot root, WorkspaceViewModel model)
     {
         var generation = model.Generation;
+        var panel = new StackPanel { Spacing = 12, MinWidth = 440 };
+        var message = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        AutomationProperties.SetLiveSetting(message, AutomationLiveSetting.Polite);
+        var target = model.ActiveMachine?.Name ?? Path.GetFileName(model.WorkspacePath);
+        var dialog = new ContentDialog
+        {
+            XamlRoot = root, Title = $"Settings · {target}",
+            Content = new ScrollViewer { Content = panel, MaxHeight = 520 },
+            CloseButtonText = "Close",
+        };
+
+        // Saving or forgetting a credential is local, even if the prior
+        // credential has expired. It must never issue a write_config request.
+        panel.Children.Add(new TextBlock { Text = "Identity", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        if (model.CredentialFromEnvironment)
+        {
+            panel.Children.Add(new TextBlock { Text = "The environment credential overrides the Windows vault.", TextWrapping = TextWrapping.Wrap });
+        }
+        else
+        {
+            var credential = new PasswordBox { Header = "Client credential (sgc_…, from `sgian ctl identity issue`)" };
+            panel.Children.Add(credential);
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            var use = new Button { Content = "Use credential", IsEnabled = false };
+            credential.PasswordChanged += (_, _) => use.IsEnabled = !string.IsNullOrWhiteSpace(credential.Password);
+            var stored = model.HasStoredCredential;
+            var forget = new Button { Content = "Forget vault credential" };
+            async Task ApplyCredentialAsync(bool remove)
+            {
+                try
+                {
+                    var value = credential.Password;
+                    credential.Password = "";
+                    dialog.Hide();
+                    await CredentialEditor.ApplyAsync(generation, model.Generation, remove, value, model.SetClientCredentialAsync);
+                }
+                catch (Exception error) { model.ReportError(error.Message); }
+            }
+            use.Click += async (_, _) => await ApplyCredentialAsync(false);
+            forget.Click += async (_, _) => await ApplyCredentialAsync(true);
+            actions.Children.Add(use);
+            if (stored) actions.Children.Add(forget);
+            panel.Children.Add(actions);
+            panel.Children.Add(new TextBlock {
+                Text = "Changing a vault credential reconnects immediately and discards unsaved settings. A configured machine token file remains in use after forgetting the vault entry.",
+                TextWrapping = TextWrapping.Wrap });
+        }
+        panel.Children.Add(message);
         JsonObject config;
         try { config = await model.ReadConfigurationAsync(); }
         catch (Exception error)
         {
-            await new ContentDialog { XamlRoot = root, Title = "Could not load settings", Content = error.Message, CloseButtonText = "Close" }.ShowAsync();
+            if (generation != model.Generation) return;
+            message.Text = $"Workspace settings unavailable. {error.Message}";
+            await dialog.ShowAsync();
             return;
         }
-        var panel = new StackPanel { Spacing = 12, MinWidth = 440 };
+        if (generation != model.Generation) return;
+        panel.Children.Add(new TextBlock { Text = $"Acting as {model.Holder}", TextWrapping = TextWrapping.Wrap });
         var font = new Slider { Header = "Terminal font size", Minimum = 9, Maximum = 30, StepFrequency = 1, Value = model.TerminalFontSize };
         font.ValueChanged += (_, args) => model.TerminalFontSize = args.NewValue;
         panel.Children.Add(font);
@@ -80,8 +131,6 @@ internal static class WorkspaceSettingsDialog
         var kind = new ComboBox { Header = "Profile type", ItemsSource = new[] { "shell", "claude", "droid", "codex", "gemini", "antigravity" }, SelectedIndex = 0 };
         var profileModel = new TextBox { Header = "Agent model (optional)" };
         panel.Children.Add(name); panel.Children.Add(kind); panel.Children.Add(profileModel);
-        var message = new TextBlock { TextWrapping = TextWrapping.Wrap };
-        AutomationProperties.SetLiveSetting(message, AutomationLiveSetting.Polite);
         var add = new Button { Content = "Add profile" };
         add.Click += (_, _) =>
         {
@@ -93,36 +142,8 @@ internal static class WorkspaceSettingsDialog
             if (type != "shell") { profile["agent_backend"] = type; if (!string.IsNullOrWhiteSpace(profileModel.Text)) profile["agent_model"] = profileModel.Text.Trim(); }
             profiles.Add(profile); RefreshProfiles(); name.Text = ""; message.Text = "Save to apply the new profile.";
         };
-        panel.Children.Add(add); panel.Children.Add(message);
-        panel.Children.Add(new TextBlock { Text = "Identity", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
-        panel.Children.Add(new TextBlock { Text = $"Acting as {model.Holder}", TextWrapping = TextWrapping.Wrap });
-        PasswordBox? credential = null;
-        var forgetCredential = false;
-        if (model.CredentialFromEnvironment)
-        {
-            panel.Children.Add(new TextBlock { Text = "The credential comes from SGIAN_CLIENT_TOKEN in this app's environment and overrides the vault.", TextWrapping = TextWrapping.Wrap });
-        }
-        else
-        {
-            credential = new PasswordBox { Header = "Client credential (sgc_…, from `sgian ctl identity issue`)" };
-            panel.Children.Add(credential);
-            if (model.HasStoredCredential)
-            {
-                var forget = new Button { Content = "Forget credential" };
-                forget.Click += (_, _) => { forgetCredential = true; credential.Password = ""; message.Text = "The credential will be removed when you save."; };
-                panel.Children.Add(forget);
-            }
-            panel.Children.Add(new TextBlock { Text = model.HasStoredCredential
-                ? "A client credential is configured for this target; the daemon attributes your input and leases to it."
-                : model.ActiveMachine is not null
-                    ? "Remote targets require a scoped client credential (`sgian ctl identity issue`)."
-                    : $"Without a credential this PC connects with the workspace token as {LeaseState.DefaultHolder()}.", TextWrapping = TextWrapping.Wrap });
-        }
-        var settingsTargetLabel = model.ActiveMachine is { } activeMachine
-            ? activeMachine.Name
-            : Path.GetFileName(model.WorkspacePath);
-        var dialog = new ContentDialog { XamlRoot = root, Title = $"Settings · {settingsTargetLabel}",
-            Content = new ScrollViewer { Content = panel, MaxHeight = 520 }, PrimaryButtonText = "Save", CloseButtonText = "Cancel" };
+        panel.Children.Add(add);
+        dialog.PrimaryButtonText = "Save workspace settings";
         dialog.PrimaryButtonClick += async (_, args) =>
         {
             var deferral = args.GetDeferral();
@@ -146,8 +167,6 @@ internal static class WorkspaceSettingsDialog
                 next["restore_policy"] = restore.SelectedItem as string;
                 next["profiles"] = profiles.DeepClone();
                 await model.WriteConfigurationAsync(next, generation);
-                if (forgetCredential) await model.SetClientCredentialAsync(null);
-                else if (credential is not null && !string.IsNullOrWhiteSpace(credential.Password)) await model.SetClientCredentialAsync(credential.Password);
             }
             catch (Exception error) { args.Cancel = true; message.Text = error.Message; }
             finally { dialog.IsPrimaryButtonEnabled = true; deferral.Complete(); }

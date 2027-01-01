@@ -466,6 +466,7 @@ fn consult_reviewer_installed(
     cwd: &Path,
 ) -> Result<(), String> {
     let plan = AgentSpawnPlan {
+        effective_mode: "manual",
         backend,
         bin: resolve_provider_bin(agent_config, backend),
         args: Vec::new(),

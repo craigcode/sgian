@@ -1,2 +1,4 @@
-# No fingerprint waivers. The reviewed false positives in the vendored xterm
-# bundles are covered by the rule-and-path allowlist in `.gitleaks.toml`.
+# Only the two synthetic redaction examples in this historical test.
+# Current fixtures are assembled from parts. Keep scanning every subsequent change.
+14477def32387976d838a526dfa132e7118534fe:src-tauri/src/tests/mcp_panes.rs:private-key:801
+14477def32387976d838a526dfa132e7118534fe:src-tauri/src/tests/mcp_panes.rs:jwt:786

@@ -395,7 +395,10 @@ impl TerminalStore {
             shell,
             args: cfg.args.clone(),
             env: self.pane_env(pane_id, &cfg.env),
-            scrub_env: cfg.scrub_env.clone(),
+            // Shell, arguments and explicit environment are frozen for a
+            // profile. Scrubbing is current workspace policy even after an
+            // offline edit, before a live reload has touched stored profiles.
+            scrub_env: self.shell.scrub_env.clone(),
             cwd: self.pane_start_dir(pane_id).to_path_buf(),
             command_str,
             cwd_str: self.pane_start_dir(pane_id).to_string_lossy().to_string(),

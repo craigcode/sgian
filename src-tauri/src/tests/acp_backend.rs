@@ -172,6 +172,7 @@ fn agy_pane(client: &DaemonClient) -> Pane {
 #[cfg(unix)]
 fn interrupt(client: &DaemonClient, pane_id: &str) -> Result<CommandOk, String> {
     client.request::<CommandOk>(DaemonRequest::InterruptAgent {
+        lease: AgentLease::default(),
         pane_id: pane_id.to_string(),
     })
 }
@@ -314,6 +315,7 @@ fn acp_approvals_are_answered_per_action() {
         let request_id = request["request_id"].as_str().expect("request id");
         client
             .request::<CommandOk>(DaemonRequest::AgentApproval {
+                lease: AgentLease::default(),
                 pane_id: pane.id.clone(),
                 request_id: request_id.to_string(),
                 allow,
@@ -530,6 +532,7 @@ fn acp_agent_that_never_answers_times_out() {
         resume_session_id: None,
     });
     let plan = AgentSpawnPlan {
+        effective_mode: "manual",
         backend: AgentBackendKind::AntigravityAcp,
         bin: AgentBinPlan::Direct(bin.to_string_lossy().to_string()),
         args: vec!["acp".to_string()],

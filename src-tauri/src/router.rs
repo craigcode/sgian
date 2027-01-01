@@ -233,10 +233,20 @@ pub(crate) struct AgentTracker {
 pub(crate) struct Subscriber {
     pub(crate) id: u64,
     pub(crate) sender: SyncSender<Arc<Vec<u8>>>,
+    credential: Option<String>,
+    cancelled: Arc<AtomicBool>,
     /// Negotiated wire version of this subscriber's connection: events are framed
     /// (v2 envelope) for `>= frame::WIRE_VERSION`, newline-JSON otherwise. This is
     /// what makes the Subscribe event stream framed iff the connection negotiated v2.
     pub(crate) wire_version: u16,
+}
+
+impl Drop for Subscriber {
+    fn drop(&mut self) {
+        // Every removal path, including queue overflow and catch-up timeout,
+        // stops the writer. Once unlisted, a stream is unreachable by revoke.
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
 /// Encode an already-serialized event `payload_json` for a subscriber on
@@ -543,6 +553,24 @@ impl OutputRouter {
         }
     }
 
+    /// Only live streams hold a credential association. Dropping the sender
+    /// stops new events. The writer also discards queued events on revoke.
+    pub(crate) fn revoke_subscribers(&self, credential: &str) -> usize {
+        let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        let before = subscribers.len();
+        subscribers.retain(|subscriber| subscriber.credential.as_deref() != Some(credential));
+        before - subscribers.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_subscriber(
+        &self,
+        stream: TransportStream,
+        wire_version: u16,
+    ) -> Result<u64, (String, TransportStream)> {
+        self.add_subscriber_with_ack(stream, wire_version, None, false)
+    }
+
     /// Register a subscriber, spawning its writer + disconnect-watcher threads.
     /// Returns the subscriber id, or — over MAX_SUBSCRIBERS — the reason AND
     /// the stream handed back so the caller can still write a clean error
@@ -552,13 +580,31 @@ impl OutputRouter {
     /// the insertion happen under one lock so concurrent subscribes can't both
     /// pass; on rejection no entry, channel, or thread is created and the
     /// handed-back stream is dropped by the caller — no connection leak.
-    pub(crate) fn add_subscriber(
+    pub(crate) fn add_subscriber_with_ack(
         &self,
         mut stream: TransportStream,
         wire_version: u16,
+        credential: Option<&str>,
+        send_ack: bool,
     ) -> Result<u64, (String, TransportStream)> {
         let id = self.next_subscriber_id.fetch_add(1, Ordering::SeqCst);
+        let cancelled = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = sync_channel::<Arc<Vec<u8>>>(SUBSCRIBER_QUEUE_LIMIT);
+        // Queue the ack before publishing the sender to broadcasters. The
+        // writer only starts after publication, so an observed ack also
+        // guarantees the subscription is live.
+        if send_ack {
+            let queued = serde_json::to_vec(&DaemonEvent::SubscribeAck)
+                .ok()
+                .and_then(|json| encode_event_for_wire(wire_version, &json))
+                .is_some_and(|bytes| sender.try_send(Arc::new(bytes)).is_ok());
+            if !queued {
+                return Err((
+                    "could not queue subscription acknowledgement".into(),
+                    stream,
+                ));
+            }
+        }
         {
             let Ok(mut subscribers) = self.subscribers.lock() else {
                 return Err(("subscriber lock poisoned".to_string(), stream));
@@ -572,6 +618,8 @@ impl OutputRouter {
             subscribers.push(Subscriber {
                 id,
                 sender,
+                credential: credential.map(str::to_owned),
+                cancelled: Arc::clone(&cancelled),
                 wire_version,
             });
         }
@@ -609,7 +657,10 @@ impl OutputRouter {
         let router = self.clone();
         thread::spawn(move || {
             while let Ok(payload) = receiver.recv() {
-                if stream.write_all(&payload).is_err() || stream.flush().is_err() {
+                if cancelled.load(Ordering::Acquire)
+                    || stream.write_all(&payload).is_err()
+                    || stream.flush().is_err()
+                {
                     break;
                 }
             }

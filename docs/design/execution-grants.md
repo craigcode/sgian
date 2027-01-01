@@ -44,14 +44,22 @@ canonical form with a key both sides hold (see §4):
 
 Sgian's execution endpoint refuses the request unless:
 
-- the HMAC verifies and `expires_ms` is in the future;
+- the HMAC verifies and `expires_ms` is in the future. The issue time may be
+  at most 60 seconds ahead of the daemon clock and must precede or equal
+  expiry. The grant lifetime cannot exceed 24 hours.
 - `repo` is a workspace Sgian serves and `cwd` is inside it after
   canonicalisation (no symlink escape);
 - `argv` is executed verbatim, never through a shell;
 - the environment is Sgian's configured spawn environment filtered to
   `env_allow`, never values from the request;
-- the grant id has not been used before (a small replay set, bounded by
-  expiry).
+- the grant ID is absent from the unexpired replay table.
+
+The daemon atomically replaces `grant-replay.json` in its private data
+directory (mode `0600` on Unix) before spawning. It keeps at most 16,384
+unexpired IDs and prunes expired entries on load and reservation. Restarting
+the daemon preserves replay protection. An unreadable or malformed table
+blocks execution grants. A failed reservation write also prevents launch.
+If launch fails after a successful reservation, issue a fresh grant.
 
 Nothing in the request can widen what Kranz allowed; Sgian can only narrow
 it (refuse). This is why the grant is a real boundary where per-client
@@ -69,6 +77,13 @@ Daemon requests, additive:
 | `grant_wait { terminal_id, timeout_ms? }` | block until exit or timeout, returning `exit_status` (`{ exit_code, signal }`, strict XOR) once exited |
 | `grant_kill { terminal_id }` | SIGTERM then SIGKILL after a grace across root + descendants, bound-wait for PTY reap + scrollback drain, and return `CleanupReceipt` fields (`descendants_reaped`, `output_drained`, `released: false`, `exit_status`) |
 | `grant_release { terminal_id }` | terminate if still running, bound-wait for PTY reap + scrollback drain, drop the handle while keeping the pane and ledger, and return `CleanupReceipt` (`descendants_reaped`, `output_drained`, `released: true`, `exit_status`) |
+
+The last handle sharing a grant-acquired keyboard releases it through the
+normal ledger and workspace commit. Both holder and lease generation must
+still match. Preexisting leases and human takeovers remain in place.
+If the process is still exiting or the lease commit fails, retry
+`grant_release` with the same terminal ID. `grant_kill` keeps the handle
+and lease until release.
 
 Kranz's `TerminalProvider` implementation maps `terminal/create` →
 `grant_exec`, `terminal/output` → `grant_output`, `terminal/wait_for_exit` →

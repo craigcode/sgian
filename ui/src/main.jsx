@@ -11,27 +11,37 @@ export let root = null;
 export let __test = null;
 
 async function initializeApplication() {
-  try {
-    await loadBundledXtermRuntime();
-  } catch (error) {
-    // The controller degrades shell panes explicitly while keeping the native
-    // workspace and agent panes functional, so an asset error is not fatal.
-    console.error("[sgian] failed to initialize xterm", error);
-  }
-
   const rootElement = document.querySelector("#root");
   if (!rootElement) throw new Error("Sgian root element is missing");
 
-  // Served by `sgian ctl serve` (no Tauri): the same controller over fetch +
-  // SSE, landing on the overview (the board is what a phone wants first).
-  controller = createAppController(
-    isServedPage()
-      ? (() => {
-          const bridge = createWebBridge();
-          return { ...bridge, nativeClose: bridge.close, landing: "overview" };
-        })()
-      : {},
-  );
+  let options = {};
+  if (isServedPage()) {
+    // Pasting the link into an already open tab only changes its fragment.
+    // Start a fresh page for that key, even after a keyless refresh.
+    window.addEventListener("hashchange", () => {
+      if (new URLSearchParams(window.location.hash.slice(1)).has("key")) window.location.reload();
+    });
+    // Start the board immediately. Only a visitor leaving it needs xterm.
+    try {
+      const bridge = createWebBridge();
+      options = {
+        ...bridge, nativeClose: bridge.close, landing: "overview", served: true,
+        loadTerminal: loadBundledXtermRuntime,
+      };
+    } catch (error) {
+      rootElement.textContent = error.message;
+      rootElement.setAttribute("role", "alert");
+      return;
+    }
+  } else {
+    try {
+      await loadBundledXtermRuntime();
+    } catch (error) {
+      // Agent panes remain usable if the terminal assets fail.
+      console.error("[sgian] failed to initialize xterm", error);
+    }
+  }
+  controller = createAppController(options);
   // Begin native event subscription/snapshot loading before the initial xterm
   // layout effect can emit a resize. start() is idempotent when App mounts.
   controller.start();

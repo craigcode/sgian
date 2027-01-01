@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using Sgian.Protocol;
@@ -41,6 +43,7 @@ var tests = new (string Name, Action Body)[]
     ("Output warning sample", OutputWarningSample),
     ("Project notes on the board", ProjectNotesModel),
     ("Saved machines and loopback TCP transport", SavedMachinesAndLoopbackTransport),
+    ("Credential recovery and invalid overrides", CredentialRecovery),
 };
 
 var failures = new List<string>();
@@ -259,7 +262,15 @@ static void KeyboardLease()
     Equal<ulong?>(42, snapshot.Leases["pane-1"].SinceMilliseconds);
     Equal(0, JsonSerializer.Deserialize<WorkspaceSnapshot>("""{"panes":[],"cwd":"C:\\w"}""")!.Leases.Count);
     var leases = new Dictionary<string, LeaseInfo>(StringComparer.Ordinal);
-    Equal("pane-1", LeaseState.Apply(Json("""{"pane_id":"pane-1","transition":"taken","holder":"amy","since_ms":7}"""), leases));
+    Equal("pane-1", LeaseState.Apply(Json("""{"pane_id":"pane-1","transition":"taken","holder":"amy","since_ms":7,"generation":11}"""), leases));
+    Equal<ulong?>(11, leases["pane-1"].Generation);
+    foreach (var action in new[] { "send_agent_message", "agent_approval", "interrupt_agent", "remove_queued_agent_message" })
+    {
+        var request = LeaseState.AgentRequest(action, "pane-1", "operator", leases["pane-1"].Generation);
+        Equal("operator", request["holder"] as string);
+        Equal<ulong?>(11, request["generation"] as ulong?);
+        Equal(false, LeaseState.AgentRequest(action, "pane-1", "operator", null).ContainsKey("generation"));
+    }
     Equal("amy", leases["pane-1"].Holder);
     Equal("Keyboard held by amy", leases["pane-1"].Summary(mine: false));
     Equal("You hold the keyboard", leases["pane-1"].Summary(mine: true));
@@ -513,6 +524,53 @@ static void WorkspaceDefaults()
     Equal(@"C:\work", snapshot.CurrentDirectory);
 }
 
+static void CredentialRecovery()
+{
+    var target = Guid.NewGuid();
+    string? stored = "expired";
+    Task Save(string? token) { stored = token; return Task.CompletedTask; }
+    // No daemon or administrative configuration writer participates.
+    CredentialEditor.ApplyAsync(target, target, false, " reader ", Save).GetAwaiter().GetResult();
+    Equal("reader", stored);
+    Throws<OperationCanceledException>(() => CredentialEditor.ApplyAsync(target, Guid.NewGuid(), true, "", Save).GetAwaiter().GetResult());
+    Equal("reader", stored);
+    CredentialEditor.ApplyAsync(target, target, true, "", Save).GetAwaiter().GetResult();
+    Equal<string?>(null, stored);
+    Equal<string?>(null, TokenFile.ResolveOverride(null, null));
+    Throws<DaemonProtocolException>(() => TokenFile.ResolveOverride("", null));
+    Throws<DaemonProtocolException>(() => TokenFile.ResolveOverride(null, Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))));
+    if (!OperatingSystem.IsWindows()) return;
+
+    // An elevated runner can default to a group owner. Construct the
+    // expected private file explicitly, independent of the temp folder ACL.
+    using var identity = WindowsIdentity.GetCurrent();
+    var owner = identity.User ?? throw new Exception("Missing Windows user SID");
+    var security = new FileSecurity();
+    security.SetOwner(owner);
+    security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+    security.AddAccessRule(new FileSystemAccessRule(owner, FileSystemRights.FullControl, AccessControlType.Allow));
+    var path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+    var file = new FileInfo(path);
+    file.Create(FileMode.CreateNew, FileSystemRights.Write, FileShare.None, 4096,
+        FileOptions.None, security).Dispose();
+    try
+    {
+        Throws<DaemonProtocolException>(() => TokenFile.Read(path));
+        File.WriteAllText(path, "reader\r\n");
+        Equal("reader", TokenFile.Read(path));
+        File.WriteAllText(path, new string('x', 4099));
+        Throws<DaemonProtocolException>(() => TokenFile.Read(path));
+
+        // The same valid bytes must be refused once another group can read.
+        File.WriteAllText(path, "reader\r\n");
+        var guests = new SecurityIdentifier(WellKnownSidType.BuiltinGuestsSid, null);
+        security.AddAccessRule(new FileSystemAccessRule(guests, FileSystemRights.Read, AccessControlType.Allow));
+        file.SetAccessControl(security);
+        Throws<DaemonProtocolException>(() => TokenFile.Read(path));
+    }
+    finally { File.Delete(path); }
+}
+
 static void SavedMachinesAndLoopbackTransport()
 {
     // 1. NativeIpcEndpoint loopback_port deserialization + ParseLoopbackEndpoint safety.
@@ -551,10 +609,15 @@ static void SavedMachinesAndLoopbackTransport()
         Equal("devbox", machines[0].Name);
         Equal("ssh", machines[0].Transport);
         Equal("ubuntu@10.0.1.5:2222 \u00B7 /srv/repo", machines[0].DisplaySubtitle);
-        Equal(Path.Combine(tempDir, "machines", "devbox.token"),
-            EndpointDiscovery.DefaultMachineTokenPath("devbox", machines[0].TokenFile, tempDir));
+        const string destination = "2ad0a95e4a5188b00c65084e9a5b5e2a65314a320179ea32260a3a8371654484";
+        Equal(destination, machines[0].DestinationId);
+        Equal(Path.Combine(tempDir, "machines", $"{destination}.token"),
+            EndpointDiscovery.DefaultMachineTokenPath(machines[0], tempDir));
+        var moved = machines[0] with { Host = "other" };
+        Equal(false, moved.CredentialAccount == machines[0].CredentialAccount);
+        Equal(false, EndpointDiscovery.DefaultMachineTokenPath(moved) == EndpointDiscovery.DefaultMachineTokenPath(machines[0]));
         Equal(@"C:\custom\winbox.token",
-            EndpointDiscovery.DefaultMachineTokenPath("winbox", machines[1].TokenFile, tempDir));
+            EndpointDiscovery.DefaultMachineTokenPath(machines[1], tempDir));
     }
     finally
     {

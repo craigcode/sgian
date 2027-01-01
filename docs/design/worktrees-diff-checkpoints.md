@@ -41,7 +41,10 @@ Ignored files a checkout needs are copied from the main checkout when the
 repository lists them in `.worktreeinclude`: one literal relative path per
 line, `#` comments, no patterns. Only paths git ignores are copied. A listed
 path that is tracked, missing, a symbolic link, or outside the repository is
-skipped, and the response says why.
+skipped, and the response says why. The list itself must be a regular file.
+Sgian checks every source and destination directory, refuses links and Windows
+reparse points, and creates new files exclusively. On Unix the copy opens each
+component relative to an open directory with symbolic link following disabled.
 
 ## Setup script (`worktree_setup.rs`)
 
@@ -81,7 +84,9 @@ in `setup.error`; the worktree is created regardless.
 
 Approvals live in `worktree-setup.json` in the workspace's data directory,
 readable only by the person, keyed by repository; deleting an entry revokes
-it. A damaged file is an error, never an empty list. Each approval
+it. A damaged file is an error, never an empty list. Concurrent approvals
+serialize on a separate lock file. Each approval update and staged script is
+written to a unique private file and synced before atomic replacement. Each approval
 (`worktree.setup_approved`) and run (`worktree.setup_started`) is recorded
 in the repository's ledger, and the run in its pane's as well. Setup scripts
 run on macOS and Linux; on Windows they are refused for now.
@@ -198,6 +203,16 @@ minutes and `gh` one, and clients wait that long for these requests
 instead of their usual 20 seconds. Each request has its own connection, so
 nothing else waits on it.
 
+The daemon drains both output pipes while each Git or GitHub CLI command runs.
+It retains at most 8 MiB of general output and the last 64 KiB of diagnostics.
+An oversized successful structured response fails instead of returning partial
+records. Patch previews keep the first 2 MiB. Failed job logs keep the last
+64 KiB before cleanup and the last 16 KiB after cleanup. Both previews report
+truncation. Deadlines include time spent waiting for pipes inherited by
+helpers. On timeout the daemon terminates the Unix process group or Windows job.
+Each commit message or pull request description uses a separate private file
+that is removed when the command returns.
+
 A check's log is the build's output, which anyone who can push to the
 repository can shape, so it is never sent to an agent on its own. The web
 client shows it first. Sending it is a separate click, and the message
@@ -273,7 +288,7 @@ The served page names a pane or a managed worktree, never a repository path:
 `git_diff` is a read, and a read-only view could otherwise diff any
 repository on the desk machine. A read-only view can see uncommitted and
 untracked (not ignored) files in the workspace's repository; every change
-needs `--allow-write`.
+needs `--allow-management`.
 
 ## macOS client (`apps/macos/Sources/SgianMac/Review`)
 

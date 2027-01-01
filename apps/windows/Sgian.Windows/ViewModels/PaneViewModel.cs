@@ -144,6 +144,8 @@ public sealed class PaneViewModel : ObservableObject
         }
     }
 
+    internal ulong? LeaseGeneration { get; set; }
+
     /// <summary>Who holds this pane's keyboard, or null when unheld.</summary>
     public string? LeaseHolder
     {

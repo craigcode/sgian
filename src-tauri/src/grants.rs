@@ -19,6 +19,12 @@ pub(crate) const KRANZ_GRANT_KEY_MAX_BYTES: usize = 4096;
 pub(crate) const GRANT_OUTPUT_MAX_BYTES: usize = 512 * 1024;
 /// Upper bound on live replay entries after pruning expired grants.
 pub(crate) const MAX_GRANT_REPLAY_ENTRIES: usize = 16_384;
+pub(crate) const MAX_GRANT_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
+pub(crate) const MAX_GRANT_CLOCK_SKEW_MS: u64 = 60_000;
+pub(crate) const GRANT_REPLAY_FILE: &str = "grant-replay.json";
+// 128 ASCII graphic bytes per id (at most 256 escaped), plus a u64 and delimiters.
+const MAX_REPLAY_BYTES: usize = 300 * MAX_GRANT_REPLAY_ENTRIES;
+
 /// Upper bound on unreleased `GrantTerminal` handles per daemon.
 pub(crate) const MAX_ACTIVE_GRANT_TERMINALS: usize = 256;
 /// Ledger key (`ledger/grants.jsonl`) used for `grant.refused` when the request
@@ -198,6 +204,9 @@ pub(crate) struct GrantTerminal {
     pub(crate) pane_id: String,
     pub(crate) grant_id: String,
     pub(crate) generation: u64,
+    /// Distinct from PTY generation. Only leases acquired by a grant are
+    /// returned at release. A caller's preexisting lease stays theirs.
+    owned_lease: Option<(String, u64)>,
     pub(crate) scrollback_start_offset: u64,
     pub(crate) exit_state: Mutex<GrantExitState>,
     pub(crate) exit_cvar: Condvar,
@@ -240,17 +249,48 @@ impl GrantTerminal {
 struct GrantStoreInner {
     served_repos: HashSet<PathBuf>,
     cached_keys: HashMap<PathBuf, Vec<u8>>,
-    replay: HashMap<String, u64>,
+    replay: Result<HashMap<String, u64>, String>,
     terminals: HashMap<String, Arc<GrantTerminal>>,
 }
 
 pub(crate) struct GrantStore {
+    // Serialize exec/release ownership transfers without holding inner
+    // while waiting for a child to report its exit through notify_pane_exit.
+    lifecycle: Mutex<()>,
+    replay_path: PathBuf,
     inner: Mutex<GrantStoreInner>,
     next_terminal_seq: AtomicU64,
 }
 
 impl GrantStore {
-    pub(crate) fn new(workspace_cwd: &Path) -> Self {
+    fn load_replay(path: &Path) -> Result<HashMap<String, u64>, String> {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Ok(meta) if meta.is_file() && meta.len() <= MAX_REPLAY_BYTES as u64 => {}
+            _ => return Err("grant replay file is unavailable or invalid".into()),
+        }
+        let mut bytes = Vec::new();
+        File::open(path)
+            .and_then(|f| f.take(MAX_REPLAY_BYTES as u64 + 1).read_to_end(&mut bytes))
+            .map_err(|error| format!("cannot read grant replay file: {error}"))?;
+        if bytes.len() > MAX_REPLAY_BYTES {
+            return Err("grant replay file exceeds size limit".into());
+        }
+        let mut replay: HashMap<String, u64> =
+            serde_json::from_slice(&bytes).map_err(|_| "grant replay file is malformed")?;
+        let now = now_millis();
+        replay.retain(|_, exp| *exp > now);
+        if replay.len() > MAX_GRANT_REPLAY_ENTRIES
+            || replay.keys().any(|id| {
+                id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_graphic())
+            })
+        {
+            return Err("grant replay file has invalid entries".into());
+        }
+        Ok(replay)
+    }
+
+    pub(crate) fn new(workspace_cwd: &Path, data_dir: &Path) -> Self {
         let mut served_repos = HashSet::new();
         let canon = workspace_cwd
             .canonicalize()
@@ -260,13 +300,18 @@ impl GrantStore {
             cached_keys.insert(canon.clone(), key);
         }
         served_repos.insert(canon);
+        let replay_path = data_dir.join(GRANT_REPLAY_FILE);
         Self {
+            lifecycle: Mutex::new(()),
             inner: Mutex::new(GrantStoreInner {
                 served_repos,
                 cached_keys,
-                replay: HashMap::new(),
+                // A damaged store disables grants, never turns into an empty
+                // replay history. Other daemon functions remain available.
+                replay: Self::load_replay(&replay_path),
                 terminals: HashMap::new(),
             }),
+            replay_path,
             next_terminal_seq: AtomicU64::new(1),
         }
     }
@@ -335,11 +380,15 @@ impl GrantStore {
             .inner
             .lock()
             .map_err(|_| "grant store lock poisoned".to_string())?;
-        inner.replay.retain(|_, exp| *exp > now_ms);
-        if inner.replay.contains_key(grant_id) {
+        if expires_ms <= now_ms {
+            return Err("grant has expired".into());
+        }
+        let replay = inner.replay.as_mut().map_err(|e| e.clone())?;
+        replay.retain(|_, exp| *exp > now_ms);
+        if replay.contains_key(grant_id) {
             return Err(format!("grant '{grant_id}' has already been used"));
         }
-        if inner.replay.len() >= MAX_GRANT_REPLAY_ENTRIES {
+        if replay.len() >= MAX_GRANT_REPLAY_ENTRIES {
             return Err(format!(
                 "grant replay table limit reached ({MAX_GRANT_REPLAY_ENTRIES})"
             ));
@@ -349,7 +398,14 @@ impl GrantStore {
                 "active grant terminal limit reached ({MAX_ACTIVE_GRANT_TERMINALS}); release finished handles"
             ));
         }
-        inner.replay.insert(grant_id.to_string(), expires_ms);
+        // Nothing can spawn until the full table has been durably replaced.
+        // A failed save leaves the previous reservation set authoritative.
+        let mut next = inner.replay.as_ref().map_err(Clone::clone)?.clone();
+        next.insert(grant_id.to_string(), expires_ms);
+        let encoded = serde_json::to_vec(&next)
+            .map_err(|e| format!("cannot encode grant replay file: {e}"))?;
+        write_private_atomic(&self.replay_path, &encoded)?;
+        inner.replay = Ok(next);
         let seq = self.next_terminal_seq.fetch_add(1, Ordering::SeqCst);
         let mut rand_bytes = [0u8; 6];
         let suffix = if fill_secure_random(&mut rand_bytes).is_ok() {
@@ -358,6 +414,23 @@ impl GrantStore {
             format!("{seq:012x}")
         };
         Ok(format!("gt-{seq}-{suffix}"))
+    }
+
+    fn other_handle_owns(
+        &self,
+        pane_id: &str,
+        terminal_id: &str,
+        generation: u64,
+    ) -> Result<bool, String> {
+        let inner = self.inner.lock().map_err(|_| "grant store lock poisoned")?;
+        Ok(inner.terminals.values().any(|term| {
+            term.pane_id == pane_id
+                && term.terminal_id != terminal_id
+                && term
+                    .owned_lease
+                    .as_ref()
+                    .is_some_and(|(_, g)| *g == generation)
+        }))
     }
 
     pub(crate) fn insert_terminal(&self, terminal: Arc<GrantTerminal>) {
@@ -784,6 +857,12 @@ impl DaemonServer {
         if parsed.issued_ms > parsed.expires_ms {
             return Err("grant issued_ms exceeds expires_ms".to_string());
         }
+        if parsed.issued_ms > now.saturating_add(MAX_GRANT_CLOCK_SKEW_MS) {
+            return Err("grant issued_ms is too far in the future".into());
+        }
+        if parsed.expires_ms - parsed.issued_ms > MAX_GRANT_TTL_MS {
+            return Err("grant lifetime exceeds 24 hours".into());
+        }
         if parsed.expires_ms <= now {
             return Err("grant has expired".to_string());
         }
@@ -841,6 +920,11 @@ impl DaemonServer {
         verified: VerifiedGrant,
         requested_pane: Option<&str>,
     ) -> Result<Value, String> {
+        let _lifecycle = self
+            .grants
+            .lifecycle
+            .lock()
+            .map_err(|_| "grant lifecycle lock poisoned")?;
         let VerifiedGrant {
             parsed,
             cwd_canon,
@@ -890,6 +974,7 @@ impl DaemonServer {
             .reserve_grant_id(&parsed.grant, parsed.expires_ms, now)?;
 
         // Prepare target pane + read-only-to-humans lease (`kranz:<run>`).
+        let mut reused_generation = None;
         let (created_pane, previous_active, pane_id, scrollback_start_offset, newly_leased) =
             if let Some(target_id) = requested_pane {
                 let kind = self
@@ -902,7 +987,16 @@ impl DaemonServer {
                 let newly_leased = {
                     let mut leases = self.lock_leases()?;
                     match leases.get(target_id) {
-                        Some(held) if held.holder == holder => None,
+                        Some(held) if held.holder == holder => {
+                            if self.grants.other_handle_owns(
+                                target_id,
+                                &terminal_id,
+                                held.generation,
+                            )? {
+                                reused_generation = Some(held.generation);
+                            }
+                            None
+                        }
                         Some(held) => {
                             return Err(format!(
                                 "grant target pane {target_id} keyboard is held by {}",
@@ -939,17 +1033,21 @@ impl DaemonServer {
                     (pane, prev_active)
                 };
                 let gen = self.next_lease_generation.fetch_add(1, Ordering::SeqCst);
-                if let Ok(mut leases) = self.lock_leases() {
-                    leases.insert(pane.id.clone(), HeldLease::new(&holder, now, gen));
-                }
+                self.lock_leases()?
+                    .insert(pane.id.clone(), HeldLease::new(&holder, now, gen));
                 let pane_id = pane.id.clone();
                 (Some(pane), prev_active, pane_id, 0, Some(gen))
             };
 
         let rollback_pane_and_lease = |server: &DaemonServer| {
-            if newly_leased.is_some() {
+            if let Some(generation) = newly_leased {
                 if let Ok(mut leases) = server.lock_leases() {
-                    leases.remove(&pane_id);
+                    if leases
+                        .get(&pane_id)
+                        .is_some_and(|held| held.generation == generation && held.holder == holder)
+                    {
+                        leases.remove(&pane_id);
+                    }
                 }
             }
             if created_pane.is_some() {
@@ -1020,6 +1118,9 @@ impl DaemonServer {
                 pane_id: pane_id.clone(),
                 grant_id: parsed.grant.clone(),
                 generation: pty_generation,
+                owned_lease: newly_leased
+                    .or(reused_generation)
+                    .map(|generation| (holder.clone(), generation)),
                 scrollback_start_offset,
                 exit_state: Mutex::new(GrantExitState::default()),
                 exit_cvar: Condvar::new(),
@@ -1041,7 +1142,7 @@ impl DaemonServer {
                 "lease.taken",
                 json!({
                     "holder": holder,
-                    "forced": false,
+                    "force": false,
                     "generation": lease_gen,
                     "grant": parsed.grant,
                 }),
@@ -1074,6 +1175,7 @@ impl DaemonServer {
             self.router.broadcast(&DaemonEvent::LeaseState {
                 pane_id: pane_id.clone(),
                 transition: LeaseTransition::Taken,
+                generation: newly_leased,
                 holder: Some(holder),
                 since_ms: Some(now),
                 note: None,
@@ -1227,11 +1329,42 @@ impl DaemonServer {
     }
 
     pub(crate) fn handle_grant_release(&self, terminal_id: &str) -> Result<Value, String> {
+        let _lifecycle = self
+            .grants
+            .lifecycle
+            .lock()
+            .map_err(|_| "grant lifecycle lock poisoned")?;
         // Keep `term` registered in `self.grants` while terminating and waiting
         // for the PTY reader thread's `notify_pane_exit`, then remove once.
         let term = self.grants.get_terminal(terminal_id)?;
         let (descendants_reaped, output_drained, _signalled, exit_val) =
             self.kill_and_reap_grant_terminal(&term)?;
+        if !descendants_reaped {
+            return Err("grant terminal is still exiting; retry release".into());
+        }
+        if let Some((holder, generation)) = &term.owned_lease {
+            // A reused pane can have several unreleased handles. Only the
+            // final one may hand back the original grant's keyboard.
+            if !self
+                .grants
+                .other_handle_owns(&term.pane_id, terminal_id, *generation)?
+                && self
+                    .lock_leases()?
+                    .get(&term.pane_id)
+                    .is_some_and(|held| held.generation == *generation && held.holder == *holder)
+            {
+                // Recheck under the lease commit lock, protecting a takeover
+                // between this snapshot and the durable release. Keep the
+                // handle on failure so the caller can retry.
+                self.handle_release_lease(
+                    &term.pane_id,
+                    holder,
+                    "grant released",
+                    Some(*generation),
+                    None,
+                )?;
+            }
+        }
         let _ = self.grants.remove_terminal(terminal_id)?;
         Ok(json!({
             "terminal_id": term.terminal_id,

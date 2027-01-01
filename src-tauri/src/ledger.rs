@@ -325,10 +325,13 @@ pub(crate) fn ledger_head(path: &Path) -> Result<(u64, String), String> {
 /// One workspace's ledger writer: the directory plus cached chain heads,
 /// shared by the daemon handlers (lease events, durable) and the output
 /// router (attention transitions and pane ends, best-effort). A LEAF lock:
-/// `record` does file I/O under it and no caller holds another lock then.
+/// it never acquires any other lock. Lease transitions hold the persistence
+/// and lease guards while committing a group of ledger entries.
 pub(crate) struct LedgerSink {
     pub(crate) dir: PathBuf,
     pub(crate) heads: HashMap<String, (u64, String)>,
+    #[cfg(test)]
+    pub(crate) fail_lease_sync: bool,
 }
 
 impl LedgerSink {
@@ -336,6 +339,8 @@ impl LedgerSink {
         Self {
             dir,
             heads: HashMap::new(),
+            #[cfg(test)]
+            fail_lease_sync: false,
         }
     }
 
@@ -348,6 +353,81 @@ impl LedgerSink {
     ) -> Result<LedgerRecord, String> {
         ledger_append(&self.dir, &mut self.heads, pane_id, kind, payload, durable)
     }
+
+    /// Force-take appends two lines. Keep them in one transaction so neither
+    /// can be interleaved with output, or left committed on its own. A failed
+    /// append, sync or workspace replacement rolls back only this new suffix.
+    pub(crate) fn commit_lease(
+        &mut self,
+        pane_id: &str,
+        records: Vec<(&str, Value)>,
+        save_workspace: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let path = ledger_path(&self.dir, pane_id);
+        let mut head = match self.heads.get(pane_id) {
+            Some(head) => head.clone(),
+            None => ledger_head(&path)?,
+        };
+        let mut bytes = Vec::new();
+        for (kind, payload) in records {
+            let record = next_record(pane_id, kind, payload, head);
+            serde_json::to_writer(&mut bytes, &record)
+                .map_err(|error| format!("failed to encode ledger record: {error}"))?;
+            bytes.push(b'\n');
+            head = (record.seq, record.h);
+        }
+        // The ledger lock excludes concurrent appends. Use a writable
+        // handle so Windows can truncate an uncommitted suffix on error.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .truncate(false)
+            .create(true)
+            .private_mode()
+            .open(&path)
+            .map_err(|error| format!("failed to open ledger {}: {error}", path.display()))?;
+        let offset = file
+            .seek(SeekFrom::End(0))
+            .map_err(|error| format!("failed to read ledger length: {error}"))?;
+        let result = file
+            .write_all(&bytes)
+            .and_then(|_| {
+                #[cfg(test)]
+                if self.fail_lease_sync {
+                    return Err(std::io::Error::other("test sync failure"));
+                }
+                file.sync_all()
+            })
+            .map_err(|error| format!("failed to append ledger {}: {error}", path.display()))
+            .and_then(|_| save_workspace());
+        if let Err(error) = result {
+            if let Err(rollback) = file.set_len(offset).and_then(|_| file.sync_all()) {
+                self.heads.remove(pane_id);
+                return Err(format!("{error}, ledger rollback failed: {rollback}"));
+            }
+            return Err(error);
+        }
+        self.heads.insert(pane_id.to_string(), head);
+        Ok(())
+    }
+}
+
+fn next_record(
+    pane_id: &str,
+    kind: &str,
+    payload: Value,
+    (seq, prev): (u64, String),
+) -> LedgerRecord {
+    let mut record = LedgerRecord {
+        seq: seq.saturating_add(1),
+        ts_ms: now_millis(),
+        pane_id: pane_id.to_string(),
+        kind: kind.to_string(),
+        payload,
+        prev,
+        h: String::new(),
+    };
+    record.h = ledger_hash(&record.prev, &ledger_body(&record));
+    record
 }
 
 /// Append one record, chaining from the cached head (seeded from disk on
@@ -367,16 +447,7 @@ pub(crate) fn ledger_append(
         Some(head) => head.clone(),
         None => ledger_head(&path)?,
     };
-    let mut record = LedgerRecord {
-        seq: seq.saturating_add(1),
-        ts_ms: now_millis(),
-        pane_id: pane_id.to_string(),
-        kind: kind.to_string(),
-        payload,
-        prev,
-        h: String::new(),
-    };
-    record.h = ledger_hash(&record.prev, &ledger_body(&record));
+    let record = next_record(pane_id, kind, payload, (seq, prev));
     let line = serde_json::to_string(&record)
         .map_err(|error| format!("failed to encode ledger record: {error}"))?;
     let mut bytes = Vec::with_capacity(line.len() + 1);
@@ -395,7 +466,7 @@ pub(crate) fn ledger_append(
     Ok(record)
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct LedgerSummary {
     pub(crate) records: u64,
     pub(crate) head: String,
@@ -408,119 +479,203 @@ pub(crate) struct LedgerBreak {
     pub(crate) reason: String,
 }
 
-/// Walk a ledger and report the first break: an unparseable line, a sequence
-/// gap, a `prev` that does not match, or a record whose bytes no longer hash
-/// to `h`. Truncation from the tail is NOT detectable here; pin `head` from a
-/// prior run to catch it.
-pub(crate) fn ledger_verify(path: &Path) -> Result<LedgerSummary, LedgerBreak> {
-    let data = fs::read_to_string(path).map_err(|error| LedgerBreak {
+impl LedgerBreak {
+    pub(crate) fn describe(&self, pane_id: &str) -> String {
+        let seq = self.seq.map(|n| format!(" (seq {n})")).unwrap_or_default();
+        format!(
+            "ledger break in {pane_id} at line {}{seq}: {}",
+            self.line, self.reason
+        )
+    }
+}
+
+impl LedgerSummary {
+    /// Both the file reader and the remote client advance their own chain.
+    fn accept(&mut self, record: &LedgerRecord, line: usize) -> Result<(), LedgerBreak> {
+        let expected_seq = self.records.saturating_add(1);
+        let broken = |reason| LedgerBreak {
+            line,
+            seq: Some(record.seq),
+            reason,
+        };
+        if record.seq != expected_seq {
+            return Err(broken(format!(
+                "sequence {} where {expected_seq} was expected",
+                record.seq
+            )));
+        }
+        if record.prev != self.head {
+            return Err(broken(
+                "prev hash does not match the previous record".into(),
+            ));
+        }
+        let expected_hash = ledger_hash(&record.prev, &ledger_body(record));
+        if !constant_time_eq(&expected_hash, &record.h) {
+            return Err(broken("record hash mismatch (content altered)".into()));
+        }
+        self.head.clone_from(&record.h);
+        self.records = expected_seq;
+        Ok(())
+    }
+
+    pub(crate) fn verify_items(
+        &mut self,
+        items: &[Value],
+        pane_id: Option<&str>,
+    ) -> Result<(), LedgerBreak> {
+        for item in items {
+            let line = self.records as usize + 1;
+            let record: LedgerRecord =
+                serde_json::from_value(item.clone()).map_err(|error| LedgerBreak {
+                    line,
+                    seq: None,
+                    reason: format!("unparseable record: {error}"),
+                })?;
+            if pane_id.is_some_and(|pane| record.pane_id != pane) {
+                return Err(LedgerBreak {
+                    line,
+                    seq: Some(record.seq),
+                    reason: "unexpected pane id".into(),
+                });
+            }
+            self.accept(&record, line)?;
+        }
+        Ok(())
+    }
+}
+
+/// Byte offsets into one append-only snapshot. Concurrent appends are ignored.
+/// Continuation pages carry records only, never an unverified chain summary.
+#[derive(Debug, Clone, Default, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct LedgerCursor {
+    pub(crate) offset: u64,
+    pub(crate) end: u64,
+}
+
+pub(crate) struct LedgerPage {
+    pub(crate) summary: LedgerSummary,
+    pub(crate) items: Vec<Value>,
+    pub(crate) next: Option<LedgerCursor>,
+}
+
+pub(crate) const LEDGER_PAGE_BYTES: usize = 512 * 1024;
+pub(crate) const LEDGER_FRAME_BUDGET: usize = MAX_FRAME_BYTES as usize - 4096;
+
+/// With a zero budget this runs as a streaming local verification only.
+/// The first IPC call verifies the whole chain while keeping just one page.
+/// Later calls seek directly to the next record in the captured byte range.
+pub(crate) fn scan_ledger(
+    path: &Path,
+    cursor: LedgerCursor,
+    budget: usize,
+) -> Result<LedgerPage, LedgerBreak> {
+    let invalid = |reason: &str| LedgerBreak {
         line: 0,
         seq: None,
-        reason: format!("cannot read ledger: {error}"),
-    })?;
-    let mut prev = String::new();
-    let mut expected_seq: u64 = 1;
-    let mut records: u64 = 0;
-    for (index, line) in data.lines().enumerate() {
-        let line_no = index + 1;
+        reason: reason.into(),
+    };
+    let io_error = |error| invalid(&format!("cannot read ledger: {error}"));
+    let mut file = File::open(path).map_err(io_error)?;
+    let length = file.metadata().map_err(io_error)?.len();
+    let first = cursor == LedgerCursor::default();
+    let end = if first { length } else { cursor.end };
+    if !first {
+        if cursor.offset == 0 || cursor.offset >= end || end > length {
+            return Err(invalid("invalid ledger cursor or truncated file"));
+        }
+        file.seek(SeekFrom::Start(cursor.offset - 1))
+            .map_err(io_error)?;
+        let mut boundary = [0u8; 1];
+        file.read_exact(&mut boundary).map_err(io_error)?;
+        if boundary != [b'\n'] {
+            return Err(invalid("ledger cursor is not at a record boundary"));
+        }
+    }
+    let mut reader = BufReader::new(file.take(end - cursor.offset));
+    let mut page = LedgerPage {
+        summary: LedgerSummary::default(),
+        items: Vec::new(),
+        next: None,
+    };
+    let mut offset = cursor.offset;
+    let mut used = 0;
+    let mut line = String::new();
+    let mut line_no = 0;
+    while offset < end {
+        line.clear();
+        line_no += 1;
+        let bytes = (&mut reader)
+            .take(MAX_FRAME_BYTES + 1)
+            .read_line(&mut line)
+            .map_err(io_error)?;
+        if bytes == 0 || bytes as u64 > MAX_FRAME_BYTES {
+            return Err(LedgerBreak {
+                line: line_no,
+                seq: None,
+                reason: "truncated or oversized ledger line".into(),
+            });
+        }
+        let start = offset;
+        offset += bytes as u64;
         if line.trim().is_empty() {
             continue;
         }
-        let record: LedgerRecord = serde_json::from_str(line).map_err(|error| LedgerBreak {
+        let record: LedgerRecord = serde_json::from_str(&line).map_err(|error| LedgerBreak {
             line: line_no,
             seq: None,
             reason: format!("unparseable record: {error}"),
         })?;
-        if record.seq != expected_seq {
-            return Err(LedgerBreak {
-                line: line_no,
-                seq: Some(record.seq),
-                reason: format!("sequence {} where {expected_seq} was expected", record.seq),
-            });
+        if first {
+            page.summary.accept(&record, line_no)?;
         }
-        if record.prev != prev {
-            return Err(LedgerBreak {
-                line: line_no,
-                seq: Some(record.seq),
-                reason: "prev hash does not match the previous record".to_string(),
-            });
+        if budget > 0 && page.next.is_none() {
+            let encoded =
+                serde_json::to_vec(&record).map_err(|_| invalid("cannot encode ledger record"))?;
+            let size = encoded.len() + 1;
+            if size > LEDGER_FRAME_BUDGET {
+                return Err(invalid("single ledger record exceeds the IPC frame budget"));
+            }
+            if !page.items.is_empty() && used + size > budget {
+                page.next = Some(LedgerCursor { offset: start, end });
+                if !first {
+                    break;
+                }
+            } else {
+                used += size;
+                page.items.push(json!(record));
+            }
         }
-        let expected_hash = ledger_hash(&record.prev, &ledger_body(&record));
-        if !constant_time_eq(&expected_hash, &record.h) {
-            return Err(LedgerBreak {
-                line: line_no,
-                seq: Some(record.seq),
-                reason: "record hash mismatch (content altered)".to_string(),
-            });
-        }
-        prev = record.h;
-        expected_seq = expected_seq.saturating_add(1);
-        records += 1;
     }
-    Ok(LedgerSummary {
-        records,
-        head: prev,
-    })
+    Ok(page)
 }
 
-/// Verify an already-parsed sequence of `LedgerRecord` JSON values (used by
-/// remote `ctl --machine <name> ledger --verify` so the client independently
-/// verifies the cryptographic SHA-256 chain returned over IPC).
+/// Walk a ledger and report its first break. To detect tail truncation, pin
+/// the head from a prior run.
+pub(crate) fn ledger_verify(path: &Path) -> Result<LedgerSummary, LedgerBreak> {
+    Ok(scan_ledger(path, LedgerCursor::default(), 0)?.summary)
+}
+
+#[cfg(all(test, unix))]
 pub(crate) fn ledger_verify_records(items: &[Value]) -> Result<LedgerSummary, LedgerBreak> {
-    let mut prev = String::new();
-    let mut expected_seq: u64 = 1;
-    let mut records: u64 = 0;
-    for (index, item) in items.iter().enumerate() {
-        let line_no = index + 1;
-        let record: LedgerRecord =
-            serde_json::from_value(item.clone()).map_err(|error| LedgerBreak {
-                line: line_no,
-                seq: None,
-                reason: format!("unparseable record: {error}"),
-            })?;
-        if record.seq != expected_seq {
-            return Err(LedgerBreak {
-                line: line_no,
-                seq: Some(record.seq),
-                reason: format!("sequence {} where {expected_seq} was expected", record.seq),
-            });
-        }
-        if record.prev != prev {
-            return Err(LedgerBreak {
-                line: line_no,
-                seq: Some(record.seq),
-                reason: "prev hash does not match the previous record".to_string(),
-            });
-        }
-        let expected_hash = ledger_hash(&record.prev, &ledger_body(&record));
-        if !constant_time_eq(&expected_hash, &record.h) {
-            return Err(LedgerBreak {
-                line: line_no,
-                seq: Some(record.seq),
-                reason: "record hash mismatch (content altered)".to_string(),
-            });
-        }
-        prev = record.h;
-        expected_seq = expected_seq.saturating_add(1);
-        records += 1;
-    }
-    Ok(LedgerSummary {
-        records,
-        head: prev,
-    })
+    let mut summary = LedgerSummary::default();
+    summary.verify_items(items, None)?;
+    Ok(summary)
 }
 
 /// The last `limit` records (0 = all) as raw JSON values; unparseable lines
 /// are skipped so a torn tail still lists what came before it.
 pub(crate) fn read_ledger_tail(path: &Path, limit: usize) -> Vec<Value> {
-    let data = fs::read_to_string(path).unwrap_or_default();
-    let parsed: Vec<Value> = data
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    if limit == 0 || parsed.len() <= limit {
-        parsed
-    } else {
-        parsed[parsed.len() - limit..].to_vec()
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut records = std::collections::VecDeque::new();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if let Ok(record) = serde_json::from_str::<Value>(&line) {
+            if limit != 0 && records.len() == limit {
+                records.pop_front();
+            }
+            records.push_back(record);
+        }
     }
+    records.into()
 }

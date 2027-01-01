@@ -66,6 +66,7 @@ export function createTerminalController({
   }
 
   function syncSize(paneId, cols, rows) {
+    if (state.canManage === false) return;
     const ptyCols = ptyColsForTerminal(cols);
     const ptyRows = Math.max(1, rows);
     const key = `${ptyCols}x${ptyRows}`;
@@ -157,6 +158,7 @@ export function createTerminalController({
     const appearance = getAppearance();
     const terminal = new globalThis.Terminal({
       allowProposedApi: false,
+      disableStdin: state.canInput === false,
       convertEol: true,
       customGlyphs: true,
       cursorBlink: true,

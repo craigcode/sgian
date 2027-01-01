@@ -2252,6 +2252,54 @@ pub(crate) fn control_ledger(
     Ok(())
 }
 
+/// Require a complete independently verified chain, including across IPC
+/// page boundaries. Older daemons return all items in their first response.
+pub(crate) fn verify_remote_ledger(
+    pane_id: &str,
+    mut fetch: impl FnMut(LedgerCursor) -> Result<Value, String>,
+) -> Result<LedgerSummary, String> {
+    let mut cursor = LedgerCursor::default();
+    let mut summary = LedgerSummary::default();
+    let mut expected = None;
+    loop {
+        let response = fetch(cursor)?;
+        if response["pane_id"] != pane_id {
+            return Err("unexpected pane in ledger response".into());
+        }
+        if expected.is_none() {
+            if response["ok"] != true {
+                return Err("missing verification result".into());
+            }
+            expected = Some(
+                serde_json::from_value::<LedgerSummary>(response.clone())
+                    .map_err(|_| "missing ledger summary")?,
+            );
+        }
+        let items = response["items"].as_array().ok_or("missing ledger items")?;
+        summary
+            .verify_items(items, Some(pane_id))
+            .map_err(|e| e.describe(pane_id))?;
+        if response["next"].is_null() {
+            if expected.as_ref() != Some(&summary) {
+                return Err(
+                    "independent ledger verification disagrees with the daemon summary".into(),
+                );
+            }
+            return Ok(summary);
+        }
+        let next: LedgerCursor = serde_json::from_value(response["next"].clone())
+            .map_err(|_| "invalid ledger cursor")?;
+        if items.is_empty()
+            || next.offset <= cursor.offset
+            || next.offset >= next.end
+            || (cursor.end != 0 && next.end != cursor.end)
+        {
+            return Err("inconsistent ledger cursor".into());
+        }
+        cursor = next;
+    }
+}
+
 /// Remote `ctl ledger` over `DaemonRequest::PaneLedger` (`--machine <name>` /
 /// `SGIAN_CLIENT_TOKEN`). When `--verify` is passed, the client ALSO independently
 /// re-computes the cryptographic SHA-256 hash chain over every returned record.
@@ -2270,24 +2318,14 @@ pub(crate) fn control_ledger_remote(
             }
         }
     };
-    let resp: Value = client.request(DaemonRequest::PaneLedger {
-        pane_id: pane_id.clone(),
-        limit: if parsed.verify { 0 } else { parsed.limit },
-        verify: parsed.verify,
-    })?;
     if parsed.verify {
-        let items = resp["items"].as_array().cloned().unwrap_or_default();
-        let summary = ledger_verify_records(&items).map_err(|broken| {
-            format!(
-                "ledger break in {} at line {}{}: {}",
-                pane_id,
-                broken.line,
-                broken
-                    .seq
-                    .map(|seq| format!(" (seq {seq})"))
-                    .unwrap_or_default(),
-                broken.reason
-            )
+        let summary = verify_remote_ledger(&pane_id, |cursor| {
+            client.request(DaemonRequest::PaneLedger {
+                pane_id: pane_id.clone(),
+                limit: 0,
+                verify: true,
+                page: Some(cursor),
+            })
         })?;
         if json_output {
             return write_json_stdout(&json!({
@@ -2311,6 +2349,12 @@ pub(crate) fn control_ledger_remote(
         )
         .map_err(|error| format!("failed to write stdout: {error}"));
     }
+    let resp: Value = client.request(DaemonRequest::PaneLedger {
+        pane_id,
+        limit: parsed.limit,
+        verify: false,
+        page: None,
+    })?;
     let records = resp["records"].as_array().cloned().unwrap_or_default();
     if json_output {
         return write_json_stdout(&records);
@@ -3590,6 +3634,10 @@ pub(crate) fn control_send_input(client: &DaemonClient, args: &[String]) -> Resu
         }
         let text = args[1..].join(" ");
         client.request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease {
+                holder: Some(holder.unwrap_or_else(|| effective_holder(client))),
+                generation,
+            },
             message_id: None,
             pane_id: status.pane.id,
             text,
@@ -3619,6 +3667,8 @@ pub(crate) fn control_interrupt(client: &DaemonClient, args: &[String]) -> Resul
     if has_help_flag(args) {
         return print_control_help();
     }
+    let (holder, args) = parse_as_flag(args)?;
+    let (generation, args) = parse_generation_flag(&args)?;
     if args.len() > 1 {
         return Err(format!("unexpected argument for interrupt: {}", args[1]));
     }
@@ -3632,6 +3682,10 @@ pub(crate) fn control_interrupt(client: &DaemonClient, args: &[String]) -> Resul
         ));
     }
     client.request::<CommandOk>(DaemonRequest::InterruptAgent {
+        lease: AgentLease {
+            holder: Some(holder.unwrap_or_else(|| effective_holder(client))),
+            generation,
+        },
         pane_id: status.pane.id,
     })?;
     Ok(())
@@ -5897,99 +5951,76 @@ pub(crate) fn control_diagnostic(
         return Err(format!("unexpected argument for diagnostic: {extra}"));
     }
     let status: VerboseStatus = client.request(DaemonRequest::StatusVerbose)?;
-    let panes: PaneList = client.request(DaemonRequest::ListPanes)?;
-    let found: Value = client.request(DaemonRequest::Find {
-        command: None,
-        title: None,
-        cwd: None,
-        state: None,
-    })?;
     let log_path = client.data_dir.join(LOG_FILE);
-    let log_tail = read_scrubbed_log_tail(&log_path, 200);
-    let find_by_id: HashMap<String, &Value> = found
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            entry
-                .get("id")
-                .and_then(|id| id.as_str())
-                .map(|id| (id.to_string(), entry))
-        })
-        .collect();
-    let pane_summaries: Vec<Value> = panes
-        .panes
-        .iter()
-        .map(|pane_status| {
-            let meta = find_by_id.get(&pane_status.pane.id);
-            json!({
-                "id": pane_status.pane.id,
-                "title": pane_status.pane.title,
-                "kind": pane_status.pane.kind,
-                "state": pane_status.state,
-                "agent": meta.and_then(|m| m.get("agent")).cloned().unwrap_or(Value::Null),
-                "attention": meta.and_then(|m| m.get("attention")).cloned().unwrap_or(Value::Null),
-            })
-        })
-        .collect();
-    let report = json!({
-        "version": env!("CARGO_PKG_VERSION"),
-        "generated_at_ms": now_millis(),
-        "cwd": status.cwd,
-        "uptime_secs": status.uptime_secs,
-        "subscribers": status.subscribers,
-        "active_pane_id": status.active_pane_id,
-        "config": status.config,
-        "panes": pane_summaries,
-        "daemon_log_tail": log_tail,
-        "notes": [
-            "env values omitted; profile env values omitted",
-            "agent conversation logs and PTY scrollback are not included",
-            "daemon_log_tail lines matching a secret-ish denylist are replaced with [redacted]; this is best-effort, not a guarantee",
-        ],
-    });
-    // Always JSON — this is a machine/support artifact (`--json` is optional).
+    let report = diagnostic_report(&status, &log_path);
     let _ = json_output;
     write_json_stdout(&report)
 }
 
-/// Last `max_lines` of daemon.log with obvious secret-bearing lines redacted.
-pub(crate) fn read_scrubbed_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
-    let Some(contents) = read_log_file_bounded(path) else {
-        return Vec::new();
-    };
-    let lines: Vec<&str> = contents.lines().collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..]
+/// Support exports are shared outside the workspace. Select only structured
+/// fields, including when reading logs from a version that recorded raw output.
+pub(crate) fn diagnostic_report(status: &VerboseStatus, log_path: &Path) -> Value {
+    let panes: Vec<Value> = status
+        .panes
         .iter()
-        .map(|line| scrub_diagnostic_log_line(line))
-        .collect()
-}
-
-pub(crate) fn scrub_diagnostic_log_line(line: &str) -> String {
-    let lower = line.to_ascii_lowercase();
-    let suspicious = [
-        "token",
-        "authorization",
-        "password",
-        "secret",
-        "api_key",
-        "apikey",
-        "cookie",
-        "credential",
-        "bearer ",
-        "private key",
-        "begin rsa",
-        "begin openssh",
-        "aws_secret",
-        "sig=",
-        "x-api-key",
-    ];
-    if suspicious.iter().any(|needle| lower.contains(needle)) {
-        "[redacted]".to_string()
-    } else {
-        line.to_string()
-    }
+        .map(|p| {
+            json!({
+                "id": p.pane.id,
+                "kind": p.pane.kind,
+                "state": p.state,
+            })
+        })
+        .collect();
+    let config = &status.config;
+    let log = read_log_file_bounded(log_path).unwrap_or_default();
+    // Return only known event names. Never copy the matched line or any
+    // fields supplied by a provider, profile or user.
+    let mut events: Vec<_> = log
+        .lines()
+        .rev()
+        .take(200)
+        .filter_map(|line| {
+            const EVENTS: &[&str] = &[
+                "agent_stderr",
+                "agent_line_malformed",
+                "agent_init_write_failed",
+                "bootstrap_spawn_failed",
+                "config_malformed",
+                "config_reload_skipped",
+                "config_reloaded",
+                "daemon_shutdown",
+                "pane_end",
+                "persist_failed",
+                "protocol_error",
+                "workspace_corrupt",
+            ];
+            line.split_ascii_whitespace().find_map(|field| {
+                let event = field.strip_prefix("event=")?.trim_matches('"');
+                EVENTS.iter().copied().find(|name| *name == event)
+            })
+        })
+        .collect();
+    events.reverse();
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "generated_at_ms": now_millis(),
+        "uptime_secs": status.uptime_secs,
+        "subscribers": status.subscribers,
+        "active_pane_id": status.active_pane_id,
+        "config": {
+            "idle_shutdown_secs": config["idle_shutdown_secs"].as_u64(),
+            "restore_policy": config["restore_policy"].as_str().filter(|policy|
+                matches!(*policy, "auto_respawn" | "restore_on_demand")),
+            "profile_count": config["profiles"].as_array().map(Vec::len),
+            "scrub_env_count": config["scrub_env"].as_array().map(Vec::len),
+        },
+        "panes": panes,
+        "daemon_log_tail": events,
+        "notes": [
+            "Only selected event names from the last 200 log lines are included.",
+            "Paths, pane titles, shell arguments, environment values and conversation text are omitted.",
+        ],
+    })
 }
 
 /// Bounded pipe reader for `ctl process`: keep at most `cap` bytes (tail) while
@@ -6426,11 +6457,15 @@ Commands (PANE is a pane id or title; defaults to the active pane):
                                   output (fed the same payload) or a compact
                                   default line. Always exits 0; --json prints
                                   the daemon's answer instead.
-  serve [--port N] [--allow-write]
+  serve [--port N] [--allow-write | --allow-management]
                                 Host the web client on http://127.0.0.1:N
                                   (default 8321) for a device that reaches this
-                                  machine over `ssh -L`. Read-only unless
-                                  --allow-write; acts as this process's
+                                  machine over `ssh -L`. Read-only by default.
+                                  --allow-write enables input, agent controls
+                                  and leases. --allow-management also enables
+                                  pane changes and repository operations
+                                  including push, restore and removal.
+                                  Uses this process's
                                   credential (SGIAN_CLIENT_TOKEN) or the
                                   workspace token. Never binds beyond loopback.
   identity [list]               Issued client credentials (id, holder, scopes)
@@ -6532,7 +6567,8 @@ Commands (PANE is a pane id or title; defaults to the active pane):
                                 Print a pane's hash-chained lease ledger (JSONL).
                                   --verify walks the chain and names the first break.
                                   A closed pane's ledger is readable by literal id.
-  interrupt [PANE]              Interrupt an agent pane's current turn
+  interrupt [PANE] [--as HOLDER] [--generation N]
+                                Interrupt an agent pane's current turn
                                   (agent panes only; for shells send a Ctrl-C)
   attach [PANE]                 Stream a pane's output (alias: pane attach)
   logs [-n N] [--follow]        Tail the structured daemon log

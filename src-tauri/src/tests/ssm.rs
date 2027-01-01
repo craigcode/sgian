@@ -1,6 +1,9 @@
 use super::*;
+#[cfg(unix)]
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(unix)]
 use std::net::{Shutdown, TcpListener, TcpStream};
+#[cfg(unix)]
 use std::sync::atomic::AtomicI64;
 
 #[test]
@@ -400,6 +403,27 @@ fn client_lease_tracker_models_requested_and_releasing_round_trips() {
     tracker.begin_release(210).unwrap();
     tracker.confirm_released();
     assert_eq!(*tracker.phase(), ClientLeasePhase::Unheld);
+}
+
+#[test]
+fn ssm_windows_capture_helper_is_native_and_replaces_legacy_batch_file() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("shim & helper");
+    fs::create_dir(&dir).unwrap();
+    let script = dir.join("session-manager-plugin.cmd");
+    let exe = root.path().join("sgian.exe");
+    fs::write(&script, "legacy").unwrap();
+    fs::write(&exe, "fake native image").unwrap();
+    for _ in 0..2 {
+        install_windows_capture_shim(&dir, &exe).unwrap();
+        assert!(!script.exists());
+        let installed = dir.join("session-manager-plugin.exe");
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "fake native image");
+        assert!(is_ssm_plugin_capture_invocation(&[
+            installed.display().to_string(),
+            r#"{"StreamUrl":"wss://example.invalid/?a=1&b=%2F"}"#.to_string(),
+        ]));
+    }
 }
 
 #[test]
@@ -1658,6 +1682,7 @@ fn ssm_mock_mgs_websocket_blip_resumes_session_and_verifies_remote_ledger() {
     loop {
         let ledger_resp: Value = remote_client
             .request(DaemonRequest::PaneLedger {
+                page: None,
                 pane_id: initial_pane_id.clone(),
                 limit: 0,
                 verify: false,
@@ -1702,6 +1727,7 @@ fn ssm_mock_mgs_websocket_blip_resumes_session_and_verifies_remote_ledger() {
     loop {
         let verified: Value = remote_client
             .request(DaemonRequest::PaneLedger {
+                page: None,
                 pane_id: initial_pane_id.clone(),
                 limit: 0,
                 verify: true,
@@ -1740,6 +1766,7 @@ fn ssm_mock_mgs_websocket_blip_resumes_session_and_verifies_remote_ledger() {
     let term_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Ok(verified) = remote_client.request::<Value>(DaemonRequest::PaneLedger {
+            page: None,
             pane_id: initial_pane_id.clone(),
             limit: 0,
             verify: true,

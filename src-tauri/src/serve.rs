@@ -1084,6 +1084,8 @@ pub(crate) fn run_daemon_with_config_and_warnings(
     }
     drop(tcp_listener);
     drop(listener);
+    // One final retry if a revocation failed shortly before shutdown.
+    server.expire_credentials();
     // Final persist is UNCONDITIONAL (L16): gating on take_dirty raced an
     // in-flight handler's mark_dirty, silently dropping its state on shutdown.
     // persist() reads current state, so an unconditional write is always right;
@@ -1373,7 +1375,7 @@ pub(crate) fn begin_subscription(
     send_ack: bool,
     credential: Option<&str>,
 ) -> Option<u64> {
-    let sub_id = match server.register_subscription(stream, wire_version, credential) {
+    let sub_id = match server.register_subscription(stream, wire_version, credential, send_ack) {
         Ok(id) => id,
         Err((reason, mut stream)) => {
             // Revoked credential or subscriber cap: report a clean error on the
@@ -1393,14 +1395,6 @@ pub(crate) fn begin_subscription(
             return None;
         }
     };
-    // The ack rides the subscriber's own ordered queue as the FIRST payload,
-    // enqueued only after add_subscriber returned: once the client reads it,
-    // registration is a fact and no later broadcast can be missed (M8).
-    if send_ack {
-        server
-            .router
-            .send_to_subscriber(sub_id, &DaemonEvent::SubscribeAck);
-    }
     if let Ok(snapshot) = server.snapshot() {
         for (pane_id, state) in &snapshot.pane_states {
             if *state == PaneRuntimeState::Ended {

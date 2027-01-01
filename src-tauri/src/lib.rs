@@ -551,6 +551,81 @@ pub struct WorkspaceSnapshot {
     pub agent_queues: HashMap<String, Vec<QueuedPrompt>>,
 }
 
+impl WorkspaceSnapshot {
+    /// Leave space for the IPC envelope and header. Count escaped JSON bytes
+    /// without building a second copy of a large workspace in memory.
+    fn into_frame_result(mut self) -> Result<Value, String> {
+        const LIMIT: usize = MAX_FRAME_BYTES as usize - 128;
+        if encoded_size(&self)? <= LIMIT {
+            return Ok(json!(self));
+        }
+
+        // Keep every queue entry and its removal id. Only the snapshot's
+        // preview is shortened. The live prompt is never modified.
+        let mut histories = std::mem::take(&mut self.agent_events);
+        if encoded_size(&self.agent_queues)? > LIMIT / 4 || encoded_size(&self)? > LIMIT {
+            for prompt in self.agent_queues.values_mut().flatten() {
+                if prompt.text.len() > 512 {
+                    let preview = utf8_prefix_max_bytes(&prompt.text, 512);
+                    prompt.text = format!("{preview}… [truncated]");
+                }
+            }
+        }
+        if encoded_size(&self)? > LIMIT {
+            self.scrollback.clear();
+        }
+
+        // Keep a recent suffix per pane, sharing the remaining space. Charge
+        // each object's key, colon, brackets and separators as well as events.
+        let mut remaining = LIMIT.saturating_sub(encoded_size(&self)?);
+        let mut panes_left = histories.len();
+        for pane in &self.panes {
+            let Some(mut events) = histories.remove(&pane.id) else {
+                continue;
+            };
+            let allowance = remaining / panes_left;
+            panes_left -= 1;
+            let mut bytes = encoded_size(&pane.id)? + 4;
+            let mut start = events.len();
+            for event in events.iter().rev() {
+                let next = encoded_size(event)? + 1;
+                if bytes + next > allowance {
+                    break;
+                }
+                bytes += next;
+                start -= 1;
+            }
+            if start != events.len() {
+                remaining -= bytes;
+                events.drain(..start);
+                self.agent_events.insert(pane.id.clone(), events);
+            }
+        }
+        if encoded_size(&self)? > LIMIT {
+            return Err("workspace metadata exceeds the IPC frame limit".into());
+        }
+        Ok(json!(self))
+    }
+}
+
+fn encoded_size(value: &impl Serialize) -> Result<usize, String> {
+    #[derive(Default)]
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut bytes = Count::default();
+    serde_json::to_writer(&mut bytes, value).map_err(|error| error.to_string())?;
+    Ok(bytes.0)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CommandOk {
     pub ok: bool,
@@ -1465,6 +1540,28 @@ pub(crate) fn client_timeout(request: &DaemonRequest) -> Duration {
     }
 }
 
+/// Agent controls carry the same optional attribution and stale-write
+/// protection as keyboard input. Older clients omit both fields.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct AgentLease {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    holder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<u64>,
+}
+
+impl DaemonRequest {
+    fn agent_control(&mut self) -> Option<(&str, &mut AgentLease)> {
+        match self {
+            Self::SendAgentMessage { pane_id, lease, .. }
+            | Self::AgentApproval { pane_id, lease, .. }
+            | Self::InterruptAgent { pane_id, lease }
+            | Self::RemoveQueuedAgentMessage { pane_id, lease, .. } => Some((pane_id, lease)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum DaemonRequest {
@@ -1595,6 +1692,8 @@ enum DaemonRequest {
     /// `--machine` clients can inspect and cryptographically verify `ledger/<pane>.jsonl`
     /// without direct filesystem access (#115).
     PaneLedger {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<LedgerCursor>,
         pane_id: String,
         #[serde(default)]
         limit: usize,
@@ -1850,6 +1949,18 @@ enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last: Option<usize>,
     },
+    /// Previous page of this pane's normalized events, in sequence order.
+    AgentHistory {
+        pane_id: String,
+        #[serde(default)]
+        before_seq: Option<u64>,
+    },
+    /// Render the pane for an MCP reader, redacting before selecting its tail.
+    McpPaneRead {
+        pane_id: String,
+        #[serde(default)]
+        last: Option<usize>,
+    },
     UpdateWorkspaceLayout {
         layout: Value,
     },
@@ -1951,6 +2062,8 @@ enum DaemonRequest {
     /// no live one (ended/never-spawned), resuming the recorded CLI session.
     SendAgentMessage {
         pane_id: String,
+        #[serde(flatten)]
+        lease: AgentLease,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
@@ -1961,6 +2074,8 @@ enum DaemonRequest {
     /// ids are an error.
     AgentApproval {
         pane_id: String,
+        #[serde(flatten)]
+        lease: AgentLease,
         request_id: String,
         allow: bool,
         message: Option<String>,
@@ -2001,12 +2116,16 @@ enum DaemonRequest {
     /// process stays alive for later messages. Agent panes only.
     InterruptAgent {
         pane_id: String,
+        #[serde(flatten)]
+        lease: AgentLease,
     },
     /// Take one waiting prompt off an agent pane's queue, by the `id` the
     /// `agent_queue` event gave it. Fails if it is no longer waiting (it was
     /// sent, or removed already).
     RemoveQueuedAgentMessage {
         pane_id: String,
+        #[serde(flatten)]
+        lease: AgentLease,
         id: String,
     },
     /// (ENHANCEMENTS §3) Run argv directly in the daemon (non-PTY) with exact
@@ -2159,6 +2278,8 @@ enum DaemonEvent {
     LeaseState {
         pane_id: String,
         transition: LeaseTransition,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
         holder: Option<String>,
         since_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2895,9 +3016,8 @@ struct DaemonServer {
     /// Per-pane hash-chained ledgers (`ledger/<pane-id>.jsonl`), shared with
     /// the router; kept across pane close. docs/design/keyboard-lease-and-ledger.md.
     ledger: Arc<Mutex<LedgerSink>>,
-    /// Held keyboard leases. A LEAF lock: taken alone, never while holding
-    /// registry/terminals, and dropped before either is acquired (persist()
-    /// takes it last, after registry → terminals).
+    /// Taken alone or after registry → terminals for persistence. A lease
+    /// transition can take the ledger last, never registry or terminals.
     leases: Arc<Mutex<HashMap<String, HeldLease>>>,
     workspace_key: String,
     /// The workspace directory: the default root for a project's notes.
@@ -2982,15 +3102,41 @@ struct DaemonServer {
     /// Set while a pass over the agent prompt queues is running, so the
     /// daemon loop starts one at a time.
     agent_queue_draining: AtomicBool,
-    /// (M6) Issued client credentials, mirrored to `clients.json`. Leaf lock.
+    /// Taken after leases, never across I/O. An agent command pins the
+    /// checked lease (or absence of a lease) until the handler returns.
+    active_agent_controls: Mutex<HashMap<String, usize>>,
+    /// Serializes credential changes through durable replacement of clients.json.
+    /// Registration and revocation take the router's subscriber lock last.
     clients: Mutex<ClientsFile>,
     clients_path: PathBuf,
-    /// Live subscriptions per credential id, so a revocation can end the
-    /// event streams a credential opened, not only its next request. Leaf lock.
-    credential_subscribers: Mutex<HashMap<String, Vec<u64>>>,
     /// The next lease generation (see `HeldLease::generation`); seeded above
     /// every persisted lease so numbers never repeat across restarts.
     next_lease_generation: AtomicU64,
+}
+
+struct ActiveAgentControl<'a> {
+    counts: &'a Mutex<HashMap<String, usize>>,
+    pane_id: String,
+}
+
+impl Drop for ActiveAgentControl<'_> {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = counts.get_mut(&self.pane_id) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.pane_id);
+            }
+        }
+    }
+}
+
+/// A serialized snapshot. Take/release stage their change here and keep the
+/// original lease authoritative until both durable writes succeed.
+struct PendingWorkspace<'a> {
+    snapshot: PersistedWorkspace,
+    leases: MutexGuard<'a, HashMap<String, HeldLease>>,
+    _persist: MutexGuard<'a, ()>,
 }
 
 /// Removes a pane's in-flight spawn marker and wakes any ensure/restart
@@ -3182,7 +3328,7 @@ impl DaemonServer {
             .map(|(pane_id, _)| pane_id.clone())
             .collect();
         terminals.seed_ended_panes(&ended_pane_ids);
-        let grants = Arc::new(GrantStore::new(&cwd_for_notes));
+        let grants = Arc::new(GrantStore::new(&cwd_for_notes, &data_dir));
         terminals.set_grant_store(Arc::clone(&grants));
 
         // Determine whether panes should be auto-spawned on the first BootstrapWorkspace
@@ -3245,9 +3391,9 @@ impl DaemonServer {
             grants,
             agent_usage,
             agent_queue_draining: AtomicBool::new(false),
+            active_agent_controls: Mutex::new(HashMap::new()),
             clients: Mutex::new(clients),
             clients_path,
-            credential_subscribers: Mutex::new(HashMap::new()),
             // Members that no longer exist are dropped on load, like leases.
             projects: Mutex::new(
                 projects
@@ -3575,6 +3721,7 @@ impl DaemonServer {
         pane_id: &str,
         limit: usize,
         verify: bool,
+        page: Option<LedgerCursor>,
     ) -> Result<Value, String> {
         Self::validate_ledger_pane_key(pane_id)?;
         let dir = self
@@ -3585,25 +3732,32 @@ impl DaemonServer {
             .clone();
         let path = ledger_path(&dir, pane_id);
         if verify {
-            return match ledger_verify(&path) {
-                Ok(summary) => Ok(json!({
-                    "pane_id": pane_id,
-                    "ok": true,
-                    "records": summary.records,
-                    "head": summary.head,
-                    "items": read_ledger_tail(&path, 0),
-                })),
-                Err(broken) => Err(format!(
-                    "ledger break in {} at line {}{}: {}",
-                    pane_id,
-                    broken.line,
-                    broken
-                        .seq
-                        .map(|seq| format!(" (seq {seq})"))
-                        .unwrap_or_default(),
-                    broken.reason
-                )),
+            let cursor = page.unwrap_or_default();
+            let budget = if page.is_some() {
+                LEDGER_PAGE_BYTES
+            } else {
+                LEDGER_FRAME_BUDGET
             };
+            let chunk = scan_ledger(&path, cursor, budget).map_err(|e| e.describe(pane_id))?;
+            if page.is_none() && chunk.next.is_some() {
+                // A legacy verifier must never mistake a prefix for the full ledger.
+                return Err(
+                    "ledger exceeds one frame; use a client with paged verification".into(),
+                );
+            }
+            let mut result = json!({"pane_id": pane_id, "items": chunk.items});
+            if let Some(next) = chunk.next {
+                result["next"] = json!(next);
+            }
+            if cursor == LedgerCursor::default() {
+                result["ok"] = json!(true);
+                result["records"] = json!(chunk.summary.records);
+                result["head"] = json!(chunk.summary.head);
+            }
+            return Ok(result);
+        }
+        if page.is_some() {
+            return Err("ledger paging requires verify".into());
         }
         let capped_limit = if limit == 0 {
             0
@@ -4040,6 +4194,36 @@ impl DaemonServer {
         git::plain_canonical(&root)
     }
 
+    /// Read-only clients may select the workspace, one of its panes or a
+    /// managed worktree by name. Never run git in an arbitrary directory
+    /// supplied by a reader, even for a status or list request.
+    fn restrict_reader_repo(&self, request: &mut DaemonRequest) -> Result<(), String> {
+        let repo = match request {
+            DaemonRequest::WorktreeList { repo } => repo,
+            DaemonRequest::GitDiff { target, .. }
+            | DaemonRequest::CheckpointList { target }
+            | DaemonRequest::GitBranchStatus { target }
+            | DaemonRequest::PrStatus { target } => &mut target.repo,
+            _ => return Ok(()),
+        };
+        // Normalize an explicit workspace selector back to the trusted
+        // default. Avoid resolving any reader-supplied path on the host.
+        if let Some(path) = repo.take() {
+            let path = path.trim();
+            if !path.is_empty()
+                && path != "."
+                && Path::new(path) != self.cwd
+                && git::plain_canonical(&self.cwd).as_deref() != Ok(Path::new(path))
+            {
+                return Err(
+                    "read-only credential: select the workspace, a pane or a managed worktree"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// A request's `repo`: a directory relative to the workspace (or
     /// absolute); the workspace itself when absent.
     fn resolve_repo_dir(&self, repo: Option<&str>) -> Result<PathBuf, String> {
@@ -4169,7 +4353,6 @@ impl DaemonServer {
         let repo_key = Self::git_ledger_key(repo)
             .ok_or_else(|| "could not identify the repository".to_string())?;
         let data_dir = self.data_dir();
-        let mut approvals = worktree_setup::Approvals::load(&data_dir)?;
         if let Some(approve) = approve {
             if approve.trim() != script.hash {
                 return Err(format!(
@@ -4177,8 +4360,7 @@ impl DaemonServer {
                     worktree_setup::SETUP_FILE
                 ));
             }
-            if approvals.approve(&repo_key, &script.hash) {
-                approvals.save(&data_dir)?;
+            if worktree_setup::Approvals::approve_in(&data_dir, &repo_key, &script.hash)? {
                 self.ledger_git(
                     repo,
                     None,
@@ -4186,8 +4368,8 @@ impl DaemonServer {
                     json!({ "file": worktree_setup::SETUP_FILE, "hash": script.hash }),
                 );
             }
-        }
-        if !approvals.is_approved(&repo_key, &script.hash) {
+        } else if !worktree_setup::Approvals::load(&data_dir)?.is_approved(&repo_key, &script.hash)
+        {
             return Ok(json!({
                 "file": worktree_setup::SETUP_FILE,
                 "hash": script.hash,
@@ -4856,7 +5038,10 @@ impl DaemonServer {
                         .is_ok_and(|terminals| terminals.is_live(pane_id));
                     if is_live
                         && self
-                            .handle_send_agent_message(pane_id, &prompt_line, None)
+                            .begin_agent_control(pane_id, &AgentLease::default())
+                            .and_then(|_control| {
+                                self.handle_send_agent_message(pane_id, &prompt_line, None)
+                            })
                             .is_ok()
                     {
                         Some(prompt_line.len())
@@ -5274,9 +5459,13 @@ impl DaemonServer {
     /// internal callers pass `None` via `handle`.
     fn handle_with_peer(
         &self,
-        request: DaemonRequest,
+        mut request: DaemonRequest,
         peer: Option<&TransportStream>,
     ) -> Result<Value, String> {
+        let _control = request
+            .agent_control()
+            .map(|(pane_id, lease)| self.begin_agent_control(pane_id, lease))
+            .transpose()?;
         match request {
             DaemonRequest::Ping => Ok(json!(CommandOk { ok: true })),
             DaemonRequest::BootstrapWorkspace => {
@@ -5300,7 +5489,7 @@ impl DaemonServer {
                 if spawned || self.dirty.swap(false, Ordering::SeqCst) {
                     self.persist()?;
                 }
-                Ok(json!(snapshot))
+                snapshot.into_frame_result()
             }
             DaemonRequest::ListPanes => Ok(json!(self.pane_list()?)),
             DaemonRequest::PaneStatus { pane_id } => Ok(json!(self.pane_status(&pane_id)?)),
@@ -5334,7 +5523,7 @@ impl DaemonServer {
                 // Otherwise closing any pane makes surviving Droid panes look
                 // like legacy/default-Claude panes until the next bootstrap.
                 let snapshot = self.snapshot()?;
-                Ok(json!(snapshot))
+                snapshot.into_frame_result()
             }
             DaemonRequest::RenamePane { pane_id, title } => {
                 let pane = {
@@ -5611,7 +5800,8 @@ impl DaemonServer {
                 pane_id,
                 limit,
                 verify,
-            } => self.handle_pane_ledger(&pane_id, limit, verify),
+                page,
+            } => self.handle_pane_ledger(&pane_id, limit, verify, page),
             DaemonRequest::SessionEvent {
                 pane_id,
                 event,
@@ -5745,6 +5935,16 @@ impl DaemonServer {
                     "lines": slice,
                 }))
             }
+            DaemonRequest::AgentHistory {
+                pane_id,
+                before_seq,
+            } => {
+                if self.lock_registry()?.pane_kind(&pane_id) != Some(PaneKind::Agent) {
+                    return Err(format!("agent pane not found: {pane_id}"));
+                }
+                agent_history_page(&self.agents_dir, &pane_id, before_seq)
+            }
+            DaemonRequest::McpPaneRead { pane_id, last } => self.mcp_pane_read(&pane_id, last),
             DaemonRequest::UpdateWorkspaceLayout { layout } => {
                 let encoded = serde_json::to_vec(&layout)
                     .map_err(|error| format!("invalid layout: {error}"))?;
@@ -5860,15 +6060,17 @@ impl DaemonServer {
                 pane_id,
                 text,
                 message_id,
+                ..
             } => self.handle_send_agent_message(&pane_id, &text, message_id.as_deref()),
             DaemonRequest::AgentApproval {
                 pane_id,
                 request_id,
                 allow,
                 message,
+                ..
             } => self.handle_agent_approval(&pane_id, &request_id, allow, message),
-            DaemonRequest::InterruptAgent { pane_id } => self.handle_interrupt_agent(&pane_id),
-            DaemonRequest::RemoveQueuedAgentMessage { pane_id, id } => {
+            DaemonRequest::InterruptAgent { pane_id, .. } => self.handle_interrupt_agent(&pane_id),
+            DaemonRequest::RemoveQueuedAgentMessage { pane_id, id, .. } => {
                 self.handle_remove_queued_agent_message(&pane_id, &id)
             }
             DaemonRequest::ConsultAgents => self.handle_consult_agents(),
@@ -6544,10 +6746,14 @@ impl DaemonServer {
             let Ok(mut leases) = self.lock_leases() else {
                 return;
             };
+            let Ok(active) = self.active_agent_controls.lock() else {
+                return;
+            };
             let panes: Vec<String> = leases
                 .iter()
-                .filter(|(_, held)| {
-                    held.holder.starts_with(mcp::MCP_HOLDER_PREFIX)
+                .filter(|(pane_id, held)| {
+                    !active.contains_key(*pane_id)
+                        && held.holder.starts_with(mcp::MCP_HOLDER_PREFIX)
                         && now.saturating_sub(held.last_input_ms.unwrap_or(0).max(held.since_ms))
                             >= idle_ms
                 })
@@ -6587,6 +6793,7 @@ impl DaemonServer {
             self.router.broadcast(&DaemonEvent::LeaseState {
                 pane_id: pane_id.clone(),
                 transition: LeaseTransition::Revoked,
+                generation: None,
                 holder: None,
                 since_ms: None,
                 note: Some(why),
@@ -6657,13 +6864,44 @@ impl DaemonServer {
         holder: Option<&str>,
         generation: Option<u64>,
     ) -> Result<(), String> {
+        self.authorize_lease_write(pane_id, holder, generation)
+            .map(drop)
+    }
+
+    fn begin_agent_control(
+        &self,
+        pane_id: &str,
+        lease: &AgentLease,
+    ) -> Result<ActiveAgentControl<'_>, String> {
+        let holder = lease.holder.as_deref().map(validate_holder).transpose()?;
+        // Register under the same lock used to check ownership. The guard
+        // allows concurrent controls (including interrupt) without holding
+        // the global leases lock while spawning or talking to providers.
+        let _leases = self.authorize_lease_write(pane_id, holder.as_deref(), lease.generation)?;
+        let mut active = self
+            .active_agent_controls
+            .lock()
+            .map_err(|_| "agent control lock poisoned")?;
+        *active.entry(pane_id.to_owned()).or_default() += 1;
+        Ok(ActiveAgentControl {
+            counts: &self.active_agent_controls,
+            pane_id: pane_id.to_owned(),
+        })
+    }
+
+    fn authorize_lease_write(
+        &self,
+        pane_id: &str,
+        holder: Option<&str>,
+        generation: Option<u64>,
+    ) -> Result<MutexGuard<'_, HashMap<String, HeldLease>>, String> {
         self.expire_idle_agent_leases();
         let policy = self.lease_policy();
         let mut leases = self.lock_leases()?;
         let verdict = can_write(policy, leases.get(pane_id), holder)
             .and_then(|_| check_generation(leases.get(pane_id), generation));
         match verdict {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(leases),
             Err(refusal) => {
                 if let Some(held) = leases.get_mut(pane_id) {
                     held.refused_writes = held.refused_writes.saturating_add(1);
@@ -6687,6 +6925,46 @@ impl DaemonServer {
         }
     }
 
+    fn commit_lease(
+        &self,
+        pending: &mut PendingWorkspace<'_>,
+        pane_id: &str,
+        next: Option<HeldLease>,
+        records: Vec<(&str, Value)>,
+    ) -> Result<(), String> {
+        if self
+            .active_agent_controls
+            .lock()
+            .map_err(|_| "agent control lock poisoned")?
+            .contains_key(pane_id)
+        {
+            return Err(format!(
+                "agent control in progress ({pane_id}); retry the lease change"
+            ));
+        }
+        if !pending.snapshot.panes.iter().any(|pane| pane.id == pane_id) {
+            return Err(format!("pane not found: {pane_id}"));
+        }
+        if let Some(lease) = &next {
+            pending
+                .snapshot
+                .leases
+                .insert(pane_id.into(), lease.clone());
+        } else {
+            pending.snapshot.leases.remove(pane_id);
+        }
+        self.ledger
+            .lock()
+            .map_err(|_| "ledger lock poisoned")?
+            .commit_lease(pane_id, records, || self.save_workspace(&pending.snapshot))?;
+        if let Some(lease) = next {
+            pending.leases.insert(pane_id.into(), lease);
+        } else {
+            pending.leases.remove(pane_id);
+        }
+        Ok(())
+    }
+
     fn handle_take_lease(
         &self,
         pane_id: &str,
@@ -6702,29 +6980,19 @@ impl DaemonServer {
             Some(reason) => Some(validate_bounded_text(reason, "why", LEASE_WHY_MAX_BYTES)?),
             None => None,
         };
+        let policy = self.lease_policy();
+        let mut pending = self.prepare_workspace()?;
         let now = now_millis();
-        let (outcome, previous) = {
-            let mut leases = self.lock_leases()?;
-            let outcome = can_take(leases.get(pane_id), &holder, force, why.as_deref())?;
-            let previous = leases.get(pane_id).cloned();
-            if outcome != TakeOutcome::AlreadyHeld {
-                let generation = self.next_lease_generation.fetch_add(1, Ordering::SeqCst);
-                let mut held = HeldLease::new(&holder, now, generation);
-                held.why = why.clone();
-                leases.insert(pane_id.to_string(), held);
-            }
-            (outcome, previous)
-        };
+        let previous = pending.leases.get(pane_id);
+        let outcome = can_take(previous, &holder, force, why.as_deref())?;
         if outcome == TakeOutcome::AlreadyHeld {
-            return self.lease_info(pane_id).map(|info| json!(info));
+            return Ok(json!(LeaseInfo::from_lease(pane_id, policy, previous, now)));
         }
         // Ledger first: the record is the product. A force-take is two
         // records so the revoked holder's counters are not lost.
-        if let (TakeOutcome::Revoking { previous: revoked }, Some(prior)) =
-            (&outcome, previous.as_ref())
-        {
-            self.ledger_record(
-                pane_id,
+        let mut records = Vec::new();
+        if let (TakeOutcome::Revoking { previous: revoked }, Some(prior)) = (&outcome, previous) {
+            records.push((
                 "lease.revoked",
                 json!({
                     "holder": revoked,
@@ -6736,36 +7004,24 @@ impl DaemonServer {
                     "bytes_typed": prior.bytes_typed,
                     "refused_writes": prior.refused_writes,
                 }),
-            )?;
+            ));
         }
-        self.ledger_record(
-            pane_id,
+        records.push((
             "lease.taken",
             json!({
                 "holder": holder,
                 "credential": credential,
                 "force": force,
                 "why": why,
-                "previous_holder": previous.as_ref().map(|prior| prior.holder.clone()),
+                "previous_holder": previous.map(|prior| &prior.holder),
             }),
-        )?;
-        if let Err(error) = self.persist() {
-            // Disk, memory, and clients must not diverge: revert the table and
-            // say so in the ledger (best-effort; the persist error is the one
-            // reported).
-            if let Ok(mut leases) = self.lock_leases() {
-                match previous {
-                    Some(prior) => leases.insert(pane_id.to_string(), prior),
-                    None => leases.remove(pane_id),
-                };
-            }
-            let _ = self.ledger_record(
-                pane_id,
-                "lease.revoked",
-                json!({ "holder": holder, "by": "daemon", "why": format!("persist failed: {error}") }),
-            );
-            return Err(error);
-        }
+        ));
+        let generation = self.next_lease_generation.fetch_add(1, Ordering::SeqCst);
+        let mut held = HeldLease::new(&holder, now, generation);
+        held.why = why.clone();
+        let info = LeaseInfo::from_lease(pane_id, policy, Some(&held), now);
+        self.commit_lease(&mut pending, pane_id, Some(held), records)?;
+        drop(pending.leases);
         if let TakeOutcome::Revoking { previous: revoked } = &outcome {
             tracing::info!(
                 workspace_key = %self.workspace_key,
@@ -6778,6 +7034,7 @@ impl DaemonServer {
             self.router.broadcast(&DaemonEvent::LeaseState {
                 pane_id: pane_id.to_string(),
                 transition: LeaseTransition::Revoked,
+                generation: None,
                 holder: None,
                 since_ms: None,
                 note: why.clone(),
@@ -6794,12 +7051,13 @@ impl DaemonServer {
         self.router.broadcast(&DaemonEvent::LeaseState {
             pane_id: pane_id.to_string(),
             transition: LeaseTransition::Taken,
+            generation: Some(generation),
             holder: Some(holder),
             since_ms: Some(now),
             note: None,
             why,
         });
-        self.lease_info(pane_id).map(|info| json!(info))
+        Ok(json!(info))
     }
 
     fn handle_release_lease(
@@ -6814,17 +7072,14 @@ impl DaemonServer {
         self.expire_idle_agent_leases();
         let holder = validate_holder(holder)?;
         let note = validate_bounded_text(note, "hand-back note", LEASE_NOTE_MAX_BYTES)?;
+        let policy = self.lease_policy();
+        let mut pending = self.prepare_workspace()?;
         let now = now_millis();
-        let released = {
-            let mut leases = self.lock_leases()?;
-            can_release(leases.get(pane_id), &holder)?;
-            check_generation(leases.get(pane_id), generation)?;
-            leases
-                .remove(pane_id)
-                .ok_or_else(|| format!("pane keyboard is not held ({pane_id})"))?
-        };
-        self.ledger_record(
-            pane_id,
+        let previous = pending.leases.get(pane_id);
+        can_release(previous, &holder)?;
+        check_generation(previous, generation)?;
+        let released = previous.ok_or_else(|| format!("pane keyboard is not held ({pane_id})"))?;
+        let records = vec![(
             "lease.released",
             json!({
                 "holder": holder,
@@ -6835,18 +7090,9 @@ impl DaemonServer {
                 "bytes_typed": released.bytes_typed,
                 "refused_writes": released.refused_writes,
             }),
-        )?;
-        if let Err(error) = self.persist() {
-            if let Ok(mut leases) = self.lock_leases() {
-                leases.insert(pane_id.to_string(), released);
-            }
-            let _ = self.ledger_record(
-                pane_id,
-                "lease.taken",
-                json!({ "holder": holder, "force": false, "why": format!("release persist failed: {error}") }),
-            );
-            return Err(error);
-        }
+        )];
+        self.commit_lease(&mut pending, pane_id, None, records)?;
+        drop(pending.leases);
         tracing::info!(
             workspace_key = %self.workspace_key,
             pane_id = %pane_id,
@@ -6854,17 +7100,19 @@ impl DaemonServer {
             holder = %holder,
             "keyboard lease released"
         );
-        // (M4) A bound pane's note also reaches the mission's inbox.
-        self.mirror_release_to_kranz(pane_id, &holder, &note);
         self.router.broadcast(&DaemonEvent::LeaseState {
             pane_id: pane_id.to_string(),
             transition: LeaseTransition::Released,
+            generation: None,
             holder: None,
             since_ms: None,
-            note: Some(note),
+            note: Some(note.clone()),
             why: None,
         });
-        self.lease_info(pane_id).map(|info| json!(info))
+        drop(pending._persist);
+        // (M4) A bound pane's note also reaches the mission's inbox.
+        self.mirror_release_to_kranz(pane_id, &holder, &note);
+        Ok(json!(LeaseInfo::from_lease(pane_id, policy, None, now)))
     }
 
     /// A closed pane's lease dies with it (pane ids are never reused). The
@@ -6892,6 +7140,7 @@ impl DaemonServer {
             self.router.broadcast(&DaemonEvent::LeaseState {
                 pane_id: pane_id.to_string(),
                 transition: LeaseTransition::Revoked,
+                generation: None,
                 holder: None,
                 since_ms: None,
                 note: Some("pane closed".to_string()),
@@ -7195,7 +7444,10 @@ impl DaemonServer {
     }
 
     fn identity_policy(&self) -> IdentityPolicy {
-        self.effective_config().identity_effective()
+        self.config
+            .read()
+            .map(|config| config.identity_effective())
+            .unwrap_or(IdentityPolicy::Required)
     }
 
     /// The gate `Subscribe` passes before it becomes an event stream: the same
@@ -7220,9 +7472,12 @@ impl DaemonServer {
         stream: TransportStream,
         wire_version: u16,
         credential: Option<&str>,
+        send_ack: bool,
     ) -> Result<u64, (String, TransportStream)> {
         let Some(id) = credential else {
-            return self.router.add_subscriber(stream, wire_version);
+            return self
+                .router
+                .add_subscriber_with_ack(stream, wire_version, None, send_ack);
         };
         let Ok(clients) = self.clients.lock() else {
             return Err(("client table lock poisoned".into(), stream));
@@ -7234,12 +7489,8 @@ impl DaemonServer {
         {
             return Err(("client credential revoked".into(), stream));
         }
-        let Ok(mut table) = self.credential_subscribers.lock() else {
-            return Err(("credential subscriber table lock poisoned".into(), stream));
-        };
-        let sub_id = self.router.add_subscriber(stream, wire_version)?;
-        table.entry(id.to_string()).or_default().push(sub_id);
-        Ok(sub_id)
+        self.router
+            .add_subscriber_with_ack(stream, wire_version, Some(id), send_ack)
     }
 
     fn credential_is_active(&self, id: &str) -> bool {
@@ -7249,6 +7500,15 @@ impl DaemonServer {
                 .iter()
                 .any(|record| record.id == id && record.is_active(now_millis()))
         })
+    }
+
+    /// Keep the guard through the rename. In particular, a last-seen save
+    /// must never overwrite a later revocation with an older snapshot.
+    fn save_locked_clients(&self, clients: &mut MutexGuard<'_, ClientsFile>) -> Result<(), String> {
+        clients.prune_inactive();
+        let result = save_clients_file(&self.clients_path, clients);
+        clients.pending_save = result.is_err();
+        result
     }
 
     /// Match a presented client token against the issued records (hash
@@ -7272,10 +7532,8 @@ impl DaemonServer {
             }
         }
         if persist {
-            let snapshot = clients.clone();
-            drop(clients);
             // Best-effort: a failed last-seen write is not an auth failure.
-            let _ = save_clients_file(&self.clients_path, &snapshot);
+            let _ = self.save_locked_clients(&mut clients);
         }
         found
     }
@@ -7329,15 +7587,16 @@ impl DaemonServer {
             expires_at_ms: ttl_secs
                 .map(|ttl| now_millis().saturating_add(ttl.saturating_mul(1000))),
         };
-        let snapshot = {
+        {
             let mut clients = self
                 .clients
                 .lock()
                 .map_err(|_| "client table lock poisoned".to_string())?;
+            self.expire_locked_clients(&mut clients);
             let active = clients
                 .clients
                 .iter()
-                .filter(|c| c.is_active(now_millis()))
+                .filter(|c| c.revoked_at_ms.is_none())
                 .count();
             if active >= MAX_CLIENT_RECORDS {
                 return Err(format!(
@@ -7345,13 +7604,10 @@ impl DaemonServer {
                 ));
             }
             clients.clients.push(record.clone());
-            clients.clone()
-        };
-        if let Err(error) = save_clients_file(&self.clients_path, &snapshot) {
-            if let Ok(mut clients) = self.clients.lock() {
-                clients.clients.retain(|c| c.id != id);
+            if let Err(error) = self.save_locked_clients(&mut clients) {
+                clients.clients.pop();
+                return Err(error);
             }
-            return Err(error);
         }
         tracing::info!(
             workspace_key = %self.workspace_key,
@@ -7382,63 +7638,62 @@ impl DaemonServer {
     /// refused the moment it expires (`ClientRecord::is_active`); this is
     /// what cuts a stream that is only listening. Runs on the lease timer.
     pub(crate) fn expire_credentials(&self) {
-        let now = now_millis();
-        let expired: Vec<String> = self
-            .clients
-            .lock()
-            .map(|clients| {
-                clients
-                    .clients
-                    .iter()
-                    .filter(|record| {
-                        record.revoked_at_ms.is_none()
-                            && record.expires_at_ms.is_some_and(|at| at <= now)
-                    })
-                    .map(|record| record.id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        for id in expired {
-            let _ = self.handle_identity_revoke(&id);
+        let Ok(mut clients) = self.clients.lock() else {
+            return;
+        };
+        self.expire_locked_clients(&mut clients);
+        if clients.pending_save {
+            if let Err(error) = self.save_locked_clients(&mut clients) {
+                tracing::warn!(
+                    event = "credential_save_failed",
+                    %error,
+                    "credential changes are active in memory only, will retry"
+                );
+            }
         }
     }
 
-    fn handle_identity_revoke(&self, id: &str) -> Result<Value, String> {
-        let (record, snapshot) = {
-            let mut clients = self
-                .clients
-                .lock()
-                .map_err(|_| "client table lock poisoned".to_string())?;
-            let record = clients
-                .clients
-                .iter_mut()
-                .find(|c| c.id == id)
-                .ok_or_else(|| format!("unknown credential '{id}'"))?;
-            if record.revoked_at_ms.is_none() {
-                record.revoked_at_ms = Some(now_millis());
+    fn expire_locked_clients(&self, clients: &mut ClientsFile) {
+        let now = now_millis();
+        for record in &mut clients.clients {
+            if record.revoked_at_ms.is_none() && record.expires_at_ms.is_some_and(|at| at <= now) {
+                record.revoked_at_ms = Some(now);
+                self.end_credential_streams(&record.id);
+                clients.pending_save = true;
             }
-            (record.clone(), clients.clone())
-        };
-        save_clients_file(&self.clients_path, &snapshot)?;
-        // End the event streams this credential opened; its requests are
-        // refused by `handle_as` from now on.
-        let streams = self
-            .credential_subscribers
-            .lock()
-            .ok()
-            .and_then(|mut table| table.remove(id))
-            .unwrap_or_default();
-        for sub_id in &streams {
-            self.router.remove_subscriber(*sub_id);
         }
+        clients.pending_save |= clients.prune_inactive();
+    }
+
+    fn handle_identity_revoke(&self, id: &str) -> Result<Value, String> {
+        let mut clients = self
+            .clients
+            .lock()
+            .map_err(|_| "client table lock poisoned")?;
+        let record = clients
+            .clients
+            .iter_mut()
+            .find(|c| c.id == id)
+            .ok_or_else(|| format!("unknown credential '{id}'"))?;
+        record.revoked_at_ms.get_or_insert_with(now_millis);
+        let public = record.public();
+        self.end_credential_streams(id);
+        self.save_locked_clients(&mut clients).map_err(|error| {
+            format!("credential revoked in memory only, will retry saving: {error}")
+        })?;
+        Ok(public)
+    }
+
+    /// Called with clients locked. Stop delivery before any fallible disk I/O.
+    fn end_credential_streams(&self, id: &str) {
+        let streams = self.router.revoke_subscribers(id);
         tracing::info!(
             workspace_key = %self.workspace_key,
             event = "identity_revoked",
             credential = %id,
-            subscriptions_ended = streams.len(),
+            subscriptions_ended = streams,
             "client credential revoked"
         );
-        Ok(record.public())
     }
 
     /// (M6) Dispatch as a known identity: scope check, holder binding, and
@@ -7449,13 +7704,19 @@ impl DaemonServer {
         peer: Option<&TransportStream>,
         identity: &ClientIdentity,
     ) -> Result<Value, String> {
-        // Revocation takes effect on the next request, not the next hello: a
-        // long-lived framed connection from a revoked credential stops here.
-        if let Some(id) = identity.credential.as_deref() {
+        // A v2 connection survives policy reloads. Use the same current
+        // policy for authorization and Whoami, even for an old root hello.
+        let policy = self.identity_policy();
+        let root;
+        let identity = if let Some(id) = identity.credential.as_deref() {
             if !self.credential_is_active(id) {
                 return Err("client credential revoked".to_string());
             }
-        }
+            identity
+        } else {
+            root = ClientIdentity::root(policy);
+            &root
+        };
         let needed = request_scope(&request);
         if !identity.has(needed) {
             return Err(format!(
@@ -7479,21 +7740,9 @@ impl DaemonServer {
                 request_name(&request)
             ));
         }
-        let request = bind_holder(request, identity)?;
-        // Agent control (prompt, approve, interrupt) is a write to the pane
-        // like a keystroke and honours the keyboard lease the same way for a
-        // credentialed connection (S3 of the 2026-09-20 review). The root
-        // token carries no holder on these requests; under `identity: open`
-        // the lease is coordination for it, and under `required` root cannot
-        // write at all.
-        if identity.credential.is_some() {
-            if let DaemonRequest::SendAgentMessage { pane_id, .. }
-            | DaemonRequest::AgentApproval { pane_id, .. }
-            | DaemonRequest::InterruptAgent { pane_id }
-            | DaemonRequest::RemoveQueuedAgentMessage { pane_id, .. } = &request
-            {
-                self.check_lease_write(pane_id, identity.holder.as_deref(), None)?;
-            }
+        let mut request = bind_holder(request, identity)?;
+        if !identity.has(ClientScope::Write) && !identity.has(ClientScope::Admin) {
+            self.restrict_reader_repo(&mut request)?;
         }
         match request {
             DaemonRequest::BootstrapWorkspace
@@ -7506,7 +7755,7 @@ impl DaemonServer {
                     .map(|pane| pane.id.clone())
                     .collect::<Vec<_>>();
                 snapshot.scrollback = self.read_scrollback_for(&pane_ids);
-                Ok(json!(snapshot))
+                snapshot.into_frame_result()
             }
             DaemonRequest::GetConfig if !identity.has(ClientScope::Admin) => {
                 Ok(self.effective_config().redacted_full_config())
@@ -7570,7 +7819,7 @@ impl DaemonServer {
                 identity.credential.as_deref(),
                 identity.holder.as_deref(),
             ),
-            DaemonRequest::Whoami => Ok(identity.describe(self.identity_policy())),
+            DaemonRequest::Whoami => Ok(identity.describe(policy)),
             other => self.handle_with_peer(other, peer),
         }
     }
@@ -7943,7 +8192,6 @@ impl DaemonServer {
             workspace_key = %self.workspace_key,
             pane_id,
             event,
-            reason,
             "long-lived agent backend did not start; using the per-turn transport"
         );
         let plan = {
@@ -8113,7 +8361,7 @@ impl DaemonServer {
             let turn_plan = backend
                 .adapter()
                 .per_turn_process
-                .then(|| terminals.plan_agent_spawn(pane_id));
+                .then(|| terminals.plan_agent_turn(pane_id));
             let liveness = Arc::clone(&terminals.liveness);
             let dirty = Arc::clone(&terminals.agent_dirty);
             (
@@ -8291,11 +8539,22 @@ impl DaemonServer {
             .lock_terminals()?
             .agent_session_handles(pane_id)
             .ok_or_else(|| format!("agent session not found: {pane_id}"))?;
+        // The dispatch guard pins this snapshot. Even an older sender that
+        // omitted generation must not carry an old lease into a later turn.
+        let lease = self
+            .lock_leases()?
+            .get(pane_id)
+            .map(|held| AgentLease {
+                holder: Some(held.holder.clone()),
+                generation: Some(held.generation),
+            })
+            .unwrap_or_default();
         let mut guard = shared
             .lock()
             .map_err(|_| "agent session lock poisoned".to_string())?;
         guard.next_queue_id += 1;
         let prompt = QueuedPrompt {
+            lease,
             id: format!("q{}", guard.next_queue_id),
             text: text.to_string(),
             message_id: message_id.map(str::to_string),
@@ -8361,8 +8620,13 @@ impl DaemonServer {
                 continue;
             };
             broadcast_agent_queue(&self.router, &pane_id, queue);
-            self.auto_checkpoint_before_message(&pane_id, &prompt.text);
-            match self.start_agent_turn(&pane_id, &prompt.text, prompt.message_id.as_deref()) {
+            let started = self
+                .begin_agent_control(&pane_id, &prompt.lease)
+                .and_then(|_control| {
+                    self.auto_checkpoint_before_message(&pane_id, &prompt.text);
+                    self.start_agent_turn(&pane_id, &prompt.text, prompt.message_id.as_deref())
+                });
+            match started {
                 Ok(true) => {}
                 // A prompt sent directly got in first: this one waits again,
                 // still at the front.
@@ -8536,15 +8800,17 @@ impl DaemonServer {
             // so. Ending it here would let a waiting prompt start beside a
             // process that is still stopping, whose end would then free the
             // pane a second time and drop the new process's killer.
-            if let Ok(mut guard) = shared.lock() {
-                if guard.turn_running {
-                    guard.interrupted = true;
+            let killer = {
+                let mut turn = shared.lock().map_err(|_| "agent session lock poisoned")?;
+                if !turn.turn_running {
+                    return Ok(json!(CommandOk { ok: true }));
                 }
-            }
-            if let Ok(mut guard) = killer_slot.lock() {
-                if let Some(killer) = guard.take() {
-                    killer.kill();
-                }
+                turn.interrupted = true;
+                // Capture this turn's handle before another turn can start.
+                killer_slot.lock().ok().and_then(|mut slot| slot.take())
+            };
+            if let Some(killer) = killer {
+                killer.kill();
             }
             return Ok(json!(CommandOk { ok: true }));
         }
@@ -8606,7 +8872,7 @@ impl DaemonServer {
         Err(AGENT_UNSUPPORTED.to_string())
     }
 
-    fn persist(&self) -> Result<(), String> {
+    fn prepare_workspace(&self) -> Result<PendingWorkspace<'_>, String> {
         // (H1) Serialize persists: the temp path is fixed (workspace.json.tmp),
         // so two concurrent writers could interleave open/write/rename and tear
         // the file. Outermost lock — taken before registry/terminals/layout.
@@ -8658,7 +8924,7 @@ impl DaemonServer {
             .collect();
         #[cfg(not(any(unix, windows)))]
         let agents_v2: HashMap<String, String> = HashMap::new();
-        let persisted = PersistedWorkspace {
+        let mut snapshot = PersistedWorkspace {
             panes: registry.panes.clone(),
             active_pane_id: registry.active_pane_id.clone(),
             cwd: registry.cwd.clone(),
@@ -8686,14 +8952,7 @@ impl DaemonServer {
                 .filter(|(pane_id, _)| registry.contains_pane(pane_id))
                 .map(|(pane_id, cwd)| (pane_id.clone(), cwd.to_string_lossy().to_string()))
                 .collect(),
-            // Leaf lock, taken last (after registry → terminals) and dropped
-            // before the write below.
-            leases: self
-                .lock_leases()?
-                .iter()
-                .filter(|(pane_id, _)| registry.contains_pane(pane_id))
-                .map(|(pane_id, held)| (pane_id.clone(), held.clone()))
-                .collect(),
+            leases: HashMap::new(),
             projects: self
                 .lock_projects()?
                 .iter()
@@ -8706,10 +8965,31 @@ impl DaemonServer {
                 })
                 .collect(),
         };
-        drop(terminals);
-        drop(registry);
+        let leases = self.lock_leases()?;
+        snapshot.leases = leases
+            .iter()
+            .filter(|(pane_id, _)| registry.contains_pane(pane_id))
+            .map(|(pane_id, held)| (pane_id.clone(), held.clone()))
+            .collect();
+        Ok(PendingWorkspace {
+            snapshot,
+            leases,
+            _persist: _persist_guard,
+        })
+    }
 
-        let data = serde_json::to_vec_pretty(&persisted)
+    fn persist(&self) -> Result<(), String> {
+        let PendingWorkspace {
+            snapshot,
+            leases,
+            _persist,
+        } = self.prepare_workspace()?;
+        drop(leases);
+        self.save_workspace(&snapshot)
+    }
+
+    fn save_workspace(&self, snapshot: &PersistedWorkspace) -> Result<(), String> {
+        let data = serde_json::to_vec_pretty(snapshot)
             .map_err(|error| format!("failed to encode workspace: {error}"))?;
         let temp_path = self.persist_path.with_extension("json.tmp");
         write_file_atomic(&temp_path, &self.persist_path, &data, true)
@@ -8912,6 +9192,9 @@ pub(crate) fn resolve_gui_startup_target_from(
 
 struct ActiveSession {
     target: WorkspaceTarget,
+    // Explicit selections stay pinned even when the initial connection fails.
+    // For a startup alias, the first successful connection supplies the pin.
+    destination_id: Option<String>,
     client: Option<DaemonClient>,
     subscription: Option<SubscriptionHandle>,
 }
@@ -8939,6 +9222,7 @@ impl AppState {
             generation: AtomicU64::new(1),
             session: Mutex::new(ActiveSession {
                 target,
+                destination_id: None,
                 client: None,
                 subscription: None,
             }),
@@ -8964,10 +9248,13 @@ impl AppState {
             .unwrap_or(false)
     }
 
-    fn connect_for_target(target: &WorkspaceTarget) -> Result<DaemonClient, String> {
+    fn connect_for_target(
+        target: &WorkspaceTarget,
+        destination_id: Option<&str>,
+    ) -> Result<DaemonClient, String> {
         match target {
             WorkspaceTarget::Local(cwd) => DaemonClient::connect_or_spawn(cwd.clone()),
-            WorkspaceTarget::Machine(name) => DaemonClient::connect_machine(name),
+            WorkspaceTarget::Machine(name) => DaemonClient::connect_machine(name, destination_id),
         }
     }
 
@@ -8979,7 +9266,7 @@ impl AppState {
                 return Err(err.clone());
             }
         }
-        let (target, generation) = {
+        let (target, destination_id, generation) = {
             let guard = self
                 .session
                 .lock()
@@ -8987,42 +9274,59 @@ impl AppState {
             if let Some(ref client) = guard.client {
                 return Ok(client.clone());
             }
-            (guard.target.clone(), self.generation.load(Ordering::SeqCst))
+            (
+                guard.target.clone(),
+                guard.destination_id.clone(),
+                self.generation.load(Ordering::SeqCst),
+            )
         };
-        let client = Self::connect_for_target(&target)?;
+        let client = Self::connect_for_target(&target, destination_id.as_deref())?;
         let mut guard = self
             .session
             .lock()
             .map_err(|_| "daemon state lock poisoned".to_string())?;
-        if self.generation.load(Ordering::SeqCst) == generation && guard.target == target {
-            if let Some(ref existing) = guard.client {
-                return Ok(existing.clone());
-            }
-            guard.client = Some(client.clone());
+        if self.generation.load(Ordering::SeqCst) != generation || guard.target != target {
+            return Err("workspace switch superseded by a newer request".to_string());
         }
+        if let Some(ref existing) = guard.client {
+            return Ok(existing.clone());
+        }
+        if let Some(spec) = &client.machine_reconnect {
+            guard.destination_id = Some(spec.destination_id.clone());
+        }
+        guard.client = Some(client.clone());
         Ok(client)
     }
 
-    fn ensure_subscription(&self, app: AppHandle, client: &DaemonClient) {
-        let Ok(mut guard) = self.session.lock() else {
-            return;
-        };
-        if guard.subscription.is_some() {
-            return;
+    fn ensure_subscription(
+        &self,
+        app: AppHandle,
+        client: &DaemonClient,
+        generation: u64,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .session
+            .lock()
+            .map_err(|_| "daemon state lock poisoned".to_string())?;
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return Err("workspace switch superseded by a newer request".to_string());
         }
-        guard.subscription = Some(client.start_subscription(app));
+        if guard.subscription.is_none() {
+            guard.subscription = Some(client.start_subscription(app));
+        }
+        Ok(())
     }
 
     fn switch_target(
         &self,
         app: AppHandle,
         next: WorkspaceTarget,
+        destination_id: Option<String>,
     ) -> Result<WorkspaceSnapshot, String> {
-        let next_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut err_guard) = self.startup_error.lock() {
             *err_guard = None;
         }
-        {
+        let next_gen = {
             let mut guard = self
                 .session
                 .lock()
@@ -9031,9 +9335,11 @@ impl AppState {
                 prev_sub.cancel();
             }
             guard.target = next.clone();
+            guard.destination_id = destination_id.clone();
             guard.client = None;
-        }
-        let client = Self::connect_for_target(&next)?;
+            self.generation.fetch_add(1, Ordering::SeqCst) + 1
+        };
+        let client = Self::connect_for_target(&next, destination_id.as_deref())?;
         let snapshot: WorkspaceSnapshot = client.request(DaemonRequest::BootstrapWorkspace)?;
         let mut guard = self
             .session
@@ -9056,19 +9362,22 @@ impl AppState {
             .lock()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
-        let active_machine = self
+        let (active_machine, active_destination_id) = self
             .session
             .lock()
-            .ok()
-            .and_then(|guard| match &guard.target {
-                WorkspaceTarget::Local(_) => None,
-                WorkspaceTarget::Machine(name) => Some(name.clone()),
-            });
+            .map(|guard| match &guard.target {
+                WorkspaceTarget::Local(_) => (None, None),
+                WorkspaceTarget::Machine(name) => {
+                    (Some(name.clone()), guard.destination_id.clone())
+                }
+            })
+            .unwrap_or_default();
         let machines = list_saved_machine_statuses_in(&machines_support_dir())?;
         Ok(WorkspaceTargetsSnapshot {
             local_workspace,
             active_machine,
-            credential_from_env: client_token_from_env().is_some(),
+            active_destination_id,
+            credential_from_env: client_token_configured(),
             machines,
         })
     }
@@ -9079,10 +9388,11 @@ async fn bootstrap_workspace(app: AppHandle) -> Result<WorkspaceSnapshot, String
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_clone.state::<AppState>();
+        let generation = state.generation.load(Ordering::SeqCst);
         let client = state.client()?;
         let snapshot: WorkspaceSnapshot = client.request(DaemonRequest::BootstrapWorkspace)?;
+        state.ensure_subscription(app_clone.clone(), &client, generation)?;
         state.sync_lease_trackers_from_snapshot(&snapshot);
-        state.ensure_subscription(app_clone.clone(), &client);
         Ok(snapshot)
     })
     .await
@@ -9095,12 +9405,20 @@ fn list_saved_machines(state: State<'_, AppState>) -> Result<WorkspaceTargetsSna
 }
 
 #[tauri::command]
-async fn connect_machine(name: String, app: AppHandle) -> Result<WorkspaceSnapshot, String> {
+async fn connect_machine(
+    name: String,
+    destination_id: String,
+    app: AppHandle,
+) -> Result<WorkspaceSnapshot, String> {
     let valid_name = validate_machine_name(&name)?;
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_clone.state::<AppState>();
-        state.switch_target(app_clone.clone(), WorkspaceTarget::Machine(valid_name))
+        state.switch_target(
+            app_clone.clone(),
+            WorkspaceTarget::Machine(valid_name),
+            Some(destination_id),
+        )
     })
     .await
     .map_err(|error| format!("connect_machine task failed: {error}"))?
@@ -9140,7 +9458,7 @@ async fn connect_local_workspace(
                 .map_err(|_| "local workspace lock poisoned".to_string())?
                 .clone()
         };
-        state.switch_target(app_clone.clone(), WorkspaceTarget::Local(target_path))
+        state.switch_target(app_clone.clone(), WorkspaceTarget::Local(target_path), None)
     })
     .await
     .map_err(|error| format!("connect_local_workspace task failed: {error}"))?
@@ -9149,13 +9467,26 @@ async fn connect_local_workspace(
 #[tauri::command]
 fn set_machine_client_token(
     name: String,
+    destination_id: String,
     token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<CommandOk, String> {
     let valid_name = validate_machine_name(&name)?;
-    set_or_clear_machine_token_in(&machines_support_dir(), &valid_name, token.as_deref())?;
+    set_or_clear_machine_token_in(
+        &machines_support_dir(),
+        &valid_name,
+        &destination_id,
+        token.as_deref(),
+    )?;
     if let Ok(mut guard) = state.session.lock() {
-        if guard.target == WorkspaceTarget::Machine(valid_name) {
+        if guard.target == WorkspaceTarget::Machine(valid_name)
+            && guard
+                .destination_id
+                .as_ref()
+                .is_none_or(|id| id == &destination_id)
+        {
+            state.generation.fetch_add(1, Ordering::SeqCst);
+            guard.destination_id = Some(destination_id);
             if let Some(sub) = guard.subscription.take() {
                 sub.cancel();
             }
@@ -9645,9 +9976,16 @@ fn send_agent_message(
     pane_id: String,
     text: String,
     message_id: Option<String>,
+    generation: Option<u64>,
     state: State<'_, AppState>,
 ) -> Result<CommandOk, String> {
-    state.client()?.request(DaemonRequest::SendAgentMessage {
+    let client = state.client()?;
+    let lease = AgentLease {
+        holder: Some(effective_holder(&client)),
+        generation,
+    };
+    client.request(DaemonRequest::SendAgentMessage {
+        lease,
         pane_id,
         text,
         message_id,
@@ -9662,9 +10000,16 @@ fn agent_approval(
     request_id: String,
     allow: bool,
     message: Option<String>,
+    generation: Option<u64>,
     state: State<'_, AppState>,
 ) -> Result<CommandOk, String> {
-    state.client()?.request(DaemonRequest::AgentApproval {
+    let client = state.client()?;
+    let lease = AgentLease {
+        holder: Some(effective_holder(&client)),
+        generation,
+    };
+    client.request(DaemonRequest::AgentApproval {
+        lease,
         pane_id,
         request_id,
         allow,
@@ -9677,19 +10022,30 @@ fn agent_approval(
 fn remove_queued_agent_message(
     pane_id: String,
     id: String,
+    generation: Option<u64>,
     state: State<'_, AppState>,
 ) -> Result<CommandOk, String> {
-    state
-        .client()?
-        .request(DaemonRequest::RemoveQueuedAgentMessage { pane_id, id })
+    let client = state.client()?;
+    let lease = AgentLease {
+        holder: Some(effective_holder(&client)),
+        generation,
+    };
+    client.request(DaemonRequest::RemoveQueuedAgentMessage { pane_id, id, lease })
 }
 
 /// (T2) Interrupt the agent's current turn.
 #[tauri::command]
-fn interrupt_agent(pane_id: String, state: State<'_, AppState>) -> Result<CommandOk, String> {
-    state
-        .client()?
-        .request(DaemonRequest::InterruptAgent { pane_id })
+fn interrupt_agent(
+    pane_id: String,
+    generation: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<CommandOk, String> {
+    let client = state.client()?;
+    let lease = AgentLease {
+        holder: Some(effective_holder(&client)),
+        generation,
+    };
+    client.request(DaemonRequest::InterruptAgent { pane_id, lease })
 }
 
 mod serve;

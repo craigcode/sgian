@@ -339,96 +339,89 @@ function Toolbar({ state, controller }) {
   return (
     <div className="toolbar" aria-label="Pane actions">
       <UpdateBanner version={state.updateVersion} controller={controller} />
-      <button
-        id="split-right"
-        className="icon-button"
-        type="button"
-        title="Split right"
-        aria-label="Split right"
-        onClick={() => void controller.splitActive("row")}
-      >
-        |
-      </button>
-      <button
-        id="split-down"
-        className="icon-button"
-        type="button"
-        title="Split down"
-        aria-label="Split down"
-        onClick={() => void controller.splitActive("column")}
-      >
-        -
-      </button>
-      <select
-        id="profile-select"
-        className="profile-select"
-        aria-label="Profile for new panes"
-        title="Profile for new panes"
-        value={state.selectedProfile ?? ""}
-        onChange={(event) => controller.setSelectedProfile(event.target.value || null)}
-      >
-        <option value="">None</option>
-        {state.profiles.map((profile) => (
-          <option key={profile.name} value={profile.name}>
-            {profile.name}
-          </option>
-        ))}
-      </select>
-      <button
-        id="new-agent"
-        className="icon-button text-button"
-        type="button"
-        title="New agent pane"
-        aria-label="New agent pane"
-        onClick={() => void controller.newAgentPane()}
-      >
-        Agent
-      </button>
-      <select
-        id="new-agent-backend"
-        className="agent-provider-select"
-        aria-label="Agent backend"
-        title="Backend for new agent panes"
-        value={state.newAgentBackend}
-        onChange={(event) => controller.setNewAgentBackend(event.target.value)}
-      >
-        <option value="claude">Claude</option>
-        <option value="droid">Droid</option>
-        <option value="codex">Codex</option>
-        <option value="gemini">Gemini</option>
-        <option value="antigravity">Antigravity</option>
-      </select>
-      <input
-        id="new-agent-model"
-        className="agent-model-input"
-        type="text"
-        aria-label="Agent model"
-        title="Optional model id for new agent panes"
-        placeholder="default model"
-        value={state.newAgentModel}
-        onChange={(event) => controller.setNewAgentModel(event.target.value)}
-      />
-      <button
-        id="close-pane"
-        className="icon-button danger"
-        type="button"
-        title="Close pane"
-        aria-label="Close pane"
-        onClick={() => void controller.closeActive()}
-      >
-        x
-      </button>
-      <button
-        id="open-overview"
-        className="icon-button text-button"
-        type="button"
-        title="Session overview"
-        aria-label="Session overview"
-        aria-haspopup="dialog"
-        onClick={controller.openOverview}
-      >
-        Overview
-      </button>
+      {state.canManage && (
+        <>
+          <button
+            id="split-right"
+            className="icon-button"
+            type="button"
+            title="Split right"
+            aria-label="Split right"
+            onClick={() => void controller.splitActive("row")}
+          >
+            |
+          </button>
+          <button
+            id="split-down"
+            className="icon-button"
+            type="button"
+            title="Split down"
+            aria-label="Split down"
+            onClick={() => void controller.splitActive("column")}
+          >
+            -
+          </button>
+          <select
+            id="profile-select"
+            className="profile-select"
+            aria-label="Profile for new panes"
+            title="Profile for new panes"
+            value={state.selectedProfile ?? ""}
+            onChange={(event) => controller.setSelectedProfile(event.target.value || null)}
+          >
+            <option value="">None</option>
+            {state.profiles.map((profile) => (
+              <option key={profile.name} value={profile.name}>
+                {profile.name}
+              </option>
+            ))}
+          </select>
+          <button
+            id="new-agent"
+            className="icon-button text-button"
+            type="button"
+            title="New agent pane"
+            aria-label="New agent pane"
+            onClick={() => void controller.newAgentPane()}
+          >
+            Agent
+          </button>
+          <select
+            id="new-agent-backend"
+            className="agent-provider-select"
+            aria-label="Agent backend"
+            title="Backend for new agent panes"
+            value={state.newAgentBackend}
+            onChange={(event) => controller.setNewAgentBackend(event.target.value)}
+          >
+            <option value="claude">Claude</option>
+            <option value="droid">Droid</option>
+            <option value="codex">Codex</option>
+            <option value="gemini">Gemini</option>
+            <option value="antigravity">Antigravity</option>
+          </select>
+          <input
+            id="new-agent-model"
+            className="agent-model-input"
+            type="text"
+            aria-label="Agent model"
+            title="Optional model id for new agent panes"
+            placeholder="default model"
+            value={state.newAgentModel}
+            onChange={(event) => controller.setNewAgentModel(event.target.value)}
+          />
+          <button
+            id="close-pane"
+            className="icon-button danger"
+            type="button"
+            title="Close pane"
+            aria-label="Close pane"
+            onClick={() => void controller.closeActive()}
+          >
+            x
+          </button>
+        </>
+      )}
       <button
         id="open-review"
         className="icon-button text-button"
@@ -440,17 +433,19 @@ function Toolbar({ state, controller }) {
       >
         Review
       </button>
-      <button
-        id="open-settings"
-        className="icon-button"
-        type="button"
-        title="Settings"
-        aria-label="Settings"
-        aria-haspopup="dialog"
-        onClick={controller.openSettingsModal}
-      >
-        ⚙
-      </button>
+      {!state.servedAccess && (
+        <button
+          id="open-settings"
+          className="icon-button"
+          type="button"
+          title="Settings"
+          aria-label="Settings"
+          aria-haspopup="dialog"
+          onClick={controller.openSettingsModal}
+        >
+          ⚙
+        </button>
+      )}
       {attentionPaneIds.length > 0 && (
         <button
           type="button"
@@ -494,7 +489,9 @@ function MachineTargets({ state, controller }) {
         </span>
       </button>
       {machines.map((machine) => {
-        const active = state.activeMachine === machine.name;
+        const active =
+          state.activeMachine === machine.name &&
+          (!state.activeDestinationId || state.activeDestinationId === machine.destination_id);
         const subtitle = formatMachineSubtitle(machine);
         const dotClass =
           active || machine.tunnel_present
@@ -510,10 +507,12 @@ function MachineTargets({ state, controller }) {
             data-machine={machine.name}
             data-active={active}
             aria-current={active ? "true" : undefined}
-            disabled={switching}
+            disabled={switching || !machine.destination_id}
             title={subtitle ? `${machine.name} — ${subtitle}` : machine.name}
             onClick={() => {
-              if (!active || state.targetError) void controller.connectMachine(machine.name);
+              if (!active || state.targetError) {
+                void controller.connectMachine(machine.name, machine.destination_id);
+              }
             }}
           >
             <span className={`machine-target-dot ${dotClass}`} aria-hidden="true" />
@@ -606,7 +605,8 @@ function TerminalSurface({ paneId, title, ended, available, controller }) {
       aria-label={`Terminal ${title || paneId}`}
       onPointerDown={() => controller.terminals.focus(paneId)}
     >
-      {!available && (
+      {available === null && <div role="status" className="terminal-unavailable">Loading terminal…</div>}
+      {available === false && (
         <div className="terminal-unavailable" role="alert">
           <strong>Terminal engine unavailable</strong>
           <span>Shell rendering is disabled, but agent panes remain available.</span>
@@ -615,17 +615,19 @@ function TerminalSurface({ paneId, title, ended, available, controller }) {
       {ended && (
         <div className="pane-restore">
           <span>session ended</span>
-          <button
-            className="pane-restore-button"
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              controller.focusPane(paneId);
-              void controller.restartPane(paneId);
-            }}
-          >
-            restart
-          </button>
+          {controller.state.canManage && (
+            <button
+              className="pane-restore-button"
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                controller.focusPane(paneId);
+                void controller.restartPane(paneId);
+              }}
+            >
+              restart
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -739,7 +741,7 @@ function PermissionCard({ paneId, permission, controller }) {
         <div className="chat-permission-note">replaced an earlier request</div>
       )}
       <Payload label="input" value={permission.input} />
-      {permission.requestId == null ? (
+      {!controller.state.canInput || permission.requestId == null ? (
         <div className="chat-permission-note">
           waiting on the agent — this request cannot be answered here
         </div>
@@ -846,7 +848,7 @@ function AgentChat({ paneId, state, controller }) {
     controller.sendAgentMessage(paneId, text);
   };
   return (
-    <div ref={rootRef} className="chat-root" data-pane-id={paneId}>
+    <div ref={rootRef} tabIndex={-1} className="chat-root" data-pane-id={paneId}>
       <div
         ref={listRef}
         className="chat-messages"
@@ -857,7 +859,7 @@ function AgentChat({ paneId, state, controller }) {
         }}
       >
         {!chat || (chat.messages.length === 0 && !chat.exited) ? (
-          <div className="chat-empty">No messages yet — send one to start the agent.</div>
+          <div className="chat-empty">No messages yet.{state.canInput && " Send one to start the agent."}</div>
         ) : (
           chat.messages.map((message, index) => (
             <ChatMessage
@@ -879,7 +881,7 @@ function AgentChat({ paneId, state, controller }) {
           <div className="chat-turn-footer">{turnFooterText(chat.lastTurn)}</div>
         )}
         {chat?.exited && (
-          <div className="chat-exited">agent exited — send a message to restart it</div>
+          <div className="chat-exited">agent exited{state.canInput && " — send a message to restart it"}</div>
         )}
       </div>
       {queue.length > 0 && (
@@ -890,47 +892,51 @@ function AgentChat({ paneId, state, controller }) {
               <span className="chat-queue-text" title={prompt.text}>
                 {prompt.text}
               </span>
-              <button
-                type="button"
-                className="chat-queue-remove"
-                aria-label={`Remove queued prompt: ${prompt.text.slice(0, 80)}`}
-                onClick={() => controller.removeQueuedPrompt(paneId, prompt.id)}
-              >
-                Remove
-              </button>
+              {state.canInput && (
+                <button
+                  type="button"
+                  className="chat-queue-remove"
+                  aria-label={`Remove queued prompt: ${prompt.text.slice(0, 80)}`}
+                  onClick={() => controller.removeQueuedPrompt(paneId, prompt.id)}
+                >
+                  Remove
+                </button>
+              )}
             </li>
           ))}
         </ul>
       )}
-      <div className="chat-composer">
-        <textarea
-          ref={textareaRef}
-          className="chat-input"
-          rows={2}
-          placeholder={busy ? "Message the agent while it works…" : "Message the agent…"}
-          aria-label="Message the agent"
-          value={draft}
-          onChange={(event) => controller.setChatDraft(paneId, event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              event.stopPropagation();
-              send(event.currentTarget.value);
+      {state.canInput && (
+        <div className="chat-composer">
+          <textarea
+            ref={textareaRef}
+            className="chat-input"
+            rows={2}
+            placeholder={busy ? "Message the agent while it works…" : "Message the agent…"}
+            aria-label="Message the agent"
+            value={draft}
+            onChange={(event) => controller.setChatDraft(paneId, event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                event.stopPropagation();
+                send(event.currentTarget.value);
+              }
+            }}
+          />
+          <button
+            type="button"
+            className={`chat-send${busy && !sendsWhileBusy ? " chat-interrupt" : ""}`}
+            onClick={() =>
+              controller.state.chats.get(paneId)?.busy && !textareaRef.current?.value.trim()
+                ? controller.interruptAgent(paneId)
+                : send()
             }
-          }}
-        />
-        <button
-          type="button"
-          className={`chat-send${busy && !sendsWhileBusy ? " chat-interrupt" : ""}`}
-          onClick={() =>
-            controller.state.chats.get(paneId)?.busy && !textareaRef.current?.value.trim()
-              ? controller.interruptAgent(paneId)
-              : send()
-          }
-        >
-          {!busy ? "Send" : sendsWhileBusy ? "Queue" : "Interrupt"}
-        </button>
-      </div>
+          >
+            {!busy ? "Send" : sendsWhileBusy ? "Queue" : "Interrupt"}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -973,19 +979,21 @@ function Pane({ paneId, state, controller }) {
             {paneLabel(pane, index)}
           </button>
         )}
-        <button
-          className="pane-rename"
-          type="button"
-          title="Rename pane"
-          aria-label="Rename pane"
-          onClick={(event) => {
-            event.stopPropagation();
-            controller.focusPane(paneId);
-            controller.beginRename(paneId);
-          }}
-        >
-          ✎
-        </button>
+        {state.canManage && (
+          <button
+            className="pane-rename"
+            type="button"
+            title="Rename pane"
+            aria-label="Rename pane"
+            onClick={(event) => {
+              event.stopPropagation();
+              controller.focusPane(paneId);
+              controller.beginRename(paneId);
+            }}
+          >
+            ✎
+          </button>
+        )}
         <AgentBadge info={state.agentStates.get(paneId)} />
         <AgentStatusText info={state.agentStates.get(paneId)} />
         <OutputBadge warning={state.outputWarnings?.get(paneId)} />
@@ -1009,7 +1017,7 @@ function Pane({ paneId, state, controller }) {
           paneId={paneId}
           title={paneLabel(pane, index)}
           ended={runtime === "ended"}
-          available={state.terminalEngineAvailable !== false}
+          available={state.servedAccess ? state.terminalEngineAvailable : state.terminalEngineAvailable !== false}
           controller={controller}
         />
       )}
@@ -1431,12 +1439,12 @@ function SessionOverview({ state, controller }) {
               const narrow = window.matchMedia?.("(max-width: 760px)")?.matches;
               if (narrow) controller.focusPaneZoomed(pane.id);
               else controller.focusPane(pane.id);
-              controller.closeOverview();
+              controller.closeOverview(true);
             }}
           >
             Focus
           </button>
-          {pane.kind !== "agent" && (
+          {state.canManage && pane.kind !== "agent" && (
             <button
               type="button"
               className="overview-action"
@@ -1445,25 +1453,27 @@ function SessionOverview({ state, controller }) {
               Restart
             </button>
           )}
-          <button
-            type="button"
-            className="overview-action danger"
-            disabled={!canClose}
-            onClick={() => {
-              void controller.closePane(pane.id).then(() => {
-                queueMicrotask(() => {
-                  if (!controller.state.overviewOpen) return;
-                  modalRef.current
-                    ?.querySelector(
-                      'button:not([disabled]), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
-                    )
-                    ?.focus();
+          {state.canManage && (
+            <button
+              type="button"
+              className="overview-action danger"
+              disabled={!canClose}
+              onClick={() => {
+                void controller.closePane(pane.id).then(() => {
+                  queueMicrotask(() => {
+                    if (!controller.state.overviewOpen) return;
+                    modalRef.current
+                      ?.querySelector(
+                        'button:not([disabled]), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+                      )
+                      ?.focus();
+                  });
                 });
-              });
-            }}
-          >
-            Close
-          </button>
+              }}
+            >
+              Close
+            </button>
+          )}
         </td>
       </tr>
     );
@@ -1501,6 +1511,13 @@ function SessionOverview({ state, controller }) {
           </button>
         </header>
         <div className="overview-body">
+          {state.servedAccess && (
+            <div className="overview-target-bar">
+              <strong>{state.accessLabel}</strong>
+              {state.servedAccess === "input" && " · Includes agent controls and approvals"}
+              {state.servedAccess === "manage" && " · Input, leases, pane changes and repository operations, including push, restore and removal"}
+            </div>
+          )}
           {((state.savedMachines && state.savedMachines.length > 0) || state.activeMachine !== null) && (
             <div className="overview-target-bar">
               <span>
@@ -1592,29 +1609,29 @@ function MachineSettingsSection({ state, controller }) {
   const [selectedName, setSelectedName] = useState(
     () => state.activeMachine || machines[0]?.name || "",
   );
-  const [tokenDraft, setTokenDraft] = useState("");
+  const [tokenDraft, setTokenDraft] = useState(null);
 
   useEffect(() => {
-    if (!state.settingsModalOpen) {
-      setTokenDraft("");
-      return;
-    }
-    if (state.activeMachine) {
+    if (state.settingsModalOpen && state.activeMachine) {
       setSelectedName(state.activeMachine);
-    } else if (machines.length > 0 && !machines.some((m) => m.name === selectedName)) {
-      setSelectedName(machines[0].name);
     }
-  }, [state.settingsModalOpen, state.activeMachine, machines, selectedName]);
-
-  if (!hasRemoteContext) return null;
+  }, [state.settingsModalOpen, state.activeMachine]);
 
   const effectiveName =
     (machines.some((m) => m.name === selectedName) && selectedName) ||
-    state.activeMachine ||
     machines[0]?.name ||
     "";
   const selectedMachine = machines.find((m) => m.name === effectiveName) || null;
-  const trimmedToken = tokenDraft.trim();
+  const destinationId = selectedMachine?.token_file ? null : selectedMachine?.destination_id;
+  // A refresh can replace an alias with a different machine mid-edit. Never
+  // render or submit a previous destination's draft, even before effects run.
+  const draftValue = tokenDraft?.destinationId === destinationId ? tokenDraft?.value ?? "" : "";
+  const trimmedToken = draftValue.trim();
+  useEffect(() => {
+    setTokenDraft(null);
+  }, [destinationId, state.settingsModalOpen]);
+
+  if (!hasRemoteContext) return null;
 
   let tokenHint = "No per-machine credential stored yet.";
   if (state.credentialFromEnv) {
@@ -1657,7 +1674,7 @@ function MachineSettingsSection({ state, controller }) {
               value={effectiveName}
               onChange={(event) => {
                 setSelectedName(event.target.value);
-                setTokenDraft("");
+                setTokenDraft(null);
               }}
             >
               {machines.map((machine) => {
@@ -1682,19 +1699,20 @@ function MachineSettingsSection({ state, controller }) {
                   type="password"
                   placeholder="sgc_…"
                   autoComplete="off"
-                  value={tokenDraft}
-                  onChange={(event) => setTokenDraft(event.target.value)}
+                  disabled={!destinationId}
+                  value={draftValue}
+                  onChange={(event) => setTokenDraft({ destinationId, value: event.target.value })}
                 />
                 <button
                   id="settings-machine-token-save"
                   type="button"
                   className="modal-button primary"
-                  disabled={!effectiveName || !trimmedToken}
+                  disabled={!destinationId || !trimmedToken}
                   onClick={() => {
                     void controller
-                      .saveMachineClientToken(effectiveName, trimmedToken)
+                      .saveMachineClientToken(effectiveName, destinationId, trimmedToken)
                       .then((ok) => {
-                        if (ok) setTokenDraft("");
+                        if (ok) setTokenDraft((draft) => (draft === tokenDraft ? null : draft));
                       });
                   }}
                 >
@@ -1704,11 +1722,13 @@ function MachineSettingsSection({ state, controller }) {
                   id="settings-machine-token-clear"
                   type="button"
                   className="modal-button"
-                  disabled={!effectiveName || !selectedMachine?.token_configured}
+                  disabled={!destinationId || !selectedMachine?.token_configured}
                   onClick={() => {
-                    void controller.saveMachineClientToken(effectiveName, "").then((ok) => {
-                      if (ok) setTokenDraft("");
-                    });
+                    void controller
+                      .saveMachineClientToken(effectiveName, destinationId, "")
+                      .then((ok) => {
+                        if (ok) setTokenDraft((draft) => (draft === tokenDraft ? null : draft));
+                      });
                   }}
                 >
                   Forget token
@@ -1928,6 +1948,17 @@ export function App({ controller }) {
             </div>
           </div>
           <Toolbar state={state} controller={controller} />
+          <button
+            id="open-overview"
+            className="icon-button text-button"
+            type="button"
+            title="Session overview"
+            aria-label="Session overview"
+            aria-haspopup="dialog"
+            onClick={controller.openOverview}
+          >
+            Overview
+          </button>
         </header>
         <aside className="rail" aria-label="Panes">
           <MachineTargets state={state} controller={controller} />
@@ -1982,7 +2013,7 @@ export function App({ controller }) {
           <span id="active-pane">
             {active ? `${paneLabel(active, 0)}${activeState === "ended" ? " ended" : ""}` : "no pane"}
           </span>
-          <span id="boot-status">{state.bootStatus}</span>
+          <span id="boot-status">{state.bootStatus === "native" && state.servedAccess ? state.accessLabel : state.bootStatus}</span>
         </footer>
       </main>
       <SearchBar state={state} controller={controller} />

@@ -8,6 +8,7 @@ use crate::git::{self, commit_id, current_branch, Git};
 use crate::gitdiff;
 use serde::Serialize;
 use serde_json::Value;
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -172,10 +173,20 @@ pub(crate) fn repo_from_url(url: &str) -> Option<String> {
         .or_else(|| url.strip_prefix("ssh://"))
         .or_else(|| url.strip_prefix("git://"))
     {
-        let rest = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
-        let (host, path) = rest.split_once('/')?;
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
         // A port belongs to the transport, not the repository's name.
-        (host.split(':').next()?.to_string(), path.to_string())
+        let host = if let Some((host, port)) = host.split_once(':') {
+            if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 {
+                return None;
+            }
+            host
+        } else {
+            host
+        };
+        (host, path)
     } else if let Some((user_host, path)) = url.split_once(':') {
         if user_host.contains('/') || path.starts_with("//") {
             return None;
@@ -183,21 +194,34 @@ pub(crate) fn repo_from_url(url: &str) -> Option<String> {
         let host = user_host
             .rsplit_once('@')
             .map_or(user_host, |(_, host)| host);
-        (host.to_string(), path.to_string())
+        (host, path)
     } else {
         return None;
     };
+    if host.len() > 253
+        || !host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+    {
+        return None;
+    }
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     let mut parts = path.split('/');
     let (owner, repo) = (parts.next()?, parts.next()?);
     let valid = |part: &str| {
-        !part.is_empty()
+        !matches!(part, "" | "." | "..")
             && part
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
-    if parts.next().is_some() || !valid(owner) || !valid(repo) || host.is_empty() {
+    if parts.next().is_some() || !valid(owner) || !valid(repo) {
         return None;
     }
     Some(format!("{host}/{owner}/{repo}"))
@@ -328,6 +352,17 @@ pub(crate) fn push_refusal(
     None
 }
 
+/// Keep the unique file alive only until the command reading it returns.
+pub(crate) fn message_file(root: &Path, content: &str) -> Result<tempfile::NamedTempFile, String> {
+    let mut file = tempfile::Builder::new()
+        .prefix("sgian-message-")
+        .tempfile_in(git::git_dir(root)?)
+        .map_err(|error| format!("could not create temporary message file: {error}"))?;
+    file.write_all(content.as_bytes())
+        .map_err(|error| format!("could not write temporary message file: {error}"))?;
+    Ok(file)
+}
+
 /// Commit the working tree: every change, untracked files included and
 /// ignored ones not, when `all`; what is staged otherwise. The repository's
 /// own hooks run.
@@ -358,18 +393,15 @@ pub(crate) fn commit(dir: &Path, message: &str, all: bool) -> Result<Committed, 
     }
     // Through a file, so the message arrives exactly as written however long
     // it is and whatever the platform's command-line limit.
-    let file = git::git_dir(&root)?.join("SGIAN_COMMIT_MSG");
-    std::fs::write(&file, format!("{message}\n"))
-        .map_err(|error| format!("could not write the commit message: {error}"))?;
-    let committed = git.run([
+    let file = message_file(&root, &format!("{message}\n"))?;
+    git.run([
         "commit",
         "--quiet",
         "--cleanup=strip",
         "--file",
-        &file.to_string_lossy(),
-    ]);
-    let _ = std::fs::remove_file(&file);
-    committed?;
+        file.path().to_str().ok_or("invalid message file path")?,
+    ])?;
+    drop(file);
     let commit = commit_id(&root, "HEAD")?;
     let files = Git::at(&root)
         .run([
@@ -452,6 +484,10 @@ fn gh_program() -> std::ffi::OsString {
 /// and update notices are off; the variables that would point git elsewhere
 /// are removed, as for git itself.
 fn gh(dir: &Path, args: &[&str]) -> Result<String, String> {
+    gh_output(dir, args, git::Capture::Complete).map(|(text, _)| text)
+}
+
+fn gh_output(dir: &Path, args: &[&str], limit: git::Capture) -> Result<(String, bool), String> {
     let mut command = Command::new(gh_program());
     command.current_dir(dir).args(args);
     for key in git::REDIRECTING_ENV {
@@ -466,27 +502,22 @@ fn gh(dir: &Path, args: &[&str]) -> Result<String, String> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
     git::hide_console_window(&mut command);
-    let output =
-        git::output_before(&mut command, Instant::now() + GH_TIMEOUT, "gh").map_err(|error| {
-            if error.contains("could not run gh") {
-                "the GitHub CLI (gh) is not installed where the daemon can find it; \
+    let output = git::output_before(&mut command, Some(Instant::now() + GH_TIMEOUT), "gh", limit)
+        .map_err(|error| {
+        if error.contains("could not run gh") {
+            "the GitHub CLI (gh) is not installed where the daemon can find it; \
                  install it and run `gh auth login`, or set SGIAN_GH_BIN"
-                    .to_string()
-            } else {
-                error
-            }
-        })?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    if output.status.success() {
-        return Ok(stdout);
+                .to_string()
+        } else {
+            error
+        }
+    })?;
+    if output.ok {
+        return Ok((output.stdout, output.truncated));
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let message = stderr.trim();
+    let message = output.stderr.trim();
     Err(if message.is_empty() {
-        format!(
-            "gh exited with status {}",
-            output.status.code().unwrap_or(-1)
-        )
+        format!("gh exited with status {}", output.code.unwrap_or(-1))
     } else {
         message.to_string()
     })
@@ -629,10 +660,11 @@ pub(crate) fn create_pull_request(
         return Err(format!("'{base}' cannot be the base of {branch}"));
     }
     let root = Path::new(&status.root).to_path_buf();
-    let file = git::git_dir(&root)?.join("SGIAN_PR_BODY");
-    std::fs::write(&file, body)
-        .map_err(|error| format!("could not write the description: {error}"))?;
-    let file_arg = file.to_string_lossy().into_owned();
+    let file = message_file(&root, body)?;
+    let file_arg = file
+        .path()
+        .to_str()
+        .ok_or("invalid description file path")?;
     let mut args = vec![
         "pr",
         "create",
@@ -643,13 +675,13 @@ pub(crate) fn create_pull_request(
     ];
     let repo = repo_args(&status);
     args.extend(repo.iter().map(String::as_str));
-    args.extend(["--title", title, "--body-file", file_arg.as_str()]);
+    args.extend(["--title", title, "--body-file", file_arg]);
     if draft {
         args.push("--draft");
     }
-    let created = gh(&root, &args);
-    let _ = std::fs::remove_file(&file);
-    let url = created?
+    let created = gh(&root, &args)?;
+    drop(file);
+    let url = created
         .lines()
         .map(str::trim)
         .rfind(|line| line.starts_with("https://") || line.starts_with("http://"))
@@ -719,7 +751,16 @@ pub(crate) fn tidy_log(raw: &str) -> (String, bool) {
         size -= kept.remove(0).len() + 1;
         truncated = true;
     }
-    (kept.join("\n"), truncated)
+    let mut text = kept.join("\n");
+    if text.len() > LOG_TAIL_BYTES {
+        let mut start = text.len() - LOG_TAIL_BYTES;
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        text.drain(..start);
+        truncated = true;
+    }
+    (text, truncated)
 }
 
 /// Drop GitHub's `2026-01-01T00:00:00.1234567Z ` line prefix.
@@ -748,7 +789,12 @@ pub(crate) fn check_log(dir: &Path, job_id: u64) -> Result<(BranchStatus, CheckL
     let mut args = vec!["run", "view", "--job", job.as_str(), "--log-failed"];
     let repo = repo_args(&status);
     args.extend(repo.iter().map(String::as_str));
-    let raw = gh(Path::new(&status.root), &args)?;
+    // Retain extra context for timestamps and step headings removed by tidy_log.
+    let (raw, clipped) = gh_output(
+        Path::new(&status.root),
+        &args,
+        git::Capture::Tail(4 * LOG_TAIL_BYTES),
+    )?;
     if raw.trim().is_empty() {
         return Err("that job has no failed step log (it may still be running)".to_string());
     }
@@ -758,7 +804,7 @@ pub(crate) fn check_log(dir: &Path, job_id: u64) -> Result<(BranchStatus, CheckL
         CheckLog {
             job_id,
             text,
-            truncated,
+            truncated: clipped || truncated,
         },
     ))
 }

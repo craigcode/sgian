@@ -109,7 +109,7 @@ private struct PullRequestSection: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack {
-                if let url = URL(string: pr.url) {
+                if let url = pr.externalURL {
                     Button("Open on GitHub") { NSWorkspace.shared.open(url) }
                 }
                 Button("Copy link") {

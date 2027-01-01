@@ -211,6 +211,7 @@ mod windows_job_tests {
         )
         .expect("shim");
         let prepared = execute_agent_spawn(&AgentSpawnPlan {
+            effective_mode: "manual",
             backend: AgentBackendKind::Claude,
             bin: AgentBinPlan::ViaCmd(shim),
             args: Vec::new(),

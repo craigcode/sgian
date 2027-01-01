@@ -193,19 +193,22 @@ export function handleAgentState(state, payload, callbacks) {
 
 /**
  * Normalize a lease payload (a `lease-state` event, a bootstrap `leases`
- * entry, or a take/release response) into `{ holder, sinceMs }`, or null when
+ * entry, or a take/release response) into a held lease, or null when
  * the pane is not held.
  */
 export function normalizeLeaseInfo(entry) {
   if (!entry || typeof entry.holder !== "string" || !entry.holder) return null;
   const sinceMs = Number.isFinite(entry.since_ms) ? entry.since_ms : null;
   const why = typeof entry.why === "string" && entry.why.trim() ? entry.why.trim() : null;
-  return { holder: entry.holder, sinceMs, why };
+  const lease = { holder: entry.holder, sinceMs, why };
+  if (entry.generation != null) lease.generation = entry.generation;
+  return lease;
 }
 
 export function leaseEquals(a, b) {
   if (!a || !b) return a === b;
-  return a.holder === b.holder && a.sinceMs === b.sinceMs && (a.why ?? null) === (b.why ?? null);
+  return a.holder === b.holder && a.sinceMs === b.sinceMs &&
+    a.generation === b.generation && (a.why ?? null) === (b.why ?? null);
 }
 
 /**

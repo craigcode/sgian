@@ -1,72 +1,101 @@
-// web-bridge.js — the bridge the page uses when it is served by `sgian serve`
-// (docs/design/served-view.md) instead of hosted by Tauri. Same shape as the
-// Tauri bridge the controller expects: `invoke(command, args)` and
-// `listen(name, handler)`. Requests go over `fetch` to `/api/invoke`; events
-// arrive on one shared EventSource at `/api/events`, dispatched by name.
-
-/**
- * True when the page is served over HTTP rather than hosted by Tauri.
- */
+// The private link carries the per-run key in a fragment. Consume it once,
+// before the first request, and keep it only in this page's closure.
 export function isServedPage() {
   return typeof window !== "undefined" && !window.__TAURI__ && /^https?:$/.test(window.location?.protocol ?? "");
 }
 
-/**
- * Build the served-page bridge. `fetchImpl` and `EventSourceImpl` are
- * injectable for tests.
- *
- * @returns {{ nativeInvoke: Function, nativeListen: Function, close: Function }}
- */
+export const linkRequired = "Open the private link printed by sgian ctl serve. Reopen that link after refreshing.";
+
 export function createWebBridge({
   fetchImpl = (...args) => globalThis.fetch(...args),
-  EventSourceImpl = globalThis.EventSource,
-  base = "",
+  page = window,
+  retryMs = 2000,
 } = {}) {
+  const { hash, pathname } = page.location;
+  const key = new URLSearchParams(hash.slice(1)).get("key");
+  page.history.replaceState(null, "", pathname);
+  if (!/^[a-f0-9]{48}$/.test(key ?? "")) throw new Error(linkRequired);
+
   const handlers = new Map();
   let source = null;
+  let retry = null;
+
+  // Neither cookies (shared across ports) nor redirects may carry authority.
+  async function request(path, init) {
+    const response = await fetchImpl(path, {
+      ...init,
+      credentials: "omit",
+      mode: "same-origin",
+      redirect: "error",
+      cache: "no-store",
+      headers: { ...init.headers, "X-Sgian-Key": key },
+    });
+    if (response.status === 401) throw new Error(linkRequired);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return response;
+  }
 
   async function nativeInvoke(command, args = {}) {
-    const response = await fetchImpl(`${base}/api/invoke`, {
+    const response = await request("/api/invoke", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Sgian-Invoke": "1" },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ command, args }),
     });
-    if (!response.ok) throw new Error(`${command}: HTTP ${response.status}`);
     const body = await response.json();
-    if (!body || body.ok !== true) throw new Error(body?.error || `${command} failed`);
+    if (body?.ok !== true) throw new Error(body?.error || `${command} failed`);
     return body.result;
   }
 
-  function ensureSource() {
-    if (source) return source;
-    source = new EventSourceImpl(`${base}/api/events`);
-    return source;
+  // serve_http::sse_frame emits a name and a single JSON data line. A fetch
+  // stream allows the same per-page header on events as on commands.
+  function dispatch(frame) {
+    const [event, data] = frame.split("\n");
+    if (!event.startsWith("event: ") || !data?.startsWith("data: ")) return;
+    const name = event.slice(7);
+    let payload;
+    try {
+      payload = JSON.parse(data.slice(6));
+    } catch {
+      return;
+    }
+    for (const handler of handlers.get(name) ?? []) handler({ event: name, payload });
+  }
+
+  async function stream() {
+    const connection = new AbortController();
+    source = connection;
+    try {
+      const response = await request("/api/events", { signal: connection.signal });
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let pending = "";
+      while (!connection.signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done || connection.signal.aborted) break;
+        const frames = (pending + decoder.decode(value, { stream: true })).split("\n\n");
+        pending = frames.pop();
+        for (const frame of frames) dispatch(frame);
+      }
+    } catch (error) {
+      if (error.message === linkRequired) return;
+      // Periodic snapshots recover updates missed during a disconnect.
+    } finally {
+      connection.abort();
+    }
+    if (source === connection) retry = setTimeout(stream, retryMs);
   }
 
   async function nativeListen(name, handler) {
-    const es = ensureSource();
-    let set = handlers.get(name);
-    if (!set) {
-      set = new Set();
-      handlers.set(name, set);
-      es.addEventListener(name, (event) => {
-        let payload = null;
-        try {
-          payload = JSON.parse(event.data);
-        } catch {
-          return;
-        }
-        for (const fn of handlers.get(name) ?? []) fn({ event: name, payload });
-      });
-    }
+    if (!handlers.has(name)) handlers.set(name, new Set());
+    const set = handlers.get(name);
     set.add(handler);
-    return () => {
-      set.delete(handler);
-    };
+    if (!source) void stream();
+    return () => set.delete(handler);
   }
 
   function close() {
-    source?.close?.();
+    clearTimeout(retry);
+    source?.abort();
     source = null;
     handlers.clear();
   }

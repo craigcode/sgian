@@ -253,6 +253,22 @@ jobs:
           "$exe" ctl --workspace "$ws" shutdown
           trap - ERR
           echo "LINUX SMOKE OK"
+      - name: Check GUI startup without an X11 display
+        env:
+          XDG_DATA_HOME: ${{ runner.temp }}/sgian-headless-data
+          SGIAN_WORKSPACE: ${{ runner.temp }}/sgian-headless-workspace
+        run: |
+          set -euo pipefail
+          mkdir -p "$XDG_DATA_HOME" "$SGIAN_WORKSPACE"
+          exe="$GITHUB_WORKSPACE/src-tauri/target/release/sgian"
+          log="$RUNNER_TEMP/sgian-headless.log"
+          rc=0
+          env -u DISPLAY -u WAYLAND_DISPLAY GDK_BACKEND=x11 timeout 20s "$exe" >"$log" 2>&1 || rc=$?
+          # GTK initialization should fail normally, never fault or hang.
+          if [[ "$rc" != 1 && "$rc" != 101 ]] || ! grep -Eiq 'initialize gtk|cannot open display' "$log"; then
+            echo "Unexpected startup result with no display (exit $rc)" >&2
+            exit 1
+          fi
       - name: Packaged UI smoke
         env:
           XDG_DATA_HOME: ${{ runner.temp }}/sgian-data
@@ -299,9 +315,12 @@ jobs:
         with:
           node-version: 22
       - run: npm ci --ignore-scripts
-      - name: Windows transport unit tests
+      - name: Windows transport and launcher unit tests
         working-directory: src-tauri
-        run: cargo test --locked --lib windows_pipe_tests
+        run: cargo test --locked --lib -- windows_pipe_tests agent_command_argv_ ssm_windows_capture_helper_is_native
+      - name: Windows saved tunnel identity and cleanup
+        working-directory: src-tauri
+        run: cargo test --locked --lib machines::windows_tunnel::tests
       - name: Windows agent process-tree tests
         working-directory: src-tauri
         run: cargo test --locked --lib windows_job_tests

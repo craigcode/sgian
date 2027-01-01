@@ -1,10 +1,11 @@
+import Darwin
 import Foundation
 import Security
 
 /// Per-workspace client credentials (docs/design/client-identity.md) in the
-/// login Keychain: one generic-password item per workspace path. The
-/// environment (`SGIAN_CLIENT_TOKEN` / `SGIAN_CLIENT_TOKEN_FILE`) always
-/// wins over the Keychain so the SSH path keeps working unchanged.
+/// login Keychain, indexed by local workspace path or saved destination.
+/// Interactive connections prefer an explicit environment credential.
+/// Background machine probes use only that destination's credential.
 enum CredentialStore {
     private static let service = "dev.sgian.client-credential"
 
@@ -56,25 +57,39 @@ enum CredentialStore {
         saveAccount(token, account: workspace.standardizedFileURL.path)
     }
 
-    /// Resolve a saved machine's credential from the login Keychain
-    /// (`machine:<name>`), falling back to the private 0600 token file written
-    /// by `sgian ctl machine add --token-stdin`.
-    static func loadMachine(_ name: String, fallbackTokenURL: URL? = nil) -> String? {
-        if let keychainToken = loadAccount("machine:\(name)") {
-            return keychainToken
+    /// Validate the opened descriptor, including when the path is supplied
+    /// through the environment. A missing optional file is the only absence.
+    static func readToken(at url: URL) throws -> String? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else {
+            if errno == ENOENT { return nil }
+            throw DaemonClientError.tokenUnavailable(url)
         }
-        guard let fallbackTokenURL,
-              let contents = try? String(contentsOf: fallbackTokenURL, encoding: .utf8)
-        else { return nil }
-        let first = contents
-            .split(whereSeparator: \.isNewline)
-            .first
-            .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-        return first.isEmpty ? nil : first
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        let maxBytes = 4098 // 4096 token bytes and an optional CRLF
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == geteuid(), info.st_mode & 0o077 == 0, info.st_size <= maxBytes
+        else { throw DaemonClientError.tokenUnavailable(url) }
+        let bytes = try file.read(upToCount: maxBytes + 1) ?? Data()
+        guard bytes.count <= maxBytes, let contents = String(data: bytes, encoding: .utf8),
+              let first = contents.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).first
+        else { throw DaemonClientError.tokenUnavailable(url) }
+        let token = first.trimmingCharacters(in: .whitespaces)
+        guard !token.isEmpty, token.utf8.count <= 4096,
+              token.rangeOfCharacter(from: .controlCharacters) == nil
+        else { throw DaemonClientError.tokenUnavailable(url) }
+        return token
+    }
+
+    static func loadMachine(_ machine: SavedMachine, fallbackTokenURL: URL) throws -> String? {
+        if let token = loadAccount(machine.credentialAccount) { return token }
+        return try readToken(at: fallbackTokenURL)
     }
 
     @discardableResult
-    static func saveMachine(_ token: String?, for name: String) -> Bool {
-        saveAccount(token, account: "machine:\(name)")
+    static func saveMachine(_ token: String?, for machine: SavedMachine) -> Bool {
+        saveAccount(token, account: machine.credentialAccount)
     }
 }

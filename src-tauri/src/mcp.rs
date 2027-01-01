@@ -236,23 +236,21 @@ fn pane_holder(client: &DaemonClient, holder: &str) -> String {
     }
 }
 
-/// Keep the tail of `lines` that fits in `max_bytes`. Returns the text and
-/// how many leading lines were dropped.
-pub(crate) fn tail_within(lines: &[String], max_bytes: usize) -> (String, usize) {
-    let mut start = lines.len();
-    let mut bytes = 0usize;
-    while start > 0 {
-        let next = lines[start - 1].len() + 1;
-        if bytes + next > max_bytes && start < lines.len() {
+/// Select complete lines from the end, clipping an oversized last line at
+/// a UTF-8 boundary. The second result counts complete lines discarded.
+pub(crate) fn tail_within(text: &str, max_bytes: usize, max_lines: usize) -> (&str, usize) {
+    let mut start = text.len();
+    for (index, line) in text.rsplit('\n').take(max_lines).enumerate() {
+        let at = start - line.len() - usize::from(index != 0);
+        if text.len() - at > max_bytes {
+            if index == 0 {
+                start = utf8_boundary_at_or_after(text.as_bytes(), text.len() - max_bytes);
+            }
             break;
         }
-        bytes += next;
-        start -= 1;
-        if bytes > max_bytes {
-            break;
-        }
+        start = at;
     }
-    (lines[start..].join("\n"), start)
+    (&text[start..], text[..start].matches('\n').count())
 }
 
 /// An agent pane's conversation as plain lines, from its normalized events:
@@ -328,6 +326,62 @@ fn value_lines(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+impl DaemonServer {
+    /// Scan the retained source before the requested line and byte cuts.
+    /// A narrow read must not discard a key's opening delimiter first.
+    pub(crate) fn mcp_pane_read(
+        &self,
+        pane_id: &str,
+        last: Option<usize>,
+    ) -> Result<Value, String> {
+        let status = self.pane_status(pane_id)?;
+        let count = last
+            .unwrap_or(PANE_READ_DEFAULT_LINES)
+            .clamp(1, PANE_READ_MAX_LINES);
+        let (source, raw, width, limit) = if status.pane.kind == PaneKind::Agent {
+            let events =
+                read_agent_log_tail(&self.agents_dir, pane_id, AGENT_LOG_MAX_BYTES, usize::MAX);
+            (
+                "conversation",
+                agent_conversation_lines(&events).join("\n"),
+                None,
+                count,
+            )
+        } else if last.is_none() {
+            let screen = self.handle_snapshot(pane_id)?;
+            let width = screen["cols"].as_u64().map(|cols| cols as usize);
+            (
+                "screen",
+                value_lines(&screen).join("\n"),
+                width,
+                PANE_READ_MAX_LINES,
+            )
+        } else {
+            let data =
+                read_scrollback_tail(&self.scrollback_dir, pane_id, SCROLLBACK_MAX_BYTES as usize)
+                    .unwrap_or_default();
+            ("scrollback", strip_terminal_controls(&data), None, count)
+        };
+        let raw = raw.trim_end_matches('\n');
+        let (clean, redacted) = redact_secrets(raw, width);
+        let (text, dropped) = tail_within(&clean, PANE_READ_MAX_BYTES, limit);
+        let (title, title_redactions) = redact_secrets(&status.pane.title, None);
+        Ok(json!({
+            "pane_id": pane_id,
+            "title": title,
+            "kind": status.pane.kind,
+            "state": status.state,
+            "source": source,
+            "first_line": (source == "scrollback").then_some(
+                if raw.is_empty() { 0 } else { 1 + dropped }
+            ),
+            "truncated": text.len() < clean.len(),
+            "redacted_secrets": redacted + title_redactions,
+            "text": text,
+        }))
+    }
+}
+
 impl McpBackend for DaemonBackend<'_> {
     fn agents(&self) -> Result<Value, String> {
         // A running daemon is the authority: it holds the configuration in
@@ -390,7 +444,7 @@ impl McpBackend for DaemonBackend<'_> {
                         .and_then(|lease| lease.holder);
                     json!({
                         "pane_id": status.pane.id,
-                        "title": status.pane.title,
+                        "title": redact_secrets(&status.pane.title, None).0,
                         "kind": status.pane.kind,
                         "state": status.state,
                         "active": list.active_pane_id.as_deref() == Some(status.pane.id.as_str()),
@@ -404,60 +458,8 @@ impl McpBackend for DaemonBackend<'_> {
 
     fn pane_read(&self, pane: &str, last: Option<usize>) -> Result<Value, String> {
         self.with_running(|client| {
-            let status = resolve_pane_status(client, pane)?;
-            let pane_id = status.pane.id.clone();
-            let count = last
-                .unwrap_or(PANE_READ_DEFAULT_LINES)
-                .clamp(1, PANE_READ_MAX_LINES);
-            // A shell pane with no count reads its visible screen. An agent
-            // pane has no screen or scrollback: its text is its conversation.
-            let screen = last.is_none() && status.pane.kind == PaneKind::Shell;
-            let mut screen_width = None;
-            let (source, from, mut lines) = if status.pane.kind == PaneKind::Agent {
-                let snapshot: WorkspaceSnapshot =
-                    client.request(DaemonRequest::BootstrapWorkspace)?;
-                let events = snapshot
-                    .agent_events
-                    .get(&pane_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let mut lines = agent_conversation_lines(events);
-                let skip = lines.len().saturating_sub(count);
-                lines.drain(..skip);
-                ("conversation", None, lines)
-            } else if screen {
-                let snapshot: Value = client.request(DaemonRequest::Snapshot {
-                    pane_id: pane_id.clone(),
-                })?;
-                screen_width = snapshot["cols"].as_u64().map(|cols| cols as usize);
-                ("screen", None, value_lines(&snapshot))
-            } else {
-                let result: Value = client.request(DaemonRequest::ScrollbackLines {
-                    pane_id: pane_id.clone(),
-                    from: 0,
-                    to: 0,
-                    last: Some(count),
-                })?;
-                ("scrollback", result["from"].as_u64(), value_lines(&result))
-            };
-            while lines.last().is_some_and(|line| line.trim().is_empty()) {
-                lines.pop();
-            }
-            let (text, dropped) = tail_within(&lines, PANE_READ_MAX_BYTES);
-            // What an agent reads here goes to its provider: credentials on
-            // screen are not part of what it was asked to look at.
-            let (text, redacted) = redact_secrets(&text, screen_width);
-            Ok(json!({
-                "pane_id": pane_id,
-                "title": status.pane.title,
-                "kind": status.pane.kind,
-                "state": status.state,
-                "source": source,
-                "first_line": from.map(|from| from + dropped as u64),
-                "truncated": dropped > 0,
-                "redacted_secrets": redacted,
-                "text": text,
-            }))
+            let pane_id = resolve_pane_ref(client, pane)?;
+            client.request(DaemonRequest::McpPaneRead { pane_id, last })
         })
     }
 
@@ -561,6 +563,10 @@ impl McpBackend for DaemonBackend<'_> {
             if status.pane.kind == PaneKind::Agent {
                 // A prompt to the agent in that pane, as written.
                 let result: Value = client.request(DaemonRequest::SendAgentMessage {
+                    lease: AgentLease {
+                        holder: Some(holder),
+                        generation: Some(lease.generation.ok_or("agent keyboard lease has no generation")?),
+                    },
                     message_id: None,
                     pane_id: pane_id.clone(),
                     text,

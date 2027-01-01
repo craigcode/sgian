@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 //    `EncChallengeResponse`) with 64-byte `GenerateDataKey` envelope key split
 //    and AES-256-GCM stream payload encryption via `ring::aead`.
 // 4. `xtaci/smux` v1 stream multiplexer for `AWS-StartPortForwardingSession`.
-// 5. Synchronous RFC 6455 WebSocket client (`ws://` + `wss://` via `rustls`).
+// 5. Synchronous RFC 6455 WebSocket client (`wss://` via `rustls`).
 // 6. `ClientLeaseTracker` (`Requested` / `Releasing`) for round-trip transports.
 // 7. `aws` CLI `session-manager-plugin` capture shim and `--ssm-tunnel` bridge.
 // ---------------------------------------------------------------------------
@@ -678,6 +678,9 @@ impl SsmKmsCipher {
     }
 
     pub(crate) fn handle_challenge_request(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        if self.challenge_verified {
+            return Err("unexpected repeated SSM encryption challenge".into());
+        }
         let req: EncryptionChallengePayload = serde_json::from_slice(payload)
             .map_err(|error| format!("invalid SSM EncChallengeRequest JSON: {error}"))?;
         let encrypted_challenge = base64_decode(&req.challenge)
@@ -844,6 +847,15 @@ pub(crate) enum InboundOutcome {
     Ignored,
 }
 
+/// One negotiation per SSM session, including across WebSocket resumes.
+/// Replayed sequence numbers are deduplicated before session delivery.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandshakePhase {
+    Initial,
+    Negotiating,
+    Ready,
+}
+
 pub(crate) struct SsmStreamState {
     next_outgoing_seq: i64,
     expected_incoming_seq: i64,
@@ -853,7 +865,7 @@ pub(crate) struct SsmStreamState {
     pending_inbound_bytes: usize,
     immediate_acks: VecDeque<AgentMessage>,
     publication_allowed: bool,
-    handshake_complete: bool,
+    handshake: HandshakePhase,
     srtt_ms: Option<f64>,
     rttvar_ms: f64,
     rto_ms: u64,
@@ -870,7 +882,7 @@ impl SsmStreamState {
             pending_inbound_bytes: 0,
             immediate_acks: VecDeque::new(),
             publication_allowed: true,
-            handshake_complete: false,
+            handshake: HandshakePhase::Initial,
             srtt_ms: None,
             rttvar_ms: 0.0,
             rto_ms: INITIAL_RTO_MS,
@@ -883,7 +895,40 @@ impl SsmStreamState {
     }
 
     pub(crate) fn handshake_complete(&self) -> bool {
-        self.handshake_complete
+        self.handshake == HandshakePhase::Ready
+    }
+
+    /// Both discovery and port forwarding enter here before acknowledging
+    /// or handling a frame. Only a fresh StartSession resets negotiation.
+    fn next_session_frame(&mut self) -> Result<Option<DeliverableFrame>, String> {
+        let Some(frame) = self.peek_next_deliverable() else {
+            return Ok(None);
+        };
+        use HandshakePhase::*;
+        match (self.handshake, frame.payload_type) {
+            (Initial, payload_type::HANDSHAKE_REQUEST) => self.handshake = Negotiating,
+            (_, payload_type::HANDSHAKE_REQUEST) => {
+                return Err("unexpected repeated SSM handshake".into())
+            }
+            (
+                Negotiating,
+                payload_type::HANDSHAKE_COMPLETE | payload_type::ENC_CHALLENGE_REQUEST,
+            ) => {}
+            (_, payload_type::HANDSHAKE_COMPLETE | payload_type::ENC_CHALLENGE_REQUEST) => {
+                return Err("out-of-order SSM handshake control".into());
+            }
+            (
+                Negotiating,
+                payload_type::OUTPUT | payload_type::STD_ERR | payload_type::EXIT_CODE,
+            ) => {
+                return Err("SSM data before handshake completion".into());
+            }
+            // Older agents can start streaming without negotiating extra
+            // session encryption. This also permanently closes negotiation.
+            (Initial, payload_type::OUTPUT) => self.handshake = Ready,
+            _ => {}
+        }
+        Ok(Some(frame))
     }
 
     #[cfg(test)]
@@ -939,6 +984,12 @@ impl SsmStreamState {
             },
         );
         Ok(msg)
+    }
+
+    // Both discovery and port forwarding must validate the entire wire frame
+    // before accepting it into the receive window or emitting an ACK.
+    fn ingest_wire_message(&mut self, bytes: &[u8], now_ms: u64) -> Result<InboundOutcome, String> {
+        self.ingest_inbound(AgentMessage::decode(bytes)?, now_ms)
     }
 
     /// Process a decoded `AgentMessage` from MGS.
@@ -1056,7 +1107,7 @@ impl SsmStreamState {
                 .saturating_sub(removed.payload.len());
         }
         if delivered.payload_type == payload_type::HANDSHAKE_COMPLETE {
-            self.handshake_complete = true;
+            self.handshake = HandshakePhase::Ready;
         }
         self.expected_incoming_seq = self.expected_incoming_seq.saturating_add(1);
         build_ack_frame(
@@ -1434,7 +1485,7 @@ impl ClientLeaseTracker {
 }
 
 // ---------------------------------------------------------------------------
-// 7. RFC 6455 Synchronous WebSocket Client (`ws://` + `wss://` via `rustls`)
+// 7. RFC 6455 Synchronous WebSocket Client (`wss://` via `rustls`)
 // ---------------------------------------------------------------------------
 
 const MAX_WS_FRAME_LEN: usize = 12 * 1024 * 1024;
@@ -1728,23 +1779,39 @@ pub(crate) struct ParsedWsUrl {
 }
 
 pub(crate) fn parse_ws_url(raw: &str) -> Result<ParsedWsUrl, String> {
-    let trimmed = raw.trim();
-    let (tls, rest, default_port) = if let Some(r) = trimmed.strip_prefix("wss://") {
-        (true, r, 443_u16)
-    } else if let Some(r) = trimmed.strip_prefix("ws://") {
-        (false, r, 80_u16)
-    } else {
-        return Err(format!(
-            "unsupported StreamUrl scheme (expected wss:// or ws://): '{trimmed}'"
-        ));
-    };
+    let rest = raw
+        .trim()
+        .strip_prefix("wss://")
+        .ok_or("SSM StreamUrl must use wss://")?;
+    parse_ws_authority(rest, true)
+}
 
+fn channel_url(raw: &str) -> Result<ParsedWsUrl, String> {
+    // The local mock MGS speaks plain HTTP. Production has no plaintext
+    // branch, and tests cannot use a DNS name or a non-loopback address.
+    #[cfg(test)]
+    if let Some(rest) = raw.strip_prefix("ws://") {
+        let url = parse_ws_authority(rest, false)?;
+        if !url
+            .host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+        {
+            return Err("plaintext WebSocket mock requires a literal loopback address".into());
+        }
+        return Ok(url);
+    }
+    parse_ws_url(raw)
+}
+
+fn parse_ws_authority(rest: &str, tls: bool) -> Result<ParsedWsUrl, String> {
+    let default_port = if tls { 443 } else { 80 };
     let (authority, path_and_query) = match rest.find('/') {
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
         None => (rest, "/".to_string()),
     };
-    if authority.is_empty() {
-        return Err("StreamUrl has empty host".to_string());
+    if authority.is_empty() || authority.contains(['@', '?', '#', '\\']) || rest.contains('#') {
+        return Err("invalid StreamUrl authority".to_string());
     }
     if authority
         .chars()
@@ -1761,27 +1828,32 @@ pub(crate) fn parse_ws_url(raw: &str) -> Result<ParsedWsUrl, String> {
             .find(']')
             .ok_or_else(|| "unclosed IPv6 bracket in StreamUrl".to_string())?;
         let h = bracket_rest[..end].to_string();
+        h.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| "invalid IPv6 address in StreamUrl")?;
         let after = &bracket_rest[end + 1..];
         let p = if let Some(port_str) = after.strip_prefix(':') {
             port_str
                 .parse::<u16>()
-                .map_err(|_| format!("invalid port in StreamUrl: '{port_str}'"))?
+                .map_err(|_| "invalid port in StreamUrl".to_string())?
         } else if after.is_empty() {
             default_port
         } else {
-            return Err(format!("invalid host suffix in StreamUrl: '{after}'"));
+            return Err("invalid host suffix in StreamUrl".to_string());
         };
         (h, p)
     } else if let Some((h, port_str)) = authority.rsplit_once(':') {
         let p = port_str
             .parse::<u16>()
-            .map_err(|_| format!("invalid port in StreamUrl: '{port_str}'"))?;
+            .map_err(|_| "invalid port in StreamUrl".to_string())?;
         (h.to_string(), p)
     } else {
         (authority.to_string(), default_port)
     };
 
-    if host.is_empty() || port == 0 {
+    if host.is_empty()
+        || port == 0
+        || (!authority.starts_with('[') && host.contains(['[', ']', ':']))
+    {
         return Err("invalid host or port in StreamUrl".to_string());
     }
     Ok(ParsedWsUrl {
@@ -1790,6 +1862,22 @@ pub(crate) fn parse_ws_url(raw: &str) -> Result<ParsedWsUrl, String> {
         port,
         path_and_query,
     })
+}
+
+impl ParsedWsUrl {
+    fn host_header(&self) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let default_port = if self.tls { 443 } else { 80 };
+        if self.port == default_port {
+            host
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
 }
 
 fn rustls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
@@ -1816,6 +1904,7 @@ fn rustls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
 }
 
 enum WsIo {
+    #[cfg(test)]
     Plain(TcpStream),
     Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
 }
@@ -1823,6 +1912,7 @@ enum WsIo {
 impl WsIo {
     fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         match self {
+            #[cfg(test)]
             Self::Plain(tcp) => tcp.set_read_timeout(timeout),
             Self::Tls(tls) => tls.get_ref().set_read_timeout(timeout),
         }
@@ -1830,6 +1920,7 @@ impl WsIo {
 
     fn shutdown(&self) {
         match self {
+            #[cfg(test)]
             Self::Plain(tcp) => {
                 let _ = tcp.shutdown(Shutdown::Both);
             }
@@ -1843,6 +1934,7 @@ impl WsIo {
 impl Read for WsIo {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
+            #[cfg(test)]
             Self::Plain(tcp) => tcp.read(buf),
             Self::Tls(tls) => tls.read(buf),
         }
@@ -1852,6 +1944,7 @@ impl Read for WsIo {
 impl Write for WsIo {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
+            #[cfg(test)]
             Self::Plain(tcp) => tcp.write(buf),
             Self::Tls(tls) => tls.write(buf),
         }
@@ -1859,6 +1952,7 @@ impl Write for WsIo {
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
+            #[cfg(test)]
             Self::Plain(tcp) => tcp.flush(),
             Self::Tls(tls) => tls.flush(),
         }
@@ -1883,9 +1977,8 @@ pub(crate) struct WsStream {
 impl WsStream {
     pub(crate) fn connect(stream_url: &str, connect_timeout: Duration) -> Result<Self, String> {
         use std::net::ToSocketAddrs;
-        let parsed = parse_ws_url(stream_url)?;
-        let addr_spec = format!("{}:{}", parsed.host, parsed.port);
-        let addrs: Vec<_> = addr_spec
+        let parsed = channel_url(stream_url)?;
+        let addrs: Vec<_> = (parsed.host.as_str(), parsed.port)
             .to_socket_addrs()
             .map_err(|error| format!("failed to resolve MGS host '{}': {error}", parsed.host))?
             .collect();
@@ -1899,8 +1992,9 @@ impl WsStream {
             match TcpStream::connect_timeout(&addr, connect_timeout) {
                 Ok(tcp) => {
                     let _ = tcp.set_nodelay(true);
-                    let _ = tcp.set_read_timeout(Some(connect_timeout));
-                    let _ = tcp.set_write_timeout(Some(connect_timeout));
+                    tcp.set_read_timeout(Some(connect_timeout))
+                        .and_then(|()| tcp.set_write_timeout(Some(connect_timeout)))
+                        .map_err(|error| format!("failed to set MGS socket timeouts: {error}"))?;
                     connected_tcp = Some(tcp);
                     break;
                 }
@@ -1924,6 +2018,9 @@ impl WsStream {
                 .map_err(|e| format!("TLS connection init failed: {e}"))?;
             WsIo::Tls(Box::new(rustls::StreamOwned::new(conn, tcp)))
         } else {
+            #[cfg(not(test))]
+            return Err("SSM StreamUrl must use wss://".into());
+            #[cfg(test)]
             WsIo::Plain(tcp)
         };
 
@@ -1933,12 +2030,7 @@ impl WsStream {
         let sec_key = base64_encode(&key_bytes);
         let expected_accept = compute_websocket_accept(&sec_key);
 
-        let host_header =
-            if (parsed.tls && parsed.port == 443) || (!parsed.tls && parsed.port == 80) {
-                parsed.host.clone()
-            } else {
-                format!("{}:{}", parsed.host, parsed.port)
-            };
+        let host_header = parsed.host_header();
 
         let request = format!(
             "GET {} HTTP/1.1\r\n\
@@ -2002,8 +2094,10 @@ impl WsStream {
         })
     }
 
-    pub(crate) fn set_poll_timeout(&self, timeout: Option<Duration>) {
-        let _ = self.io.set_read_timeout(timeout);
+    pub(crate) fn set_poll_timeout(&self, timeout: Option<Duration>) -> Result<(), String> {
+        self.io
+            .set_read_timeout(timeout)
+            .map_err(|_| "failed to configure WebSocket timeout".into())
     }
 
     pub(crate) fn send_text(&mut self, text: &str) -> Result<(), String> {
@@ -2049,18 +2143,20 @@ impl WsStream {
                     0x9 => {
                         // Auto-Pong
                         let pong = encode_ws_client_frame(0xA, &frame.payload)?;
-                        let _ = self.io.write_all(&pong).and_then(|_| self.io.flush());
+                        self.io
+                            .write_all(&pong)
+                            .and_then(|_| self.io.flush())
+                            .map_err(|_| "WebSocket pong send failed")?;
                         continue;
                     }
                     0xA => {
                         continue;
                     }
                     0x1 | 0x2 => {
+                        if self.frag_opcode.is_some() {
+                            return Err("WebSocket new data frame started mid-fragmentation".into());
+                        }
                         if frame.fin {
-                            if self.frag_opcode.is_some() {
-                                return Err("WebSocket new data frame started mid-fragmentation"
-                                    .to_string());
-                            }
                             return if frame.opcode == 0x2 {
                                 Ok(WsPoll::Binary(frame.payload))
                             } else {
@@ -2176,9 +2272,7 @@ pub(crate) fn run_ssm_plugin_capture_from_args(args: &[String]) -> Result<(), St
 
     let encoded = serde_json::to_vec(&creds)
         .map_err(|e| format!("failed to serialize captured SSM credentials: {e}"))?;
-    let temp = capture_path.with_extension("cap.tmp");
-    write_file_atomic(&temp, &capture_path, &encoded, false)?;
-    Ok(())
+    write_private_atomic(&capture_path, &encoded)
 }
 
 pub(crate) fn resolve_aws_bin() -> String {
@@ -2191,11 +2285,40 @@ pub(crate) fn resolve_aws_bin() -> String {
     "aws".to_string()
 }
 
+/// AWS passes connection JSON as an argument. Forwarding via a batch file
+/// would parse quotes, expansions and URL query strings as shell syntax.
+#[cfg(any(windows, test))]
+pub(crate) fn install_windows_capture_shim(shim_dir: &Path, exe: &Path) -> Result<(), String> {
+    let install = || -> std::io::Result<()> {
+        for suffix in ["cmd", "bat", "exe"] {
+            let path = shim_dir.join(format!("session-manager-plugin.{suffix}"));
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let target = shim_dir.join("session-manager-plugin.exe");
+        if fs::hard_link(exe, &target).is_err() {
+            // Cross-volume installations cannot use hard links. Create a
+            // fresh file exclusively and never overwrite a link target.
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(target)?;
+            std::io::copy(&mut File::open(exe)?, &mut output)?;
+        }
+        Ok(())
+    };
+    install().map_err(|e| format!("failed to install the native SSM capture helper: {e}"))
+}
+
 fn ensure_ssm_capture_shim_dir(runtime_dir: &Path) -> Result<PathBuf, String> {
     let shim_dir = runtime_dir.join("shim");
     ensure_private_dir(&shim_dir)?;
     let exe = std::env::current_exe()
         .map_err(|e| format!("failed to resolve current executable for SSM shim: {e}"))?;
+    #[cfg(unix)]
     let is_libtest_runner = exe
         .file_stem()
         .and_then(|s| s.to_str())
@@ -2233,21 +2356,7 @@ fn ensure_ssm_capture_shim_dir(runtime_dir: &Path) -> Result<PathBuf, String> {
     }
 
     #[cfg(windows)]
-    {
-        let _ = is_libtest_runner;
-        let shim_path = shim_dir.join("session-manager-plugin.cmd");
-        let content = format!(
-            "@echo off\r\n\"{}\" {} %*\r\n",
-            exe.display(),
-            SSM_PLUGIN_CAPTURE_ARG
-        );
-        write_file_atomic(
-            &shim_path.with_extension("cmd.tmp"),
-            &shim_path,
-            content.as_bytes(),
-            false,
-        )?;
-    }
+    install_windows_capture_shim(&shim_dir, &exe)?;
 
     Ok(shim_dir)
 }
@@ -2257,17 +2366,20 @@ pub(crate) fn run_aws_ssm_session_command(
     aws_args: &[String],
     runtime_dir: &Path,
 ) -> Result<SsmSessionCredentials, String> {
+    #[cfg(windows)]
+    if !windows_native_cli(aws_bin) {
+        return Err("SSM requires a native AWS CLI executable on Windows".into());
+    }
     let shim_dir = ensure_ssm_capture_shim_dir(runtime_dir)?;
     let nonce = SsmUuid::new_v4()?;
     let capture_path = runtime_dir.join(format!("ssm-capture-{nonce}.json"));
 
-    let path_sep = if cfg!(windows) { ";" } else { ":" };
-    let current_path = std::env::var("PATH").unwrap_or_default();
-    let combined_path = if current_path.is_empty() {
-        shim_dir.display().to_string()
-    } else {
-        format!("{}{path_sep}{current_path}", shim_dir.display())
-    };
+    let current_path = std::env::var_os("PATH").unwrap_or_default();
+    let combined_path = std::env::join_paths(
+        std::iter::once(shim_dir)
+            .chain(std::env::split_paths(&current_path).filter(|p| !p.as_os_str().is_empty())),
+    )
+    .map_err(|_| "invalid PATH for SSM capture helper".to_string())?;
 
     let mut cmd = Command::new(aws_bin);
     cmd.args(aws_args)
@@ -2324,6 +2436,10 @@ pub(crate) fn run_aws_ssm_session_command(
 }
 
 fn terminate_ssm_session_best_effort(aws_bin: &str, session_id: &str) {
+    #[cfg(windows)]
+    if !windows_native_cli(aws_bin) {
+        return;
+    }
     if session_id.trim().is_empty() {
         return;
     }
@@ -2448,6 +2564,10 @@ pub(crate) fn run_aws_kms_generate_data_key(
         aws_args.push(region);
     }
 
+    #[cfg(windows)]
+    if !windows_native_cli(aws_bin) {
+        return Err("SSM requires a native AWS CLI executable on Windows".into());
+    }
     let mut cmd = Command::new(aws_bin);
     cmd.args(&aws_args)
         .env("AWS_PAGER", "")
@@ -2562,6 +2682,67 @@ pub(crate) fn discover_ssm_remote_loopback_port(
     })
 }
 
+struct SessionContext<'a> {
+    creds: &'a SsmSessionCredentials,
+    aws_bin: &'a str,
+    target: &'a str,
+}
+
+/// Discovery and data forwarding must enforce the same ordering and checks.
+/// next_session_frame rejects any repeated request before we consult KMS.
+fn respond_to_handshake(
+    frame: &DeliverableFrame,
+    state: &mut SsmStreamState,
+    cipher: &mut Option<SsmKmsCipher>,
+    ws: &mut WsStream,
+    context: &SessionContext<'_>,
+    now: u64,
+) -> Result<(), String> {
+    let (kind, payload) = match frame.payload_type {
+        payload_type::HANDSHAKE_REQUEST => {
+            if cipher.is_some() {
+                return Err("SSM session protection already negotiated".into());
+            }
+            let (payload, negotiated) = negotiate_handshake_response(
+                &frame.payload,
+                Some(|key_id: &str, challenge: Option<&str>| {
+                    run_aws_kms_generate_data_key(
+                        context.aws_bin,
+                        key_id,
+                        &context.creds.session_id,
+                        context.target,
+                        &context.creds.stream_url,
+                        challenge,
+                        kms_challenge_context_enabled(),
+                    )
+                }),
+            )?;
+            *cipher = negotiated;
+            (payload_type::HANDSHAKE_RESPONSE, payload)
+        }
+        payload_type::ENC_CHALLENGE_REQUEST => {
+            let active = cipher
+                .as_mut()
+                .ok_or("SSM EncChallengeRequest arrived without active KMSEncryption handshake")?;
+            (
+                payload_type::ENC_CHALLENGE_RESPONSE,
+                active.handle_challenge_request(&frame.payload)?,
+            )
+        }
+        payload_type::HANDSHAKE_COMPLETE => {
+            if cipher.as_ref().is_some_and(|c| !c.challenge_verified()) {
+                return Err(
+                    "SSM HandshakeComplete arrived before EncChallengeRequest verification".into(),
+                );
+            }
+            return Ok(());
+        }
+        _ => return Err("unexpected SSM handshake message".into()),
+    };
+    let message = state.queue_outbound_data(kind, payload, SSM_FLAG_DATA, now)?;
+    ws.send_binary(&message.encode()?)
+}
+
 fn collect_ssm_discovery_output(
     creds: &SsmSessionCredentials,
     client_id: &str,
@@ -2573,7 +2754,7 @@ fn collect_ssm_discovery_output(
     let open_json =
         serde_json::to_string(&open).map_err(|e| format!("OpenDataChannelInput encode: {e}"))?;
     ws.send_text(&open_json)?;
-    ws.set_poll_timeout(Some(Duration::from_millis(50)));
+    ws.set_poll_timeout(Some(Duration::from_millis(50)))?;
 
     let mut state = SsmStreamState::new();
     let mut kms_cipher: Option<SsmKmsCipher> = None;
@@ -2584,70 +2765,27 @@ fn collect_ssm_discovery_output(
         match ws.poll_message()? {
             WsPoll::Binary(frame_bytes) => {
                 let now = now_millis();
-                let msg = AgentMessage::decode(&frame_bytes)?;
-                let outcome = state.ingest_inbound(msg, now)?;
+                let outcome = state.ingest_wire_message(&frame_bytes, now)?;
                 for dup_ack in state.drain_immediate_acks() {
                     ws.send_binary(&dup_ack.encode()?)?;
                 }
-                while let Some(deliv) = state.peek_next_deliverable() {
+                while let Some(deliv) = state.next_session_frame()? {
                     match deliv.payload_type {
-                        payload_type::HANDSHAKE_REQUEST => {
-                            let ack = state.commit_inbound_delivered(&deliv, now)?;
-                            ws.send_binary(&ack.encode()?)?;
-                            let use_ch = kms_challenge_context_enabled();
-                            let (resp_bytes, negotiated) = negotiate_handshake_response(
-                                &deliv.payload,
-                                Some(|key_id: &str, ch: Option<&str>| {
-                                    run_aws_kms_generate_data_key(
-                                        aws_bin,
-                                        key_id,
-                                        &creds.session_id,
-                                        target_id,
-                                        &creds.stream_url,
-                                        ch,
-                                        use_ch,
-                                    )
-                                }),
-                            )
-                            .inspect_err(|_| ws.close())?;
-                            kms_cipher = negotiated;
-                            let out_msg = state.queue_outbound_data(
-                                payload_type::HANDSHAKE_RESPONSE,
-                                resp_bytes,
-                                SSM_FLAG_DATA,
+                        payload_type::HANDSHAKE_REQUEST
+                        | payload_type::ENC_CHALLENGE_REQUEST
+                        | payload_type::HANDSHAKE_COMPLETE => {
+                            respond_to_handshake(
+                                &deliv,
+                                &mut state,
+                                &mut kms_cipher,
+                                &mut ws,
+                                &SessionContext {
+                                    creds,
+                                    aws_bin,
+                                    target: target_id,
+                                },
                                 now,
                             )?;
-                            ws.send_binary(&out_msg.encode()?)?;
-                        }
-                        payload_type::ENC_CHALLENGE_REQUEST => {
-                            let ack = state.commit_inbound_delivered(&deliv, now)?;
-                            ws.send_binary(&ack.encode()?)?;
-                            let cipher = kms_cipher.as_mut().ok_or_else(|| {
-                                ws.close();
-                                "SSM EncChallengeRequest arrived without active KMSEncryption handshake"
-                                    .to_string()
-                            })?;
-                            let resp_bytes = cipher
-                                .handle_challenge_request(&deliv.payload)
-                                .inspect_err(|_| ws.close())?;
-                            let out_msg = state.queue_outbound_data(
-                                payload_type::ENC_CHALLENGE_RESPONSE,
-                                resp_bytes,
-                                SSM_FLAG_DATA,
-                                now,
-                            )?;
-                            ws.send_binary(&out_msg.encode()?)?;
-                        }
-                        payload_type::HANDSHAKE_COMPLETE => {
-                            if let Some(ref c) = kms_cipher {
-                                if !c.challenge_verified() {
-                                    ws.close();
-                                    return Err(
-                                        "SSM HandshakeComplete arrived before EncChallengeRequest verification"
-                                            .to_string(),
-                                    );
-                                }
-                            }
                             let ack = state.commit_inbound_delivered(&deliv, now)?;
                             ws.send_binary(&ack.encode()?)?;
                         }
@@ -2711,7 +2849,7 @@ fn collect_ssm_discovery_output(
 
 enum LocalListener {
     #[cfg(unix)]
-    Unix(std::os::unix::net::UnixListener),
+    Unix(TransportListener),
     Tcp(TcpListener),
 }
 
@@ -2722,14 +2860,6 @@ enum LocalConn {
 }
 
 impl LocalConn {
-    fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
-        match self {
-            #[cfg(unix)]
-            Self::Unix(s) => s.set_nonblocking(nonblocking),
-            Self::Tcp(s) => s.set_nonblocking(nonblocking),
-        }
-    }
-
     fn shutdown_both(&self) {
         match self {
             #[cfg(unix)]
@@ -2771,22 +2901,42 @@ impl Write for LocalConn {
     }
 }
 
+#[cfg(unix)]
+fn allow_tunnel_peer(uid: Option<u32>) -> bool {
+    // SAFETY: getuid takes no arguments and cannot fail.
+    let own = unsafe { libc::getuid() };
+    uid.map_or(!PEER_UID_SUPPORTED, |peer| peer == own)
+}
+
 impl LocalListener {
+    #[cfg(unix)]
+    fn bind_private(path: &Path) -> Result<Self, String> {
+        remove_stale_socket(path)?;
+        let listener =
+            transport_bind(path).map_err(|e| format!("failed to bind SSM socket: {e}"))?;
+        set_private_file_permissions(path)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("failed to set nonblocking: {e}"))?;
+        Ok(Self::Unix(listener))
+    }
+
     fn try_accept(&self) -> std::io::Result<Option<LocalConn>> {
         match self {
             #[cfg(unix)]
             Self::Unix(l) => match l.accept() {
-                Ok((s, _)) => {
-                    let _ = s.set_nonblocking(true);
+                Ok((TransportStream::Local(s), _)) if allow_tunnel_peer(peer_uid(&s)) => {
+                    s.set_nonblocking(true)?;
                     Ok(Some(LocalConn::Unix(s)))
                 }
+                Ok(_) => Ok(None),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
                 Err(e) => Err(e),
             },
             Self::Tcp(l) => match l.accept() {
                 Ok((s, _)) => {
                     let _ = s.set_nodelay(true);
-                    let _ = s.set_nonblocking(true);
+                    s.set_nonblocking(true)?;
                     Ok(Some(LocalConn::Tcp(s)))
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
@@ -2939,7 +3089,7 @@ fn open_mgs_data_channel(
     let open_json =
         serde_json::to_string(&open).map_err(|e| format!("OpenDataChannelInput encode: {e}"))?;
     ws.send_text(&open_json)?;
-    ws.set_poll_timeout(Some(Duration::from_millis(10)));
+    ws.set_poll_timeout(Some(Duration::from_millis(10)))?;
     Ok(ws)
 }
 
@@ -2969,12 +3119,14 @@ fn spawn_audit_session_event(
     session_id: &str,
     reason: Option<&str>,
 ) {
-    let token = client_token_from_env().or_else(|| {
-        cfg.token_file
-            .as_deref()
-            .and_then(|p| read_token(p).ok().flatten())
-    });
-    let Some(tok) = token else {
+    let token =
+        client_token_from_env().and_then(|environment| match (environment, &cfg.token_file) {
+            (Some(value), _) => Ok(Some(value)),
+            (None, Some(path)) => read_token(path),
+            (None, None) => Ok(None),
+        });
+    let Ok(Some(tok)) = token else {
+        eprintln!("SSM session event omitted: client credential unavailable");
         return;
     };
     let mut details = json!({
@@ -2993,24 +3145,40 @@ fn spawn_audit_session_event(
         .local_port
         .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)));
     let ev = event_name.to_string();
-    thread::spawn(move || {
-        if let Ok(mut conn) = DaemonConnection::connect_with_options(
-            &sock_path,
-            tcp_addr,
-            "",
-            Some(&tok),
-            Some(Duration::from_secs(5)),
-        ) {
-            let req = DaemonRequest::SessionEvent {
-                pane_id: None,
-                event: ev,
-                details,
-            };
-            if conn.write_request(&req).is_ok() {
-                let _ = conn.read_response();
+    // SessionEvent remains a write. Never substitute a privileged token or
+    // log raw errors, target names, session ids or credential values here.
+    let spawned = thread::Builder::new()
+        .name("ssm-audit".into())
+        .spawn(move || {
+            let result = DaemonConnection::connect_with_options(
+                &sock_path,
+                tcp_addr,
+                "",
+                Some(&tok),
+                Some(Duration::from_secs(5)),
+            )
+            .and_then(|mut conn| {
+                conn.request(&DaemonRequest::SessionEvent {
+                    pane_id: None,
+                    event: ev,
+                    details,
+                })
+            });
+            if let Some(warning) = audit_delivery_warning(&result) {
+                eprintln!("{warning}");
             }
-        }
-    });
+        });
+    if spawned.is_err() {
+        eprintln!("SSM session event omitted: audit worker unavailable");
+    }
+}
+
+fn audit_delivery_warning(result: &Result<IpcResponse, String>) -> Option<&'static str> {
+    match result {
+        Ok(response) if response.ok => None,
+        Ok(_) => Some("SSM session event refused: check the credential's write scope"),
+        Err(_) => Some("SSM session event delivery failed"),
+    }
 }
 
 pub(crate) fn run_ssm_tunnel_from_args(args: &[String]) -> Result<(), String> {
@@ -3019,7 +3187,19 @@ pub(crate) fn run_ssm_tunnel_from_args(args: &[String]) -> Result<(), String> {
 
     let client_id = SsmUuid::new_v4()?.to_string();
     let mut creds = start_port_forwarding_session(&cfg)?;
-    let mut ws = open_mgs_data_channel(&creds, &client_id)?;
+    // Every fatal path (including malformed frames and failed writes)
+    // must terminate the current AWS session and drop its local streams.
+    let result = forward_session(&cfg, &client_id, &mut creds);
+    terminate_ssm_session_best_effort(&cfg.aws_bin, &creds.session_id);
+    result
+}
+
+fn forward_session(
+    cfg: &SsmTunnelConfig,
+    client_id: &str,
+    creds: &mut SsmSessionCredentials,
+) -> Result<(), String> {
+    let mut ws = open_mgs_data_channel(creds, client_id)?;
     let mut state = SsmStreamState::new();
     let mut kms_cipher: Option<SsmKmsCipher> = None;
     let mut smux_decoder = SmuxDecoder::new();
@@ -3030,18 +3210,7 @@ pub(crate) fn run_ssm_tunnel_from_args(args: &[String]) -> Result<(), String> {
     let listener = if let Some(ref sock_path) = cfg.local_sock {
         #[cfg(unix)]
         {
-            remove_stale_socket(sock_path)?;
-            let l = std::os::unix::net::UnixListener::bind(sock_path).map_err(|e| {
-                format!(
-                    "failed to bind SSM local socket {}: {e}",
-                    sock_path.display()
-                )
-            })?;
-            let _ = set_private_file_permissions(sock_path);
-            l.set_nonblocking(true).map_err(|e| {
-                format!("failed to set nonblocking on {}: {e}", sock_path.display())
-            })?;
-            LocalListener::Unix(l)
+            LocalListener::bind_private(sock_path)?
         }
         #[cfg(not(unix))]
         {
@@ -3082,7 +3251,7 @@ pub(crate) fn run_ssm_tunnel_from_args(args: &[String]) -> Result<(), String> {
         // 1. Flush queued transport ledger audit events once handshake is ready.
         if state.handshake_complete() && state.can_send_outbound() {
             while let Some((ev, sid_str, reason)) = pending_audit_events.pop_front() {
-                spawn_audit_session_event(&cfg, &ev, &sid_str, reason.as_deref());
+                spawn_audit_session_event(cfg, &ev, &sid_str, reason.as_deref());
                 did_work = true;
             }
         }
@@ -3091,31 +3260,27 @@ pub(crate) fn run_ssm_tunnel_from_args(args: &[String]) -> Result<(), String> {
         if state.handshake_complete() && state.can_send_outbound() {
             match listener.try_accept() {
                 Ok(Some(conn)) => {
-                    let _ = conn.set_nonblocking(true);
                     let sid = next_stream_id;
                     next_stream_id = next_stream_id.wrapping_add(2);
-                    if enqueue_smux_frame(
+                    enqueue_smux_frame(
                         &mut state,
                         kms_cipher.as_ref(),
                         &mut ws,
                         &SmuxFrame::syn(sid),
                         now,
-                    )
-                    .is_ok()
-                    {
-                        streams.insert(
-                            sid,
-                            ActiveSmuxStream {
-                                conn,
-                                pending_to_local: VecDeque::new(),
-                                remote_fin: false,
-                            },
-                        );
-                        did_work = true;
-                    }
+                    )?;
+                    streams.insert(
+                        sid,
+                        ActiveSmuxStream {
+                            conn,
+                            pending_to_local: VecDeque::new(),
+                            remote_fin: false,
+                        },
+                    );
+                    did_work = true;
                 }
                 Ok(None) => {}
-                Err(_) => break,
+                Err(e) => return Err(format!("SSM local accept failed: {e}")),
             }
         }
 
@@ -3165,13 +3330,7 @@ pub(crate) fn run_ssm_tunnel_from_args(args: &[String]) -> Result<(), String> {
                 }
                 Ok(n) => {
                     for chunk in SmuxFrame::psh_chunks(sid, &buf[..n]) {
-                        let _ = enqueue_smux_frame(
-                            &mut state,
-                            kms_cipher.as_ref(),
-                            &mut ws,
-                            &chunk,
-                            now,
-                        );
+                        enqueue_smux_frame(&mut state, kms_cipher.as_ref(), &mut ws, &chunk, now)?;
                     }
                     did_work = true;
                 }
@@ -3187,13 +3346,13 @@ pub(crate) fn run_ssm_tunnel_from_args(args: &[String]) -> Result<(), String> {
             if let Some(removed) = streams.remove(&sid) {
                 removed.conn.shutdown_both();
                 if send_fin && state.handshake_complete() {
-                    let _ = enqueue_smux_frame(
+                    enqueue_smux_frame(
                         &mut state,
                         kms_cipher.as_ref(),
                         &mut ws,
                         &SmuxFrame::fin(sid),
                         now,
-                    );
+                    )?;
                 }
             }
         }
@@ -3204,108 +3363,42 @@ pub(crate) fn run_ssm_tunnel_from_args(args: &[String]) -> Result<(), String> {
             .values()
             .any(|s| s.pending_to_local.len() >= 512 * 1024);
         if !local_backlogged {
-            while let Some(deliv) = state.peek_next_deliverable() {
-                let mut fatal_err: Option<String> = None;
+            while let Some(deliv) = state.next_session_frame()? {
                 match deliv.payload_type {
-                    payload_type::HANDSHAKE_REQUEST => {
-                        let use_ch = kms_challenge_context_enabled();
-                        let session_id = creds.session_id.clone();
-                        let stream_url = creds.stream_url.clone();
-                        match negotiate_handshake_response(
-                            &deliv.payload,
-                            Some(|key_id: &str, ch: Option<&str>| {
-                                run_aws_kms_generate_data_key(
-                                    &cfg.aws_bin,
-                                    key_id,
-                                    &session_id,
-                                    &cfg.target,
-                                    &stream_url,
-                                    ch,
-                                    use_ch,
-                                )
-                            }),
-                        ) {
-                            Ok((resp_bytes, negotiated)) => {
-                                kms_cipher = negotiated;
-                                if let Ok(out_msg) = state.queue_outbound_data(
-                                    payload_type::HANDSHAKE_RESPONSE,
-                                    resp_bytes,
-                                    SSM_FLAG_DATA,
-                                    now,
-                                ) {
-                                    let _ = ws.send_binary(&out_msg.encode()?);
-                                }
-                            }
-                            Err(err) => fatal_err = Some(err),
-                        }
-                    }
-                    payload_type::ENC_CHALLENGE_REQUEST => match kms_cipher.as_mut() {
-                        Some(cipher) => match cipher.handle_challenge_request(&deliv.payload) {
-                            Ok(resp_bytes) => {
-                                if let Ok(out_msg) = state.queue_outbound_data(
-                                    payload_type::ENC_CHALLENGE_RESPONSE,
-                                    resp_bytes,
-                                    SSM_FLAG_DATA,
-                                    now,
-                                ) {
-                                    let _ = ws.send_binary(&out_msg.encode()?);
-                                }
-                            }
-                            Err(err) => fatal_err = Some(err),
-                        },
-                        None => {
-                            fatal_err = Some(
-                                "SSM EncChallengeRequest arrived without active KMSEncryption handshake"
-                                    .to_string(),
-                            );
-                        }
-                    },
-                    payload_type::HANDSHAKE_COMPLETE => {
-                        if let Some(ref cipher) = kms_cipher {
-                            if !cipher.challenge_verified() {
-                                fatal_err = Some(
-                                    "SSM HandshakeComplete arrived before EncChallengeRequest verification"
-                                        .to_string(),
-                                );
-                            }
-                        }
+                    payload_type::HANDSHAKE_REQUEST
+                    | payload_type::ENC_CHALLENGE_REQUEST
+                    | payload_type::HANDSHAKE_COMPLETE => {
+                        respond_to_handshake(
+                            &deliv,
+                            &mut state,
+                            &mut kms_cipher,
+                            &mut ws,
+                            &SessionContext {
+                                creds,
+                                aws_bin: &cfg.aws_bin,
+                                target: &cfg.target,
+                            },
+                            now,
+                        )?;
                     }
                     payload_type::OUTPUT => {
-                        let decrypted = match kms_cipher.as_ref() {
-                            Some(cipher) => cipher.decrypt_stream_payload(&deliv.payload),
-                            None => {
-                                // Only unencrypted sessions may implicitly mark ready on first Output.
-                                state.handshake_complete = true;
-                                Ok(deliv.payload.clone())
-                            }
+                        let plain = match kms_cipher.as_ref() {
+                            Some(cipher) => cipher.decrypt_stream_payload(&deliv.payload)?,
+                            None => deliv.payload.clone(),
                         };
-                        match decrypted.and_then(|plain| smux_decoder.push(&plain)) {
-                            Ok(smux_frames) => {
-                                for sf in smux_frames {
-                                    match sf.cmd {
-                                        SMUX_CMD_PSH => {
-                                            if let Some(st) = streams.get_mut(&sf.stream_id) {
-                                                st.pending_to_local.extend(&sf.data);
-                                            }
-                                        }
-                                        SMUX_CMD_FIN => {
-                                            if let Some(st) = streams.get_mut(&sf.stream_id) {
-                                                st.remote_fin = true;
-                                            }
-                                        }
-                                        SMUX_CMD_NOP | SMUX_CMD_SYN => {}
-                                        _ => {}
-                                    }
+                        for frame in smux_decoder.push(&plain)? {
+                            if let Some(stream) = streams.get_mut(&frame.stream_id) {
+                                match frame.cmd {
+                                    SMUX_CMD_PSH => stream.pending_to_local.extend(&frame.data),
+                                    SMUX_CMD_FIN => stream.remote_fin = true,
+                                    _ => {}
                                 }
                             }
-                            Err(err) => fatal_err = Some(err),
                         }
                     }
                     payload_type::STD_ERR | payload_type::EXIT_CODE => {
                         if let Some(ref cipher) = kms_cipher {
-                            if let Err(err) = cipher.decrypt_stream_payload(&deliv.payload) {
-                                fatal_err = Some(err);
-                            }
+                            cipher.decrypt_stream_payload(&deliv.payload)?;
                         }
                     }
                     // Port forwarding Flag payload (e.g. ConnectToPortError = 2).
@@ -3321,13 +3414,8 @@ pub(crate) fn run_ssm_tunnel_from_args(args: &[String]) -> Result<(), String> {
                     _ => {}
                 }
 
-                if let Some(err) = fatal_err {
-                    ws.close();
-                    terminate_ssm_session_best_effort(&cfg.aws_bin, &creds.session_id);
-                    return Err(err);
-                }
                 let ack = state.commit_inbound_delivered(&deliv, now)?;
-                let _ = ws.send_binary(&ack.encode()?);
+                ws.send_binary(&ack.encode()?)?;
                 did_work = true;
             }
         }
@@ -3340,21 +3428,13 @@ pub(crate) fn run_ssm_tunnel_from_args(args: &[String]) -> Result<(), String> {
         match ws.poll_message() {
             Ok(WsPoll::Binary(bytes)) => {
                 did_work = true;
-                if let Ok(msg) = AgentMessage::decode(&bytes) {
-                    match state.ingest_inbound(msg, now) {
-                        Ok(InboundOutcome::ChannelClosed { reason }) => {
-                            channel_closed_reason = Some(reason);
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            ws.close();
-                            terminate_ssm_session_best_effort(&cfg.aws_bin, &creds.session_id);
-                            return Err(err);
-                        }
-                    }
-                    for dup_ack in state.drain_immediate_acks() {
-                        let _ = ws.send_binary(&dup_ack.encode()?);
-                    }
+                if let InboundOutcome::ChannelClosed { reason } =
+                    state.ingest_wire_message(&bytes, now)?
+                {
+                    channel_closed_reason = Some(reason);
+                }
+                for dup_ack in state.drain_immediate_acks() {
+                    ws.send_binary(&dup_ack.encode()?)?;
                 }
             }
             Ok(WsPoll::Text) => {
@@ -3372,10 +3452,8 @@ pub(crate) fn run_ssm_tunnel_from_args(args: &[String]) -> Result<(), String> {
                 st.conn.shutdown_both();
             }
             let terminated_sid = creds.session_id.clone();
-            let fresh_creds = start_port_forwarding_session(&cfg)?;
-            let fresh_ws = open_mgs_data_channel(&fresh_creds, &client_id)?;
-            creds = fresh_creds;
-            ws = fresh_ws;
+            *creds = start_port_forwarding_session(cfg)?;
+            ws = open_mgs_data_channel(creds, client_id)?;
             state = SsmStreamState::new();
             kms_cipher = None;
             smux_decoder = SmuxDecoder::new();
@@ -3397,17 +3475,20 @@ pub(crate) fn run_ssm_tunnel_from_args(args: &[String]) -> Result<(), String> {
             // First attempt `aws ssm resume-session` so open smux streams and
             // unacknowledged frames survive transient WebSocket drops seamlessly!
             let resumed =
-                resume_port_forwarding_session(&cfg, &creds.session_id).and_then(|resumed_creds| {
-                    let resumed_ws = open_mgs_data_channel(&resumed_creds, &client_id)?;
+                resume_port_forwarding_session(cfg, &creds.session_id).and_then(|resumed_creds| {
+                    if resumed_creds.session_id != creds.session_id {
+                        return Err("SSM resume returned a different session".into());
+                    }
+                    let resumed_ws = open_mgs_data_channel(&resumed_creds, client_id)?;
                     Ok((resumed_creds, resumed_ws))
                 });
             match resumed {
                 Ok((resumed_creds, mut resumed_ws)) => {
-                    creds = resumed_creds;
+                    *creds = resumed_creds;
                     let resume_now = now_millis();
                     state.prepare_for_resume(resume_now);
                     for replay in state.poll_retransmits(resume_now) {
-                        let _ = resumed_ws.send_binary(&replay.encode()?);
+                        resumed_ws.send_binary(&replay.encode()?)?;
                     }
                     ws = resumed_ws;
                     pending_audit_events.push_back((
@@ -3425,10 +3506,9 @@ pub(crate) fn run_ssm_tunnel_from_args(args: &[String]) -> Result<(), String> {
                         st.conn.shutdown_both();
                     }
                     let old_sid = creds.session_id.clone();
-                    let fresh_creds = start_port_forwarding_session(&cfg)?;
-                    let fresh_ws = open_mgs_data_channel(&fresh_creds, &client_id)?;
-                    creds = fresh_creds;
-                    ws = fresh_ws;
+                    terminate_ssm_session_best_effort(&cfg.aws_bin, &old_sid);
+                    *creds = start_port_forwarding_session(cfg)?;
+                    ws = open_mgs_data_channel(creds, client_id)?;
                     state = SsmStreamState::new();
                     kms_cipher = None;
                     smux_decoder = SmuxDecoder::new();
@@ -3450,11 +3530,11 @@ pub(crate) fn run_ssm_tunnel_from_args(args: &[String]) -> Result<(), String> {
 
         // 7. EWMA retransmit timer & WebSocket keepalive Ping.
         for rexmit in state.poll_retransmits(now) {
-            let _ = ws.send_binary(&rexmit.encode()?);
+            ws.send_binary(&rexmit.encode()?)?;
             did_work = true;
         }
         if last_ws_ping.elapsed() >= Duration::from_secs(30) {
-            let _ = ws.send_ping(b"sgian-keepalive");
+            ws.send_ping(b"sgian-keepalive")?;
             last_ws_ping = Instant::now();
         }
 
@@ -3464,6 +3544,9 @@ pub(crate) fn run_ssm_tunnel_from_args(args: &[String]) -> Result<(), String> {
     }
 
     ws.close();
-    terminate_ssm_session_best_effort(&cfg.aws_bin, &creds.session_id);
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "tests/ssm_session.rs"]
+mod session_tests;

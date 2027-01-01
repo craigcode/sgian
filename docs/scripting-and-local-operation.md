@@ -222,7 +222,7 @@ what crosses a network:
        --token-stdin
 
      # 3. Target panes directly — Sgian discovers the remote endpoint and owns
-     #    the local ssh -N -L tunnel under runtime/machines/<name>/:
+     #    the local ssh -N -L tunnel under runtime/m-<destination ID prefix>/.
      sgian ctl --machine devbox panes
      sgian ctl wait devbox/pane-2 --attention needs_input,idle
      sgian ctl lines devbox/pane-2 -n 60
@@ -235,9 +235,20 @@ what crosses a network:
      `"remote_loopback_port": 0` enabled on the remote workspace): Sgian captures
      `aws ssm start-session` / `resume-session` WebSocket credentials via its
      built-in `session-manager-plugin` shim, multiplexes binary `SGN2` streams
-     over `AWS-StartPortForwardingSession` (`smux` v1), records durable
-     `session.started` / `session.resumed` / `session.terminated` ledger entries,
-     and supports remote chain verification via `sgian ctl --machine <name> ledger [PANE] --verify`.
+     over `AWS-StartPortForwardingSession` (`smux` v1), and requires `wss://`
+     for discovery and forwarding. Resuming a session preserves its handshake
+     and any negotiated KMS protection. A failed channel write stops the tunnel.
+     Reconnect to open a fresh session.
+     The helper sends `session.started`, `session.resumed` and
+     `session.terminated` ledger events on a best-effort basis. These require
+     write scope. A refusal or delivery failure produces a warning in the
+     tunnel log. A read-only credential can still verify a remote chain with
+     `sgian ctl --machine <name> ledger [PANE] --verify`.
+     Windows clients require native SSH and AWS CLI executables. Set
+     `SGIAN_SSH_BIN` or `SGIAN_AWS_BIN` to the corresponding `.exe` if necessary.
+     The Windows SSM capture helper is a hard link or copy of Sgian named
+     `session-manager-plugin.exe`. The AWS session JSON passes directly to
+     the helper without a batch interpreter.
    - **Windows daemon as a remote target (#116):** Windows named pipes cannot be
      forwarded directly by OpenSSH `-L`. Setting `"remote_loopback_port": 0` (for
      an OS-assigned ephemeral port recorded in `daemon.loopback_port`) or an
@@ -267,13 +278,14 @@ what crosses a network:
        via the Windows `ssh-agent` service or PATs in a file/credential store
        compatible with your logon type), and avoid S4U passwordless tasks if a
        tool relies on user-DPAPI secrets that require a full password logon.
-   - **Loopback web view (`sgian ctl serve`):** Binds **only** to `127.0.0.1`
-     (default port `8321`), requires a per-run random session key exchanged into
-     an `HttpOnly; SameSite=Strict` cookie (so other local OS accounts on a
-     shared host cannot read the loopback port), validates `Host`/`Origin`, caps
-     open connections, and is read-only unless `--allow-write` is passed on the
-     host. Reach it from a phone or laptop exclusively over
-     `ssh -N -L 8321:127.0.0.1:8321`.
+   - **Loopback web view (`sgian ctl serve`)** binds to `127.0.0.1` on
+     port `8321` by default. Use `ssh -N -L 8321:127.0.0.1:8321 desk` and
+     open the private link printed by the server. Reopen it after refresh.
+     The page removes the URL fragment and sends the key only in a same-origin
+     header. The default is read-only. `--allow-write` adds input, agent
+     controls and leases. `--allow-management` adds pane and repository
+     changes including removal, restore and push. Stop the server to expire
+     the link.
 
 ## 3. Agent backend adapter contract
 
@@ -290,8 +302,12 @@ Every adapter defines:
 
 - **Binary resolution:** `default_bin`, `env_override` (`SGIAN_<PROVIDER>_BIN`),
   and `configured_bin(&AgentSpawnConfig)` — resolved through `plan_agent_bin`
-  (including Windows `.exe`/`.cmd`/`.bat` `PATH` probing and `cmd.exe /c` batch
-  wrapping).
+  (including Windows `.exe`/`.cmd`/`.bat` `PATH` probing). Batch launchers
+  accept only simple argument tokens and safe script paths. For structured
+  flags, Sgian recognizes the standard npm `codex.cmd` launcher and runs
+  its `@openai/codex/bin/codex.js` entry point with `node.exe` beside the
+  launcher or on `PATH`. Use a native provider executable for other launchers
+  that require shell metacharacters, quoted settings or prompts on argv.
 - **Spawn argv and handshake:** `spawn_args(permission_mode, model,
   resume_session_id)` (filtering model/session tokens through
   `is_safe_cli_token` to block `-`/`--` flag injection) and
