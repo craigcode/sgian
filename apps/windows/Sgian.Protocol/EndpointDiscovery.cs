@@ -52,16 +52,9 @@ public static class EndpointDiscovery
     }
 
     public static string DefaultMachineTokenPath(
-        string machineName,
-        string? tokenFile = null,
-        string? appDataRoot = null)
-    {
-        if (!string.IsNullOrWhiteSpace(tokenFile))
-        {
-            return tokenFile.Trim();
-        }
-        return Path.Combine(ResolveAppDataRoot(appDataRoot), "machines", $"{machineName}.token");
-    }
+        SavedMachine machine, string? appDataRoot = null) =>
+        !string.IsNullOrWhiteSpace(machine.TokenFile) ? machine.TokenFile.Trim()
+            : Path.Combine(ResolveAppDataRoot(appDataRoot), "machines", $"{machine.DestinationId}.token");
 
     public static Task<NativeIpcEndpoint> DiscoverAsync(
         string workspace,
@@ -77,13 +70,14 @@ public static class EndpointDiscovery
             onProgress: onProgress);
 
     public static Task<NativeIpcEndpoint> DiscoverMachineAsync(
-        string machineName,
+        SavedMachine machine,
         string? clientToken = null,
         string? backendPath = null,
         CancellationToken cancellationToken = default,
         Action<string>? onProgress = null) =>
         RunDiscoveryAsync(
-            ["ctl", "--machine", machineName, "--json", "ipc-endpoint"],
+            ["ctl", "--machine", machine.Name, "--json", "ipc-endpoint"],
+            destination: machine.DestinationId,
             clientToken: clientToken,
             backendPath: backendPath,
             requireTokenPath: false,
@@ -96,7 +90,8 @@ public static class EndpointDiscovery
         string? backendPath,
         bool requireTokenPath,
         CancellationToken cancellationToken,
-        Action<string>? onProgress)
+        Action<string>? onProgress,
+        string? destination = null)
     {
         var executable = LocateBackend(backendPath);
         onProgress?.Invoke($"Starting endpoint discovery with {executable}");
@@ -115,6 +110,7 @@ public static class EndpointDiscovery
         {
             start.ArgumentList.Add(argument);
         }
+        if (destination is not null) start.Environment["SGIAN_MACHINE_DESTINATION"] = destination;
         if (!string.IsNullOrWhiteSpace(clientToken))
         {
             start.Environment["SGIAN_CLIENT_TOKEN"] = clientToken.Trim();

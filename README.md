@@ -181,8 +181,10 @@ A single binary runs in three modes:
   Batched runs report per-pane exit code, timeout, elapsed time, and a bounded
   output tail (text or JSON).
 - `ctl process` for non-PTY argv execution with exact exit codes (automation).
-- `ctl diagnostic` for a privacy-safe support bundle (no prompts, tokens, or
-  scrollback).
+- `ctl diagnostic` produces a JSON support bundle with pane IDs, kinds and
+  states, uptime, selected settings and a short list of known event names.
+  It omits paths, pane titles, shell arguments, environment values, raw log
+  messages, conversations and scrollback. Review the bundle before sharing.
 - `ctl new --profile NAME` to create a pane from a named shell/agent profile.
 - Batched multi-pane exec via `--all` / `--panes`.
 - `--lf` / `--raw` literal LF flag for precise input control.
@@ -259,25 +261,32 @@ A single binary runs in three modes:
   The native apps also take a credential in Settings → Identity and keep it
   per workspace in the login Keychain (macOS) or the credential vault
   (Windows); the environment variable, when set, overrides the stored one.
-- `ctl serve [--port N] [--allow-write]`: host the web client on
-  `http://127.0.0.1:8321` for a phone or another laptop that reaches this
-  machine over an SSH tunnel (docs/design/served-view.md). It never binds
-  beyond loopback; the tunnel is the only door. The page is read-only unless
-  `--allow-write` is given on the desk machine, and it acts as the
-  credential in `SGIAN_CLIENT_TOKEN` (or the workspace token), so everything
-  it does is attributed like any other client. The web client is embedded in
-  the binary when it was built before the daemon (`npm run frontend:build`).
-  The served page opens on the session overview, which becomes a stack of
-  cards at phone width; a pane is one tap away and the overview is one tap
-  back.
+  Saved machines now use a separate credential for each destination.
+  Re-enter older name-only credentials once after upgrading. See the
+  [migration instructions](docs/native-ipc.md#saved-machine-credentials-and-migration).
+- `ctl serve [--port N] [--allow-write | --allow-management]` hosts the web
+  client on `127.0.0.1:8321` by default. Build the client with
+  `npm run frontend:build` before building the daemon to embed it.
+  The page opens on a session overview. Select Focus to open a pane.
+
+  - The default viewer can inspect output and review diffs.
+  - `--allow-write` enables terminal input, agent messages, approvals,
+    interruption, prompt removal and keyboard leases. Input can run commands.
+  - `--allow-management` adds pane creation and changes, layout updates,
+    worktree creation and removal, checkpoints and restores, commits, pushes,
+    pull requests and check logs. Neither flag grants admin access.
+
+  The daemon also checks the serving process's client credential or workspace
+  token. The overview shows the effective access level.
 
   ```bash
-  sgian ctl serve                                   # on the desk machine; prints a URL with this run's key
-  ssh -N -L 8321:127.0.0.1:8321 desk                # on the phone/laptop, then open that URL with localhost
+  sgian ctl serve                         # Run on the desk machine
+  ssh -N -L 8321:127.0.0.1:8321 desk      # Run on the viewing device
   ```
 
-  The key becomes a cookie on first load; without it the page and the API
-  answer 401, so another account on the desk machine cannot use the port.
+  Open the private link printed on the desk machine. The page removes its
+  fragment and holds the key in memory. Reopen the link after refreshing.
+  Treat the link like a password until you stop the serving process.
 - `ctl project new|set|list|show|add|rm|delete|notes|note|ledger|dossier` for
   projects: a named group of panes serving one goal, persisted with the
   workspace, with an attention roll-up (needs input / working / idle /
@@ -338,10 +347,11 @@ versus child-CLI provider network traffic, and agent backend qualification.
   daemon auto-spawn, a 32-client named-pipe burst, pane create/list/send, agent
   streaming, and shutdown. CI produces an **unsigned NSIS installer**. Shells default to
   `%COMSPEC%`/`cmd.exe`. Agent panes work on Windows too
-  (the `claude` binary is resolved via `claude.exe`/`claude.cmd`, `.cmd` shims
-  spawn through `cmd /c`, and sessions are killed via TerminateProcess — direct
-  child only, no graceful SIGTERM analog) and are covered by the same CI smoke
-  with a fake driver. CI additionally builds and launches the native WinUI 3
+  and are covered by the same CI smoke with a fake driver. Windows agent
+  panes accept batch launchers for simple arguments only. For structured
+  flags use a native executable or the standard Codex npm installation with
+  Node.js. See [Windows launcher requirements](docs/scripting-and-local-operation.md)
+  for details. CI additionally builds and launches the native WinUI 3
   client, and uploads its portable ZIP and unsigned MSIX beside the Tauri NSIS
   artifact. Release builds are GUI-subsystem, so on Windows
   PowerShell 7 `sgian ctl` is not awaited (output still attaches to the

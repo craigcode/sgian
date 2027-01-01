@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -11,6 +12,16 @@ struct SavedMachine: Codable, Equatable, Identifiable, Sendable {
     let tokenFile: String?
 
     var id: String { name }
+
+    /// Shared with MachineEntry::destination_id and Windows SavedMachine.
+    /// A name can be reused for a different destination.
+    var destinationID: String {
+        let fields = [name, transport, host ?? "", port.map(String.init) ?? "", workspace, target ?? ""]
+        return SHA256.hash(data: Data(fields.joined(separator: "\0").utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    var credentialAccount: String { "machine:v2:\(destinationID)" }
 
     var displaySubtitle: String {
         if let host, !host.isEmpty {
@@ -130,8 +141,7 @@ struct WorkspaceLocator: Equatable, Sendable {
         if let machine {
             return appSupportURL
                 .appendingPathComponent("runtime", isDirectory: true)
-                .appendingPathComponent("machines", isDirectory: true)
-                .appendingPathComponent(machine.name, isDirectory: true)
+                .appendingPathComponent("m-\(machine.destinationID.prefix(24))", isDirectory: true)
         }
         return appSupportURL
             .appendingPathComponent("runtime", isDirectory: true)
@@ -149,7 +159,7 @@ struct WorkspaceLocator: Equatable, Sendable {
             }
             return appSupportURL
                 .appendingPathComponent("machines", isDirectory: true)
-                .appendingPathComponent("\(machine.name).token")
+                .appendingPathComponent("\(machine.destinationID).token")
         }
         return dataDirectoryURL.appendingPathComponent("daemon.token")
     }

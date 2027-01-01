@@ -1,17 +1,34 @@
 # A served read-mostly view over the tunnel (M7)
 
-Status: decided and built, 2026-09-19 (decisions: a `sgian ctl serve`
-subcommand, read-only by default with `--allow-write`, assets embedded with
-`include_dir`). Decision 4 changed in the build: not `tiny_http`, which
-buffers a chunked body behind an 8 KiB writer and only exposes the socket
-through an upgrade that writes a terminated body first, so server-sent
-events would never reach the page in time; the HTTP loop is std-only (the
-alternative listed below), three routes, one request per connection, a
-flush per event. Shipped: `serve_http.rs`, `ui/src/web-bridge.js` (fetch +
-SSE behind the existing controller), loopback-only with a Host check, CSP
-headers, the same event and command contract as the Tauri host; the served
-page lands on the overview, which is a stack of cards under 760 px. The text
-below is the proposal as written.
+## Current implementation
+
+`sgian ctl serve` embeds Vite's build with `include_dir`. It serves static
+assets on loopback and requires an `X-Sgian-Key` header for every API call.
+The printed URL delivers a random per-run key in its fragment. The web bridge
+removes it from history and keeps it in page memory. Both commands and the
+stream of server-sent events use same-origin fetch without cookies or
+redirects. A refreshed tab needs the private link again. Stop the foreground
+process to invalidate the link. Disconnecting SSH alone leaves it running.
+
+The default is read-only. `--allow-write` enables terminal input, agent
+controls and leases. `--allow-management` also permits pane, layout,
+worktree, checkpoint and Git operations including pushes and pull requests.
+Admin calls are blocked. The daemon checks its credential on each request.
+The bridge adds `served_access` to the bootstrap response with values
+`read_only`, `input` or `manage`. Missing or unknown values give viewers
+read-only controls. The overview is available before loading xterm.
+
+The server reserves one of 64 slots before starting a connection worker.
+It rejects excess connections and sets a ten-second timeout on blocked
+socket writes, including event streams. For agent actions the bridge uses
+the server-side holder and forwards the observed keyboard generation. The
+daemon checks both as it dispatches the action.
+
+## Original proposal
+
+The sections below record the earlier design discussion. For current
+access rules and startup instructions see [the security guide](../../SECURITY.md)
+and [the README](../../README.md).
 
 ## Why
 

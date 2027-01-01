@@ -27,7 +27,7 @@ struct SettingsView: View {
     @State private var loadedWorkspace = ""
 
     private var activeWorkspaceKey: String {
-        "\(model.activeMachine?.name ?? "local"):\(model.workspaceURL.path)"
+        model.activeMachine?.credentialAccount ?? "local:\(model.workspaceURL.path)"
     }
 
     var body: some View {
@@ -160,7 +160,10 @@ struct SettingsView: View {
             }.padding(14)
         }
         .frame(width: 600, height: 680)
-        .task(id: activeWorkspaceKey) { await load() }
+        .task(id: activeWorkspaceKey) {
+            credential = ""
+            await load()
+        }
     }
 
     private func load() async {

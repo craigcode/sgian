@@ -39,10 +39,8 @@ final class WorkspaceModel: ObservableObject {
     /// A transient "read-only: held by …" notice for one pane after a refused keystroke.
     @Published private(set) var leaseNotice: LeaseNotice?
     @Published var leaseDialog: LeaseDialog?
-    /// The label this client writes and takes leases as: the same `user@host`
-    /// the `ctl` default uses, so the operator is one principal across surfaces.
-    /// The label this client writes and takes leases as: the credential's
-    /// holder once a `whoami` after connect names one, else the default.
+    /// The authenticated credential's holder, or the same default label as
+    /// `ctl` when connecting with the local workspace token.
     @Published private(set) var holder: String = WorkspaceModel.defaultHolder()
     @Published private(set) var agentSpecs: [String: AgentPaneSpec] = [:]
     @Published private(set) var chats: [String: AgentChatState] = [:]
@@ -202,7 +200,10 @@ final class WorkspaceModel: ObservableObject {
     func reconnect() {
         reloadSavedMachines()
         if let machine = activeMachine {
-            let refreshed = savedMachines.first(where: { $0.name == machine.name }) ?? machine
+            guard let refreshed = savedMachines.first(where: { $0.destinationID == machine.destinationID }) else {
+                errorMessage = "The saved machine changed. Select its destination again."
+                return
+            }
             connect(toMachine: refreshed)
         } else {
             connect(to: workspaceURL)
@@ -258,6 +259,24 @@ final class WorkspaceModel: ObservableObject {
         return generation
     }
 
+    /// Wait for the credential binding and initial snapshot before publishing
+    /// a usable client. A delayed connection can never replace a newer one.
+    private func openWorkspace(_ locator: WorkspaceLocator, generation expected: UUID) async throws -> Bool {
+        let client = DaemonIPCClient(locator: locator)
+        let boundHolder = try await client.connectOrLaunch()
+        guard generation == expected else { return false }
+        let snapshot = try await client.request(
+            ["command": .string("bootstrap_workspace")], as: WorkspaceSnapshot.self
+        )
+        guard generation == expected else { return false }
+        holder = boundHolder ?? Self.defaultHolder()
+        self.client = client
+        apply(snapshot)
+        status = .connected
+        if activeMachine != nil { updateActiveMachineSummary() }
+        return beginSubscription(client: client, generation: expected)
+    }
+
     func connect(to url: URL) {
         let nextURL = url.standardizedFileURL.resolvingSymlinksInPath()
         guard WorkspaceModel.isDirectory(nextURL.path) else {
@@ -286,24 +305,7 @@ final class WorkspaceModel: ObservableObject {
             guard let self else { return }
             do {
                 let locator = WorkspaceLocator(workspaceURL: nextURL)
-                let client = DaemonIPCClient(locator: locator)
-                try await client.connectOrLaunch()
-                guard currentGeneration == generation else { return }
-                self.client = client
-                let snapshot: WorkspaceSnapshot = try await client.request(
-                    ["command": .string("bootstrap_workspace")],
-                    as: WorkspaceSnapshot.self
-                )
-                guard currentGeneration == generation else { return }
-                apply(snapshot)
-                status = .connected
-                if DaemonIPCClient.clientToken(for: locator) != nil,
-                   let identity = try? await client.request(["command": .string("whoami")], as: JSONValue.self),
-                   let credentialHolder = identity["holder"]?.stringValue, !credentialHolder.isEmpty,
-                   currentGeneration == generation {
-                    holder = credentialHolder
-                }
-                beginSubscription(client: client, generation: currentGeneration)
+                guard try await openWorkspace(locator, generation: currentGeneration) else { return }
                 _ = try? await readConfiguration()
                 try await completeUISmokeIfRequested()
             } catch {
@@ -324,25 +326,7 @@ final class WorkspaceModel: ObservableObject {
             guard let self else { return }
             do {
                 let locator = WorkspaceLocator(machine: machine)
-                let client = DaemonIPCClient(locator: locator)
-                try await client.connectOrLaunch()
-                guard currentGeneration == generation else { return }
-                self.client = client
-                let snapshot: WorkspaceSnapshot = try await client.request(
-                    ["command": .string("bootstrap_workspace")],
-                    as: WorkspaceSnapshot.self
-                )
-                guard currentGeneration == generation else { return }
-                apply(snapshot)
-                status = .connected
-                updateActiveMachineSummary()
-                if DaemonIPCClient.clientToken(for: locator) != nil,
-                   let identity = try? await client.request(["command": .string("whoami")], as: JSONValue.self),
-                   let credentialHolder = identity["holder"]?.stringValue, !credentialHolder.isEmpty,
-                   currentGeneration == generation {
-                    holder = credentialHolder
-                }
-                beginSubscription(client: client, generation: currentGeneration)
+                guard try await openWorkspace(locator, generation: currentGeneration) else { return }
                 _ = try? await readConfiguration()
             } catch {
                 guard currentGeneration == generation else { return }
@@ -534,14 +518,13 @@ final class WorkspaceModel: ObservableObject {
             chat.appendUserMessage(trimmed, messageID: messageID)
             chats[paneID] = chat
         }
+        let request = LeaseInfo.agentRequest(
+            "send_agent_message", paneID: paneID, holder: holder, lease: leases[paneID],
+            fields: ["text": .string(trimmed), "message_id": .string(messageID)]
+        )
         perform { client in
             do {
-                let _: CommandOK = try await client.request([
-                    "command": .string("send_agent_message"),
-                    "pane_id": .string(paneID),
-                    "text": .string(trimmed),
-                    "message_id": .string(messageID),
-                ], as: CommandOK.self)
+                let _: CommandOK = try await client.request(request, as: CommandOK.self)
             } catch {
                 guard self.client === client else { return }
                 if wasBusy {
@@ -562,33 +545,35 @@ final class WorkspaceModel: ObservableObject {
 
     /// Take one waiting prompt off a pane's queue.
     func removeQueuedPrompt(paneID: String, id: String) {
+        let request = LeaseInfo.agentRequest(
+            "remove_queued_agent_message", paneID: paneID, holder: holder, lease: leases[paneID],
+            fields: ["id": .string(id)]
+        )
         perform { client in
-            let _: CommandOK = try await client.request([
-                "command": .string("remove_queued_agent_message"),
-                "pane_id": .string(paneID),
-                "id": .string(id),
-            ], as: CommandOK.self)
+            let _: CommandOK = try await client.request(request, as: CommandOK.self)
         }
     }
 
     func interruptAgent(_ paneID: String) {
+        let request = LeaseInfo.agentRequest(
+            "interrupt_agent", paneID: paneID, holder: holder, lease: leases[paneID]
+        )
         perform { client in
-            let _: CommandOK = try await client.request([
-                "command": .string("interrupt_agent"),
-                "pane_id": .string(paneID),
-            ], as: CommandOK.self)
+            let _: CommandOK = try await client.request(request, as: CommandOK.self)
         }
     }
 
     func answerPermission(paneID: String, requestID: String, allow: Bool, message: String? = nil) {
-        perform { client in
-            let _: CommandOK = try await client.request([
-                "command": .string("agent_approval"),
-                "pane_id": .string(paneID),
+        let request = LeaseInfo.agentRequest(
+            "agent_approval", paneID: paneID, holder: holder, lease: leases[paneID],
+            fields: [
                 "request_id": .string(requestID),
                 "allow": .bool(allow),
                 "message": message.map(JSONValue.string) ?? .null,
-            ], as: CommandOK.self)
+            ]
+        )
+        perform { client in
+            let _: CommandOK = try await client.request(request, as: CommandOK.self)
             guard self.client === client else { return }
             var chat = self.chats[paneID] ?? AgentChatState()
             if chat.pendingPermission?.requestID == requestID { chat.pendingPermission = nil }
@@ -717,15 +702,15 @@ final class WorkspaceModel: ObservableObject {
     // MARK: Client credential (docs/design/client-identity.md)
 
     /// Whether the environment supplies the credential (it then overrides the Keychain).
-    var credentialFromEnvironment: Bool { DaemonIPCClient.clientTokenFromEnvironment() != nil }
+    var credentialFromEnvironment: Bool {
+        let env = ProcessInfo.processInfo.environment
+        return env["SGIAN_CLIENT_TOKEN"] != nil || env["SGIAN_CLIENT_TOKEN_FILE"] != nil
+    }
 
     /// Whether a credential is stored for the active workspace or saved machine.
     var hasStoredCredential: Bool {
         if let machine = activeMachine {
-            return CredentialStore.loadMachine(
-                machine.name,
-                fallbackTokenURL: WorkspaceLocator(machine: machine).tokenURL
-            ) != nil
+            return (try? CredentialStore.loadMachine(machine, fallbackTokenURL: WorkspaceLocator(machine: machine).tokenURL)) != nil
         }
         return CredentialStore.load(for: workspaceURL) != nil
     }
@@ -734,7 +719,11 @@ final class WorkspaceModel: ObservableObject {
     /// login Keychain and reconnect so the daemon binds the connection to it.
     func setClientCredential(_ token: String?) {
         if let machine = activeMachine {
-            guard CredentialStore.saveMachine(token, for: machine.name) else {
+            guard WorkspaceLocator.loadSavedMachines().contains(where: { $0.destinationID == machine.destinationID }) else {
+                errorMessage = "The saved machine changed. Select its destination again."
+                return
+            }
+            guard CredentialStore.saveMachine(token, for: machine) else {
                 errorMessage = "The credential could not be saved to the Keychain."
                 return
             }
@@ -787,7 +776,8 @@ final class WorkspaceModel: ObservableObject {
                     let probeClient = DaemonIPCClient(locator: locator)
                     if let snapshot = try? await probeClient.request(
                         ["command": .string("bootstrap_workspace")],
-                        as: WorkspaceSnapshot.self
+                        as: WorkspaceSnapshot.self,
+                        backgroundProbe: true
                     ) {
                         var needsInput = 0
                         var working = 0
@@ -846,7 +836,12 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
-    private func beginSubscription(client: DaemonIPCClient, generation: UUID) {
+    /// A delayed response from a previous workspace must leave the new
+    /// workspace's live subscription alone.
+    @discardableResult
+    private func beginSubscription(client: DaemonIPCClient, generation: UUID) -> Bool {
+        guard Self.canSubscribe(client, generation, currentClient: self.client, currentGeneration: self.generation)
+        else { return false }
         subscription?.cancel()
         subscription = client.subscribe(
             onReady: { [weak self] in
@@ -885,6 +880,13 @@ final class WorkspaceModel: ObservableObject {
                 }
             }
         )
+        return true
+    }
+
+    nonisolated static func canSubscribe(
+        _ client: DaemonIPCClient, _ generation: UUID, currentClient: DaemonIPCClient?, currentGeneration: UUID
+    ) -> Bool {
+        currentGeneration == generation && client === currentClient
     }
 
     private func scheduleReconnect(
@@ -906,8 +908,9 @@ final class WorkspaceModel: ObservableObject {
             }
             guard let self, self.generation == generation, !Task.isCancelled else { return }
             do {
-                try await client.connectOrLaunch()
-                guard self.generation == generation else { return }
+                let boundHolder = try await client.connectOrLaunch()
+                guard self.generation == generation, self.client === client else { return }
+                self.holder = boundHolder ?? Self.defaultHolder()
                 self.reconnectTask = nil
                 self.beginSubscription(client: client, generation: generation)
             } catch {

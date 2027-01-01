@@ -28,7 +28,7 @@ includes a raw token. On Windows, `endpoint` for local workspaces is the
 owner-SID-scoped `\\.\pipe\...` name produced by the same Rust function used by
 the daemon. When `--machine <name>` is passed, the CLI discovers the remote
 daemon over SSH, starts or reuses a client-owned `ssh -N -L` tunnel under
-`runtime/machines/<name>/`, and returns the local forwarded endpoint (`"unix_socket"`
+`runtime/m-<first 24 hex digits of the destination ID>/`, and returns the local forwarded endpoint (`"unix_socket"`
 on macOS/Linux or `"tcp_loopback"` `127.0.0.1:<port>` on Windows) with
 `workspace_key: "machine:<name>"`.
 
@@ -39,6 +39,39 @@ support directory, read `daemon.token`, and connect to `daemon.sock`.
 The macOS app asks its bundled Rust helper to run `ctl --workspace <path> sync
 off` when no daemon is reachable. The Windows app uses `ipc-endpoint`, which
 performs the same startup and legacy-data migration work before returning.
+
+## Saved machine credentials and migration
+
+A destination ID is the lowercase SHA-256 digest of six UTF-8 fields joined
+by one NUL byte in this order. The fields are the saved name, transport
+(default `ssh`), host, port in decimal, workspace and managed target.
+Missing optional fields contribute an empty string. A machine's managed
+credential is `machines/<destination ID>.token`. The login Keychain and
+Windows vault use account `machine:v2:<destination ID>`. Discovery and
+machine edits share the lock `machines/<name>.lock`. Native helpers receive
+`SGIAN_MACHINE_DESTINATION` so a concurrent change fails before authentication.
+Reconnecting to a different destination requires selecting it again.
+Background macOS summaries only use the polled machine's own credential.
+
+**After upgrading**, re-enter each saved machine credential once in Settings
+or repeat `sgian ctl machine add` with its original destination and
+`--token-stdin`. A configured `--token-file` continues to work if it passes
+the checks below. The clients ignore older name-only tokens, vault entries
+and tunnel paths because the name may have been reassigned. They leave
+those legacy entries in place. Revoke obsolete credentials on the original
+daemon. Changing an existing name to point at another destination through
+`ctl machine add` requires explicit `--token-stdin` or `--token-file`.
+On Windows, changing or forgetting a vault entry works even when the
+current credential is expired or lacks admin scope. Forgetting a vault
+entry leaves any configured token file in effect.
+
+A supplied `SGIAN_CLIENT_TOKEN` takes precedence over
+`SGIAN_CLIENT_TOKEN_FILE`. An invalid explicit override stops the connection.
+Token files must be regular files owned by the current user. Symlinks
+and Windows reparse points are refused. Use mode `0600` on Unix. Windows
+allows the user, SYSTEM and Administrators. The file limit is 4,098 bytes
+including line endings. Its first line must contain a nonempty UTF-8
+credential of at most 4,096 bytes.
 
 ## Authentication and wire format
 
@@ -64,6 +97,15 @@ status-line reports (`agent_signal`, `agent_status`) are reads for the
 workspace token but need `write` from a credential. The hello response carries
 `identity` (`credential`, `holder`, `scopes`, `root`, `identity_policy`).
 Under `identity: required` the workspace token has `read` and `admin` only.
+The daemon checks the current policy on each request, including `whoami`
+on an existing framed connection. Revocation and expiry stop live
+subscriptions even if saving the credential file fails. A failed revoke
+reports that it took effect in memory only. The daemon retries the save
+on its expiry timer. Confirm that the revoke succeeds before restarting.
+The daemon retains at most 256 active credentials and the 256 most recently
+issued inactive credentials in `clients.json`. It closes expired streams
+before pruning those records. Removing an inactive record leaves its token
+unknown and unusable.
 A refused request says `read-only credential: '<scope>' scope required for
 <command>`; clients show it as the same read-only notice a lease refusal
 gets. Clients read `SGIAN_CLIENT_TOKEN` (or `SGIAN_CLIENT_TOKEN_FILE`), then
@@ -119,8 +161,32 @@ event, carry `why` when the holder gave a reason (additive; absent
 otherwise). Clients show it beside the holder, and name a holder that
 starts with `mcp:` as an agent writing through `sgian mcp`. `write_to_pane` carries no holder and is refused
 while a pane is held, so a client that wants to type into a held pane must
-take the lease and use `send_input_as`. See
-`docs/design/keyboard-lease-and-ledger.md`.
+take the lease and use `send_input_as`. The daemon publishes a take,
+forced takeover or release only after writing the ledger and the workspace.
+If either write fails, the previous holder and generation remain in effect.
+See [Keyboard lease and session ledger](design/keyboard-lease-and-ledger.md).
+
+`send_agent_message`, `agent_approval`, `interrupt_agent` and
+`remove_queued_agent_message` accept optional top-level `holder` and
+`generation` fields. Use the generation from `lease_status`, a successful
+take or the `taken` event. An issued credential supplies its own holder.
+Conflicting declarations fail. With a workspace token, a held pane requires
+the matching holder. An unheld pane accepts these requests without a
+generation under the open lease policy. Under the required policy, take the
+keyboard first. A supplied generation must still be current. The daemon
+keeps ownership stable through dispatch. Retry a lease change if an agent
+command is still in progress.
+Both `ctl send` and `ctl interrupt` accept `--as HOLDER` and
+`--generation N` for agent panes.
+
+For remote verification, send `pane_ledger` with `pane_id`, `verify: true`
+and `page: {"offset":0,"end":0}`. The first response includes the full
+snapshot's `ok`, `records` count and `head`, plus a bounded array of
+`items`. Return each optional `next` cursor unchanged as `page` until it is
+absent. The cursor fixes the end of the ledger so later appends do not
+change the result. `ctl ledger --verify` independently checks every record,
+including links between pages, then compares the final count and head.
+Requests without `page` return all items if they fit, or an explicit error.
 
 The bootstrap snapshot may carry `projects` (name → `{ name, goal?, repo?,
 notify_notes?, panes, created_at_ms }`), additive; the `project_*` requests
@@ -216,15 +282,24 @@ so an agent can tell which workspace it is consulting in.
 
 `sgian mcp` also serves five pane tools (`docs/design/mcp-pane-control.md`):
 `sgian_panes`, `sgian_pane_read`, `sgian_pane_wait`, `sgian_pane_keyboard`
-and `sgian_pane_send`. They add no request: they use `list_panes`,
-`lease_status`, `snapshot`, `scrollback_lines`, `bootstrap_workspace` (for
-an agent pane's `agent_events`), `wait`, `take_lease` (never forced),
-`release_lease`, `send_input_as` and `send_agent_message`, and they never
+and `sgian_pane_send`. They use `list_panes`, `lease_status`, `snapshot`,
+`mcp_pane_read`, `wait`, `take_lease` (never forced), `release_lease`,
+`send_input_as` and `send_agent_message`, and they never
 start a daemon. The server writes under the holder `mcp:<client name>`, or
 its credential's holder when it has one. Config gains `mcp_pane_control`
 (`off`, `read` or `write`; unset is `read`), which `get_config` returns and
 `sgian mcp` reads before each pane tool: taking a keyboard and sending
 need `write`. The key is applied by `sgian mcp`, not by the daemon.
+
+The read-scoped request `mcp_pane_read { pane_id, last? }` scans the retained
+conversation or scrollback, or the visible shell screen when `last` is
+omitted, before selecting the tail. It returns `pane_id`, `title`, `kind`,
+`state`, `source`, `first_line` (1-based for scrollback, 0 when empty, null
+otherwise), `truncated`, `redacted_secrets` and `text`. The text is limited
+to 400 lines and 48 KiB, even for a single long line. An agent conversation
+defaults to 200 lines. The new MCP client requires a daemon with this
+request to read a pane. Redaction recognizes specific formats and can miss
+arbitrary passwords or fragments without identifying markers.
 
 Additions from `docs/design/warp-lessons.md`, all additive:
 
@@ -244,7 +319,8 @@ Additions from `docs/design/warp-lessons.md`, all additive:
   An expired credential is refused exactly like a revoked one, and is
   then marked revoked.
 - `sgian_pane_read` returns `redacted_secrets`, the number of credentials
-  it replaced in `text`. `sgian_pane_send` to a terminal pane returns
+  it replaced in the scanned source and title before clipping.
+  `sgian_pane_send` to a terminal pane returns
   `agent` when it found one there and sent the text as a paste.
 An agent backend, wherever one is named (`agent_backend` on a profile, the
 backend of an agent pane's spec, a `reviewer`), may now be `antigravity`
@@ -285,7 +361,12 @@ returns `{terminal_id, pane_id}`), `grant_output {terminal_id}`, `grant_wait
 satisfying `kranz-acp`'s strict XOR invariant (`exit_code != null` xor
 `signal != null`), and `grant_kill` / `grant_release` bound-wait for PTY
 process-tree reap and scrollback drain to return `descendants_reaped`,
-`output_drained`, and `released` (`CleanupReceipt`). `scrollback_lines`
+`output_drained`, and `released` (`CleanupReceipt`). A grant can last up to
+24 hours and its issue time can be at most 60 seconds ahead of the daemon.
+The daemon persists unexpired grant IDs before spawning. Releasing the last
+handle returns a keyboard acquired by that grant only if the holder and
+generation still match. A release that cannot finish cleanup is retryable.
+`scrollback_lines`
 accepts an additive `last` count (`1..=2000`, mutually exclusive with
 `from`..`to`), and `wait` accepts `{kind: "attention", value: [...]}` across
 both PTY-hosted and native `agent` panes. `kranz_bind` registers the bound
@@ -332,6 +413,10 @@ it does not survive a daemon restart, and closing or restarting the pane,
 or its process exiting, empties it. An interrupt ends the turn and leaves
 the queue, so the next waiting prompt then starts. A prompt that cannot be
 sent when its turn comes is dropped with an `error` event in the pane.
+The daemon checks keyboard ownership again before starting a queued turn.
+If the original lease was released or replaced, even by the same holder,
+the prompt leaves the queue with an error and never reaches the provider.
+An unleased prompt can start only while the pane is unheld under open policy.
 
 The bootstrap snapshot may carry `agent_queues` (pane_id → `[{ id, text,
 message_id? }]`, oldest first, only for panes with something waiting).
@@ -342,6 +427,24 @@ fails if that prompt is no longer waiting. Under a keyboard lease it needs
 the same write access as `send_agent_message`. A daemon without the
 capability answers a send during a turn with an error ("agent turn already
 in progress"), as before.
+
+The 8 MiB IPC limit applies to the complete bootstrap and close response.
+When necessary, the daemon shortens queued prompt previews with a
+`[truncated]` suffix, preserving the IDs and full live prompts. It shares
+the remaining space among recent `agent_events` for each pane. A pane can
+have an empty replay when its latest event exceeds that share.
+
+The read-scoped `agent_history { pane_id, before_seq? }` request returns
+`{ events, has_more }` from one agent pane's retained conversation. Omit
+`before_seq` for the newest page. For older events, pass the first returned
+`seq` as the exclusive upper bound. Each page is in ascending sequence
+order and contains at most 500 events. The usual page budget is 1 MiB.
+One larger event may occupy a page by itself.
+
+A per-turn agent uses its session's original transport and effective
+permission mode until restart. Restart the pane to apply changes to those
+settings. Inherited environment variables follow the current workspace's
+scrub list on every spawn, including restored shell profiles.
 
 The bootstrap snapshot may carry `agent_usage` (pane_id → `{ model?,
 model_id?, context_used_percentage?, context_window_size?, five_hour?,
@@ -439,6 +542,12 @@ the key too. A change made through a pane is also in that pane's ledger.
 itself when absent. `target` is an object naming the working tree to act on:
 `pane_id` (that pane's directory), else `worktree` (a managed worktree by
 name, looked up in `repo`), else `repo`, else the workspace.
+
+A `read` credential can omit `repo`, select the workspace explicitly
+with `.` or its canonical path, or use a `pane_id` or managed `worktree`
+name. A selected pane may itself be working in a different repository.
+Other repository paths require the workspace token or a credential with
+`write` or `admin` scope. A diff can include untracked, non-ignored files.
 
 `scope` is `uncommitted` (default), `staged`, `unstaged` or `branch`; `base`
 applies to `branch`. With `from_checkpoint` the diff runs from that

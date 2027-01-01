@@ -15,6 +15,9 @@ public sealed record LeaseInfo
     [JsonPropertyName("since_ms")]
     public ulong? SinceMilliseconds { get; init; }
 
+    [JsonPropertyName("generation")]
+    public ulong? Generation { get; init; }
+
     /// <summary>Why the holder took the keyboard, when it said.</summary>
     [JsonPropertyName("why")]
     public string? Why { get; init; }
@@ -44,6 +47,18 @@ public sealed record LeaseInfo
 public static class LeaseState
 {
     public const int HolderMaxLength = 64;
+
+    public static Dictionary<string, object?> AgentRequest(
+        string command, string paneId, string holder, ulong? generation,
+        params (string Key, object? Value)[] fields)
+    {
+        var request = fields.ToDictionary(field => field.Key, field => field.Value, StringComparer.Ordinal);
+        request["command"] = command;
+        request["pane_id"] = paneId;
+        request["holder"] = holder;
+        if (generation.HasValue) request["generation"] = generation.Value;
+        return request;
+    }
 
     /// <summary>Mirrors the daemon's holder rule: 1–64 printable ASCII characters, no whitespace.</summary>
     public static bool IsValidHolder(string value) =>
@@ -82,13 +97,18 @@ public static class LeaseState
             : null;
         if (transitionElement.GetString() == "taken" && !string.IsNullOrEmpty(holder))
         {
-            ulong? since = payload.TryGetProperty("since_ms", out var sinceElement) && sinceElement.TryGetUInt64(out var value)
+            ulong? since = payload.TryGetProperty("since_ms", out var sinceElement) &&
+                sinceElement.ValueKind == JsonValueKind.Number && sinceElement.TryGetUInt64(out var value)
                 ? value
+                : null;
+            ulong? generation = payload.TryGetProperty("generation", out var generationElement) &&
+                generationElement.ValueKind == JsonValueKind.Number && generationElement.TryGetUInt64(out var current)
+                ? current
                 : null;
             var why = payload.TryGetProperty("why", out var whyElement) && whyElement.ValueKind == JsonValueKind.String
                 ? whyElement.GetString()
                 : null;
-            leases[paneId] = new LeaseInfo { Holder = holder, SinceMilliseconds = since, Why = why };
+            leases[paneId] = new LeaseInfo { Holder = holder, SinceMilliseconds = since, Generation = generation, Why = why };
         }
         else
         {

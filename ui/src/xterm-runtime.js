@@ -1,6 +1,6 @@
 // Vite owns the URLs for these vendored classic scripts, so every packaged
 // platform gets same-origin hashed assets. They are loaded sequentially and
-// awaited before controller bootstrap; this preserves the UMD browser-global
+// awaited before mounting a terminal; this preserves the UMD browser-global
 // behavior without relying on HTML module/defer timing.
 import "../vendor/xterm/xterm.css";
 import terminalUrl from "../vendor/xterm/xterm.js?url";

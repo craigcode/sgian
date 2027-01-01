@@ -48,6 +48,20 @@ fn secret_spans(text: &str) -> Vec<(usize, usize, &'static str)> {
         .iter()
         .flat_map(|(name, re)| re.find_iter(text).map(|m| (m.start(), m.end(), *name)))
         .collect();
+    // A screen or a rotated history can begin inside a key. Its closing
+    // delimiter is evidence that the preceding prefix cannot be shared.
+    static END_KEY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let end_key = END_KEY.get_or_init(|| {
+        regex::Regex::new(r"-----END [A-Z ]*PRIVATE KEY-----").expect("private key footer")
+    });
+    if let Some(end) = end_key.find(text) {
+        if !spans
+            .iter()
+            .any(|(_, at, name)| *name == "private key" && *at == end.end())
+        {
+            spans.push((0, end.end(), "private key"));
+        }
+    }
     spans.sort_by_key(|span| (span.0, std::cmp::Reverse(span.1)));
     let mut merged: Vec<(usize, usize, &'static str)> = Vec::new();
     for span in spans {

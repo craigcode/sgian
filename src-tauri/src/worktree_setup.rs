@@ -98,11 +98,23 @@ impl Approvals {
 
     pub(crate) fn save(&self, data_dir: &Path) -> Result<(), String> {
         let path = Self::path(data_dir);
-        let temp = path.with_extension("json.tmp");
         let text = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
-        fs::write(&temp, text).map_err(|error| format!("{}: {error}", temp.display()))?;
-        crate::daemon_client::set_private_file_permissions(&temp)?;
-        fs::rename(&temp, &path).map_err(|error| format!("{}: {error}", path.display()))
+        crate::daemon_client::write_private_atomic(&path, &text)
+    }
+
+    /// Lock a stable file, since each save replaces the approvals file itself.
+    /// Release the lock before writing the ledger or starting a shell.
+    pub(crate) fn approve_in(data_dir: &Path, repo_key: &str, hash: &str) -> Result<bool, String> {
+        let lock =
+            crate::daemon_client::open_lock_file(&Self::path(data_dir).with_extension("lock"))?;
+        fs4::FileExt::lock(&lock)
+            .map_err(|error| format!("could not lock worktree approvals: {error}"))?;
+        let mut approvals = Self::load(data_dir)?;
+        if !approvals.approve(repo_key, hash) {
+            return Ok(false);
+        }
+        approvals.save(data_dir)?;
+        Ok(true)
     }
 
     pub(crate) fn is_approved(&self, repo_key: &str, hash: &str) -> bool {
@@ -127,11 +139,7 @@ pub(crate) fn stage(data_dir: &Path, script: &SetupScript) -> Result<PathBuf, St
     let dir = data_dir.join(STAGED_DIR);
     crate::daemon_client::ensure_private_dir(&dir)?;
     let path = dir.join(format!("{}.sh", script.hash));
-    let temp = dir.join(format!("{}.sh.tmp", script.hash));
-    fs::write(&temp, script.content.as_bytes())
-        .map_err(|error| format!("{}: {error}", temp.display()))?;
-    crate::daemon_client::set_private_file_permissions(&temp)?;
-    fs::rename(&temp, &path).map_err(|error| format!("{}: {error}", path.display()))?;
+    crate::daemon_client::write_private_atomic(&path, script.content.as_bytes())?;
     Ok(path)
 }
 

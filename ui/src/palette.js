@@ -187,7 +187,7 @@ export function buildPaletteCommands(controller) {
           machine.workspace,
           machine.target,
         ].filter(Boolean),
-        run: () => void controller.connectMachine(machine.name),
+        run: () => void controller.connectMachine(machine.name, machine.destination_id),
       });
     }
   }
@@ -204,5 +204,15 @@ export function buildPaletteCommands(controller) {
     });
   }
 
-  return commands;
+  if (!state.servedAccess) return commands;
+  const visible = new Set(["search", "zoom-toggle", "swap-panes", "session-overview",
+    "review", "screen-reader", "focus-attention"]);
+  if (state.canInput) {
+    visible.add("lease-take");
+    visible.add("lease-release");
+  }
+  if (state.canManage) {
+    for (const id of ["split-row", "split-column", "rename-pane", "close-pane", "new-agent"]) visible.add(id);
+  }
+  return commands.filter(({ id }) => visible.has(id) || (state.canManage && id.startsWith("new-pane-profile-")));
 }

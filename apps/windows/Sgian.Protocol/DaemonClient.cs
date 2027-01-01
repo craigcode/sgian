@@ -34,20 +34,14 @@ public sealed class DaemonClient : IAsyncDisposable
     public static Func<string, string?>? ClientTokenLookup { get; set; }
 
     /// <summary>
-    /// An app-supplied lookup for a saved machine credential (keyed by machine name).
+    /// An app-supplied lookup for a saved credential bound to a specific machine destination.
     /// </summary>
-    public static Func<string, string?>? MachineTokenLookup { get; set; }
+    public static Func<SavedMachine, string?>? MachineTokenLookup { get; set; }
 
     /// <summary>(M6) The per-client credential this process presents, if any: SGIAN_CLIENT_TOKEN, else the first line of SGIAN_CLIENT_TOKEN_FILE.</summary>
-    public static string? ClientTokenFromEnvironment()
-    {
-        var token = Environment.GetEnvironmentVariable("SGIAN_CLIENT_TOKEN")?.Trim();
-        if (!string.IsNullOrEmpty(token)) return token;
-        var path = Environment.GetEnvironmentVariable("SGIAN_CLIENT_TOKEN_FILE");
-        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
-        var first = File.ReadLines(path).FirstOrDefault()?.Trim();
-        return string.IsNullOrEmpty(first) ? null : first;
-    }
+    public static string? ClientTokenFromEnvironment() => TokenFile.ResolveOverride(
+        Environment.GetEnvironmentVariable("SGIAN_CLIENT_TOKEN"),
+        Environment.GetEnvironmentVariable("SGIAN_CLIENT_TOKEN_FILE"));
 
     public static async Task<DaemonClient> ConnectAsync(
         string workspace,
@@ -55,44 +49,32 @@ public sealed class DaemonClient : IAsyncDisposable
         CancellationToken cancellationToken = default,
         Action<string>? onProgress = null)
     {
+        var clientToken = ClientTokenFromEnvironment() ?? ClientTokenLookup?.Invoke(workspace);
         var endpoint = await EndpointDiscovery.DiscoverAsync(
             workspace,
             backendPath,
             cancellationToken,
             onProgress).ConfigureAwait(false);
         onProgress?.Invoke("Reading daemon authentication token");
-        var clientToken = ClientTokenFromEnvironment() ?? ClientTokenLookup?.Invoke(workspace);
-        var token = File.Exists(endpoint.TokenPath)
-            ? (await File.ReadAllTextAsync(endpoint.TokenPath, cancellationToken).ConfigureAwait(false)).Trim()
-            : "";
+        var token = clientToken is null ? TokenFile.Read(endpoint.TokenPath) : "";
         return await ConnectEndpointAsync(endpoint, token, clientToken, cancellationToken, onProgress)
             .ConfigureAwait(false);
     }
 
     public static async Task<DaemonClient> ConnectMachineAsync(
-        string machineName,
+        SavedMachine machine,
         string? backendPath = null,
         CancellationToken cancellationToken = default,
         Action<string>? onProgress = null)
     {
-        var preflightToken = ClientTokenFromEnvironment() ?? MachineTokenLookup?.Invoke(machineName);
+        var clientToken = ClientTokenFromEnvironment() ?? MachineTokenLookup?.Invoke(machine)
+            ?? TokenFile.Read(EndpointDiscovery.DefaultMachineTokenPath(machine));
         var endpoint = await EndpointDiscovery.DiscoverMachineAsync(
-            machineName,
-            preflightToken,
+            machine,
+            clientToken,
             backendPath,
             cancellationToken,
             onProgress).ConfigureAwait(false);
-        var clientToken = preflightToken;
-        if (string.IsNullOrEmpty(clientToken) &&
-            !string.IsNullOrEmpty(endpoint.TokenPath) &&
-            File.Exists(endpoint.TokenPath))
-        {
-            clientToken = File.ReadLines(endpoint.TokenPath).FirstOrDefault()?.Trim();
-            if (string.IsNullOrEmpty(clientToken))
-            {
-                clientToken = null;
-            }
-        }
         return await ConnectEndpointAsync(endpoint, "", clientToken, cancellationToken, onProgress)
             .ConfigureAwait(false);
     }

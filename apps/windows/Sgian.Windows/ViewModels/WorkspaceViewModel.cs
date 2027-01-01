@@ -58,7 +58,7 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
     {
         _dispatcher = dispatcher;
         DaemonClient.ClientTokenLookup ??= CredentialStore.Load;
-        DaemonClient.MachineTokenLookup ??= name => CredentialStore.LoadMachine(name);
+        DaemonClient.MachineTokenLookup ??= CredentialStore.LoadMachine;
         var settings = AppSettings.Load();
         RecentWorkspaces = settings.RecentWorkspaces ?? [];
         var resolvedLocal = WorkspaceStartup.Resolve(
@@ -275,7 +275,12 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
         ReloadSavedMachines();
         if (ActiveMachine is { } machine)
         {
-            var refreshed = SavedMachines.FirstOrDefault(item => string.Equals(item.Name, machine.Name, StringComparison.Ordinal)) ?? machine;
+            var refreshed = SavedMachines.FirstOrDefault(item => item.DestinationId == machine.DestinationId);
+            if (refreshed is null)
+            {
+                ErrorMessage = "The saved machine changed. Select its destination again.";
+                return;
+            }
             await ConnectMachineAsync(refreshed);
         }
         else
@@ -287,12 +292,12 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
     public Task ConnectLocalWorkspaceAsync() => ConnectAsync(_localWorkspacePath);
 
     /// <summary>Whether the environment supplies the credential (it then overrides the vault).</summary>
-    public bool CredentialFromEnvironment => DaemonClient.ClientTokenFromEnvironment() is not null;
+    public bool CredentialFromEnvironment =>
+        Environment.GetEnvironmentVariable("SGIAN_CLIENT_TOKEN") is not null ||
+        Environment.GetEnvironmentVariable("SGIAN_CLIENT_TOKEN_FILE") is not null;
 
     public bool HasStoredCredential => ActiveMachine is { } machine
-        ? CredentialStore.LoadMachine(
-            machine.Name,
-            EndpointDiscovery.DefaultMachineTokenPath(machine.Name, machine.TokenFile)) is not null
+        ? CredentialStore.LoadMachine(machine) is not null
         : CredentialStore.Load(WorkspacePath) is not null;
 
     /// <summary>Store (or, with null, forget) this workspace or machine credential in the vault and reconnect so the daemon binds the connection to it.</summary>
@@ -300,7 +305,12 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
     {
         if (ActiveMachine is { } machine)
         {
-            try { CredentialStore.SaveMachine(machine.Name, token); }
+            if (!EndpointDiscovery.LoadSavedMachines().Any(item => item.DestinationId == machine.DestinationId))
+            {
+                ErrorMessage = "The saved machine changed. Select its destination again.";
+                return;
+            }
+            try { CredentialStore.SaveMachine(machine, token); }
             catch (Exception error) { ErrorMessage = $"The credential could not be saved: {error.Message}"; return; }
             await ConnectMachineAsync(machine);
             return;
@@ -403,7 +413,7 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
             Apply(snapshot, resetTerminals: true);
             Status = "Connected";
             App.TraceSmoke($"Workspace connected; selected pane is {SelectedPane?.Id ?? "none"}");
-            _ = SubscribeLoopAsync(client, activeMachineName: null, generation, token);
+            _ = SubscribeLoopAsync(client, activeMachine: null, generation, token);
             await RefreshConfigurationAsync();
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -440,7 +450,7 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
         {
             App.TraceSmoke($"Starting saved machine discovery and tunnel for {machine.Name}");
             var client = await DaemonClient.ConnectMachineAsync(
-                machine.Name,
+                machine,
                 cancellationToken: token,
                 onProgress: App.TraceSmoke);
             if (_generation != generation)
@@ -454,7 +464,7 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
             if (_generation != generation) return;
             Apply(snapshot, resetTerminals: true);
             Status = "Connected";
-            _ = SubscribeLoopAsync(client, activeMachineName: machine.Name, generation, token);
+            _ = SubscribeLoopAsync(client, activeMachine: machine, generation, token);
             await RefreshConfigurationAsync();
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -679,6 +689,7 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
 
     private void ApplyLease(PaneViewModel pane, LeaseInfo? info)
     {
+        pane.LeaseGeneration = info?.IsHeld == true ? info.Generation : null;
         pane.LeaseHolder = info?.IsHeld == true ? info.Holder : null;
         pane.LeaseIsMine = pane.LeaseHolder is not null && pane.LeaseHolder == Holder;
         pane.LeaseSummary = info?.IsHeld == true ? info.Summary(pane.LeaseIsMine) : null;
@@ -708,8 +719,9 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
         var messageId = Guid.NewGuid().ToString();
         var wasBusy = chat.Busy;
         if (!wasBusy) chat.AppendUserMessage(body, messageId);
-        var result = await RunRequestAsync(() => _client.RequestAsync<CommandOk>(Request(
-            ("command", "send_agent_message"), ("pane_id", pane.Id), ("text", body), ("message_id", messageId))));
+        var request = LeaseState.AgentRequest("send_agent_message", pane.Id, Holder, pane.LeaseGeneration,
+            ("text", body), ("message_id", messageId));
+        var result = await RunRequestAsync(() => _client.RequestAsync<CommandOk>(request));
         if (result is null && !wasBusy) chat.RemoveLastUserMessage(body, messageId);
         return result is not null;
     }
@@ -718,15 +730,16 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
     public async Task RemoveQueuedPromptAsync(PaneViewModel pane, string id)
     {
         if (_client is null) return;
-        await RunRequestAsync(() => _client.RequestAsync<CommandOk>(Request(
-            ("command", "remove_queued_agent_message"), ("pane_id", pane.Id), ("id", id))));
+        var request = LeaseState.AgentRequest("remove_queued_agent_message", pane.Id, Holder, pane.LeaseGeneration,
+            ("id", id));
+        await RunRequestAsync(() => _client.RequestAsync<CommandOk>(request));
     }
 
     public async Task InterruptAgentAsync(PaneViewModel pane)
     {
         if (_client is null) return;
-        await RunRequestAsync(() => _client.RequestAsync<CommandOk>(Request(
-            ("command", "interrupt_agent"), ("pane_id", pane.Id))));
+        var request = LeaseState.AgentRequest("interrupt_agent", pane.Id, Holder, pane.LeaseGeneration);
+        await RunRequestAsync(() => _client.RequestAsync<CommandOk>(request));
     }
 
     public async Task ResolvePermissionAsync(PaneViewModel pane, bool allow, string? message = null)
@@ -734,9 +747,9 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
         if (_client is null) return;
         var permission = ChatFor(pane.Id).PendingPermission;
         if (permission is null) return;
-        await RunRequestAsync(() => _client.RequestAsync<CommandOk>(Request(
-            ("command", "agent_approval"), ("pane_id", pane.Id),
-            ("request_id", permission.RequestId), ("allow", allow), ("message", message))));
+        var request = LeaseState.AgentRequest("agent_approval", pane.Id, Holder, pane.LeaseGeneration,
+            ("request_id", permission.RequestId), ("allow", allow), ("message", message));
+        await RunRequestAsync(() => _client.RequestAsync<CommandOk>(request));
     }
 
     public async ValueTask DisposeAsync()
@@ -749,7 +762,7 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
 
     private async Task SubscribeLoopAsync(
         DaemonClient initialClient,
-        string? activeMachineName,
+        SavedMachine? activeMachine,
         Guid generation,
         CancellationToken token)
     {
@@ -800,8 +813,8 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
             {
                 await Task.Delay(delay, token);
                 await client.DisposeAsync();
-                client = activeMachineName is not null
-                    ? await DaemonClient.ConnectMachineAsync(activeMachineName, cancellationToken: token)
+                client = activeMachine is not null
+                    ? await DaemonClient.ConnectMachineAsync(activeMachine, cancellationToken: token)
                     : await DaemonClient.ConnectAsync(WorkspacePath, cancellationToken: token);
                 if (_generation != generation)
                 {

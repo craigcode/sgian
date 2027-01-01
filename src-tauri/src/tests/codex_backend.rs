@@ -28,6 +28,15 @@ if [ "$1" = "exec" ]; then
   printf '%s\n' '{"type":"thread.started","thread_id":"exec-thread-1"}'
   printf '{"type":"item.completed","item":{"id":"msg_1","type":"agent_message","text":"exec echo: %s"}}\n' "$prompt"
   printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+  case "$prompt" in *DELAY_EXIT*)
+    printf 'exec-reported\n' >> "$LOG"
+    printf 'fixture-only-provider-text\n' >&2
+    printf 'fixture-only-provider-text\n'
+    tries=0
+    while [ ! -e "$LOG.finish" ] && [ "$tries" -lt 100 ]; do sleep 0.1; tries=$((tries + 1)); done
+    printf 'exec-gone\n' >> "$LOG"
+    ;;
+  esac
   exit 0
 fi
 thread_ok() {
@@ -201,6 +210,7 @@ pub(super) fn wait_for_events(
 pub(super) fn send(client: &DaemonClient, pane_id: &str, text: &str) {
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane_id.to_string(),
             text: text.to_string(),
@@ -289,6 +299,7 @@ fn codex_app_server_approvals_are_answered_per_action() {
         let request_id = request["request_id"].as_str().expect("request id");
         client
             .request::<CommandOk>(DaemonRequest::AgentApproval {
+                lease: AgentLease::default(),
                 pane_id: pane.id.clone(),
                 request_id: request_id.to_string(),
                 allow,
@@ -326,6 +337,7 @@ fn codex_app_server_interrupt_ends_the_turn_and_keeps_the_process() {
     for _ in 0..500 {
         if client
             .request::<CommandOk>(DaemonRequest::InterruptAgent {
+                lease: AgentLease::default(),
                 pane_id: pane.id.clone(),
             })
             .is_ok()
@@ -366,6 +378,7 @@ fn codex_app_server_interrupt_declines_an_open_approval() {
     wait_for_events(&client, &pane.id, "permission_request", 1);
     client
         .request::<CommandOk>(DaemonRequest::InterruptAgent {
+            lease: AgentLease::default(),
             pane_id: pane.id.clone(),
         })
         .expect("interrupt");
@@ -464,6 +477,7 @@ fn codex_app_server_that_never_answers_times_out() {
     fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").expect("write silent Codex");
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
     let plan = AgentSpawnPlan {
+        effective_mode: "manual",
         backend: AgentBackendKind::CodexAppServer,
         bin: AgentBinPlan::Direct(bin.to_string_lossy().to_string()),
         args: vec!["app-server".to_string()],
@@ -605,6 +619,7 @@ fn real_codex_app_server_turn_approval_resume_and_interrupt() {
     eprintln!("approval: {request}");
     client
         .request::<CommandOk>(DaemonRequest::AgentApproval {
+            lease: AgentLease::default(),
             pane_id: pane.id.clone(),
             request_id: request["request_id"].as_str().expect("id").to_string(),
             allow: false,
@@ -650,6 +665,7 @@ fn real_codex_app_server_turn_approval_resume_and_interrupt() {
     wait("text_delta", texts(&events).len() + 1);
     client
         .request::<CommandOk>(DaemonRequest::InterruptAgent {
+            lease: AgentLease::default(),
             pane_id: pane.id.clone(),
         })
         .expect("interrupt");
@@ -670,6 +686,7 @@ pub(super) fn send_reply(
     text: &str,
 ) -> Result<Value, String> {
     client.request::<Value>(DaemonRequest::SendAgentMessage {
+        lease: AgentLease::default(),
         message_id: None,
         pane_id: pane_id.to_string(),
         text: text.to_string(),
@@ -707,6 +724,7 @@ fn codex_app_server_steers_a_prompt_into_the_running_turn() {
         }
         client
             .request::<CommandOk>(DaemonRequest::RemoveQueuedAgentMessage {
+                lease: AgentLease::default(),
                 pane_id: pane.id.clone(),
                 id: reply["queue_id"].as_str().expect("queue id").to_string(),
             })
@@ -750,6 +768,7 @@ fn codex_app_server_refused_steer_becomes_the_next_turn() {
         }
         client
             .request::<CommandOk>(DaemonRequest::RemoveQueuedAgentMessage {
+                lease: AgentLease::default(),
                 pane_id: pane.id.clone(),
                 id: reply["queue_id"].as_str().expect("queue id").to_string(),
             })
@@ -793,6 +812,7 @@ fn prompts_sent_during_a_turn_queue_in_order_and_can_be_removed() {
 
     client
         .request::<CommandOk>(DaemonRequest::RemoveQueuedAgentMessage {
+            lease: AgentLease::default(),
             pane_id: pane.id.clone(),
             id: third["queue_id"].as_str().expect("id").to_string(),
         })
@@ -800,6 +820,7 @@ fn prompts_sent_during_a_turn_queue_in_order_and_can_be_removed() {
     assert_eq!(queued(&client, &pane.id), vec!["second", "fourth"]);
     let gone = client
         .request::<CommandOk>(DaemonRequest::RemoveQueuedAgentMessage {
+            lease: AgentLease::default(),
             pane_id: pane.id.clone(),
             id: third["queue_id"].as_str().expect("id").to_string(),
         })
@@ -840,6 +861,60 @@ fn prompts_sent_during_a_turn_queue_in_order_and_can_be_removed() {
 
 #[cfg(unix)]
 #[test]
+fn queued_agent_prompt_does_not_cross_a_lease_generation_change() {
+    let fake = FakeCodex::install("broken");
+    let (daemon, _cwd) = fake.daemon();
+    let client = daemon.client();
+    let pane = codex_pane(&client);
+    send(&client, &pane.id, "HOLD first");
+    let take = || {
+        client
+            .request::<LeaseInfo>(DaemonRequest::TakeLease {
+                pane_id: pane.id.clone(),
+                holder: "alice".into(),
+                force: false,
+                why: None,
+            })
+            .unwrap()
+    };
+    let lease = take();
+    let waiting = client
+        .request::<Value>(DaemonRequest::SendAgentMessage {
+            pane_id: pane.id.clone(),
+            lease: AgentLease {
+                holder: Some("alice".into()),
+                generation: None,
+            },
+            text: "deferred".into(),
+            message_id: None,
+        })
+        .unwrap();
+    assert_eq!(waiting["queued"], true);
+    client
+        .request::<LeaseInfo>(DaemonRequest::ReleaseLease {
+            pane_id: pane.id.clone(),
+            holder: "alice".into(),
+            generation: lease.generation,
+            note: "done".into(),
+        })
+        .unwrap();
+    assert_ne!(take().generation, lease.generation);
+    fake.release_held_turns();
+    wait_for(|| {
+        pane_events(&client, &pane.id).iter().any(|event| {
+            event["kind"] == "error"
+                && event["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("stale lease"))
+        })
+    });
+    assert!(queued(&client, &pane.id).is_empty());
+    assert!(!fake.log().contains("exec-prompt deferred"));
+    daemon.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
 fn the_prompt_queue_is_bounded_and_goes_with_the_pane() {
     let fake = FakeCodex::install("broken");
     let (daemon, _cwd) = fake.daemon();
@@ -857,6 +932,7 @@ fn the_prompt_queue_is_bounded_and_goes_with_the_pane() {
     // An interrupt ends the turn and leaves the queue: the next one starts.
     client
         .request::<CommandOk>(DaemonRequest::InterruptAgent {
+            lease: AgentLease::default(),
             pane_id: pane.id.clone(),
         })
         .expect("interrupt");
@@ -870,6 +946,83 @@ fn the_prompt_queue_is_bounded_and_goes_with_the_pane() {
         .expect("restart");
     assert!(queued(&client, &pane.id).is_empty());
     daemon.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_completed_turn_retains_ownership_until_its_process_exits() {
+    let fake = FakeCodex::install("broken");
+    let (daemon, _cwd) = fake.daemon();
+    let client = daemon.client();
+    let pane = codex_pane(&client);
+    send(&client, &pane.id, "DELAY_EXIT");
+    wait_for(|| fake.log().contains("exec-reported"));
+    let daemon_log = daemon.data_dir.path().join(LOG_FILE);
+    wait_for(|| {
+        let log = fs::read_to_string(&daemon_log).unwrap_or_default();
+        log.contains("agent_line_malformed") && log.contains("agent_stderr")
+    });
+    assert!(!fs::read_to_string(&daemon_log)
+        .unwrap()
+        .contains("fixture-only-provider-text"));
+    let reply = send_reply(&client, &pane.id, "HOLD second").unwrap();
+    assert_eq!(reply["queued"], true);
+    assert!(!fake.log().contains("exec-prompt HOLD second"));
+    fs::write(format!("{}.finish", fake.log.display()), "").unwrap();
+    wait_for(|| fake.log().contains("exec-prompt HOLD second"));
+    let log = fake.log();
+    assert!(log.find("exec-gone").unwrap() < log.find("exec-prompt HOLD second").unwrap());
+    client
+        .request::<CommandOk>(DaemonRequest::InterruptAgent {
+            lease: AgentLease::default(),
+            pane_id: pane.id.clone(),
+        })
+        .expect("the next process is still interruptible");
+    let events = wait_for_events(&client, &pane.id, "turn_complete", 2);
+    assert_eq!(
+        events
+            .iter()
+            .rfind(|e| e["kind"] == "turn_complete")
+            .unwrap()["subtype"],
+        "interrupted"
+    );
+    daemon.shutdown();
+}
+
+#[test]
+fn logical_agent_mode_and_transport_stay_fixed_until_restart() {
+    for (original, updated) in [("auto", "manual"), ("manual", "auto")] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = TerminalStore::new_for_tests(dir.path().into());
+        store.agents_dir = dir.path().into();
+        store.agent_config.permission_mode = original.into();
+        store.agent_specs.insert(
+            "pane-1".into(),
+            AgentPaneSpec {
+                backend: AgentBackendKind::Codex,
+                model: None,
+                consult: false,
+            },
+        );
+        let plan = store.plan_agent_spawn("pane-1");
+        store.agent_config.permission_mode = updated.into();
+        store.commit_logical_agent_session("pane-1", &plan);
+        store.agent_config.codex_app_server = true;
+        let turn = store.plan_agent_turn("pane-1");
+        assert_eq!(turn.backend, AgentBackendKind::Codex);
+        assert_eq!(turn.args, plan.args);
+        assert_eq!(store.agent_session_modes()["pane-1"], plan.effective_mode);
+        assert_eq!(
+            is_unattended_mode(Some(turn.effective_mode)),
+            original == "auto"
+        );
+        let next = store.plan_agent_spawn("pane-1");
+        assert_eq!(next.backend, AgentBackendKind::CodexAppServer);
+        assert_eq!(
+            is_unattended_mode(Some(next.effective_mode)),
+            updated == "auto"
+        );
+    }
 }
 
 /// The interrupted process can take a moment to go. Until it has, the pane
@@ -889,6 +1042,7 @@ fn an_interrupted_turn_ends_before_the_next_queued_prompt_starts() {
     }
     client
         .request::<CommandOk>(DaemonRequest::InterruptAgent {
+            lease: AgentLease::default(),
             pane_id: pane.id.clone(),
         })
         .expect("interrupt");
@@ -914,6 +1068,7 @@ fn an_interrupted_turn_ends_before_the_next_queued_prompt_starts() {
     assert_eq!(ends[0]["subtype"], json!("interrupted"));
     client
         .request::<CommandOk>(DaemonRequest::InterruptAgent {
+            lease: AgentLease::default(),
             pane_id: pane.id.clone(),
         })
         .expect("interrupt the second turn");

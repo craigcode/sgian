@@ -55,6 +55,8 @@ class FakeResizeObserver {
 
 function createHarness({
   landing,
+  access,
+  loadTerminal,
   panes = [{ id: "pane-a", title: "term-a", kind: "shell", created_at_ms: 1 }],
   activePaneId = panes[0]?.id ?? null,
   leases = {},
@@ -70,6 +72,7 @@ function createHarness({
     if (command === "bootstrap_workspace") {
       return {
         panes,
+        served_access: access,
         pane_states: Object.fromEntries(panes.map((pane) => [pane.id, "live"])),
         active_pane_id: activePaneId,
         cwd: "/workspace/fresh",
@@ -108,7 +111,7 @@ function createHarness({
     listeners.set(name, handler);
     return unlisten;
   });
-  const controller = createAppController({ nativeInvoke: invoke, nativeListen: listen, landing });
+  const controller = createAppController({ nativeInvoke: invoke, nativeListen: listen, landing, served: !!access, loadTerminal });
   return { controller, invoke, listeners, unlisten };
 }
 
@@ -228,6 +231,57 @@ describe("React application instances", () => {
     await user.click(view.getByRole("button", { name: "Close session overview" }));
     await waitFor(() => expect(controller.state.overviewOpen).toBe(false));
     await waitFor(() => expect(document.activeElement).toBe(opener));
+  });
+
+  it.each([
+    ["read_only", "Read-only", false, false],
+    ["unrecognized", "Read-only", false, false],
+    ["input", "Input and leases", true, false],
+    ["manage", "Management", true, true],
+  ])("uses the served %s capability across the board, terminal and chat", async (access, label, input, manage) => {
+    const { controller, invoke } = createHarness({
+      landing: "overview", access,
+      panes: [
+        { id: "pane-a", title: "Shell", kind: "shell" },
+        { id: "pane-b", title: "Assistant", kind: "agent" },
+      ],
+    });
+    const view = render(<App controller={controller} />);
+    const board = await view.findByRole("dialog", { name: "Session overview" });
+    expect(board.textContent).toContain(label);
+    expect(view.container.querySelector("#boot-status").textContent).toBe(label);
+    expect(board.textContent.includes("Restart")).toBe(manage);
+    expect(!!board.querySelector(".overview-action.danger")).toBe(manage);
+    expect(!!view.container.querySelector("#split-right")).toBe(manage);
+    expect(!!view.container.querySelector(".pane-rename")).toBe(manage);
+    expect(view.container.querySelector("#open-settings")).toBeNull();
+    expect(!!view.container.querySelector(".chat-composer")).toBe(input);
+    expect(FakeTerminal.instances.at(-1).options.disableStdin).toBe(!input);
+    if (!input) {
+      FakeTerminal.instances.at(-1).onDataCallback("test");
+      expect(invoke.mock.calls.some(([command]) => command === "write_to_pane")).toBe(false);
+    }
+  });
+
+  it("loads xterm after the board, then focuses an already selected shell with Enter", async () => {
+    const user = userEvent.setup();
+    const loadTerminal = vi.fn(async () => true);
+    const { controller } = createHarness({ landing: "overview", access: "read_only", loadTerminal });
+    const view = render(<App controller={controller} />);
+    await view.findByRole("dialog", { name: "Session overview" });
+    expect(loadTerminal).not.toHaveBeenCalled();
+    expect(FakeTerminal.instances).toHaveLength(0);
+    const focus = view.getByRole("button", { name: "Focus" });
+    focus.focus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(document.activeElement?.className).toBe("xterm-helper-textarea"));
+    expect(loadTerminal).toHaveBeenCalledTimes(1);
+    const opener = view.getByRole("button", { name: "Session overview" });
+    expect(opener.closest(".toolbar")).toBeNull();
+    await user.click(opener);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(document.activeElement).toBe(opener));
+    expect(loadTerminal).toHaveBeenCalledTimes(1);
   });
 
   it("passes selected shell profile name into create_pane", async () => {
@@ -439,6 +493,32 @@ describe("React application instances", () => {
 });
 
 describe("keyboard lease UI", () => {
+  it("pins every agent control to the observed generation, including same-holder retakes", async () => {
+    const lease = { holder: "me@test", since_ms: 1, generation: 7 };
+    const { controller, invoke, listeners } = createHarness({
+      panes: [{ id: "a", title: "agent", kind: "agent", created_at_ms: 1 }],
+      leases: { a: lease },
+    });
+    const view = render(<App controller={controller} />);
+    await waitFor(() => expect(view.container.querySelector("#app").dataset.ready).toBe("true"));
+    controller.sendAgentMessage("a", "test");
+    expect(invoke).toHaveBeenCalledWith("send_agent_message",
+      expect.objectContaining({ paneId: "a", generation: 7 }));
+    listeners.get("lease-state")({
+      payload: { ...lease, pane_id: "a", transition: "taken", generation: 8 },
+    });
+    controller.sendAgentApproval("a", "request", true);
+    controller.interruptAgent("a");
+    controller.removeQueuedPrompt("a", "queued");
+    for (const command of ["agent_approval", "interrupt_agent", "remove_queued_agent_message"]) {
+      expect(invoke).toHaveBeenCalledWith(command,
+        expect.objectContaining({ paneId: "a", generation: 8 }));
+    }
+    listeners.get("lease-state")({ payload: { pane_id: "a", transition: "released" } });
+    controller.interruptAgent("a");
+    expect(invoke).toHaveBeenLastCalledWith("interrupt_agent", { paneId: "a" });
+  });
+
   it("shows the holder badge from the bootstrap snapshot and clears it on release", async () => {
     const { controller, listeners } = createHarness({
       leases: { "pane-a": { holder: "bob", since_ms: 1 } },
@@ -769,6 +849,7 @@ describe("saved remote machines switcher", () => {
           machines: [
             {
               name: "gpu-box",
+              destination_id: "gpu-id",
               transport: "ssh",
               host: "dev@gpu.internal",
               port: 22,
@@ -830,6 +911,58 @@ describe("saved remote machines switcher", () => {
     expect(view.container.querySelector("#active-machine-badge")).toBeNull();
   });
 
+  it("binds drafts, saves and clears to the displayed destination when an alias changes", async () => {
+    let destination = "first";
+    const { controller, invoke } = createHarness();
+    const original = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, args) => {
+      if (command === "list_saved_machines") {
+        return {
+          active_machine: "dev",
+          active_destination_id: "first",
+          machines: [{
+            name: "dev",
+            host: destination,
+            destination_id: destination,
+            token_configured: true,
+          }],
+        };
+      }
+      if (command === "set_machine_client_token" && args.destinationId !== destination) {
+        throw new Error("machine changed destination");
+      }
+      return original(command, args);
+    });
+    const view = render(<App controller={controller} />);
+    const user = userEvent.setup();
+    await waitFor(() => expect(controller.state.activeMachine).toBe("dev"));
+    await user.click(view.getByRole("button", { name: "Settings" }));
+    const token = () => view.getByLabelText("Client token for dev");
+    const save = view.getByRole("button", { name: "Save token" });
+    await user.type(token(), "draft");
+    destination = "second";
+    await controller.refreshWorkspaceTargets();
+    await waitFor(() => expect(token().value).toBe(""));
+    expect(save.disabled).toBe(true);
+    expect(view.container.querySelector('[data-machine="dev"]').dataset.active).toBe("false");
+
+    // A second change has not yet reached the UI. The server must receive the
+    // previously displayed ID so it can reject this stale write under lock.
+    await user.type(token(), "another-draft");
+    destination = "third";
+    await user.click(save);
+    await waitFor(() => expect(view.getByText(/changed destination/)).toBeTruthy());
+    expect(invoke).toHaveBeenCalledWith("set_machine_client_token", {
+      name: "dev", destinationId: "second", token: "another-draft",
+    });
+    await waitFor(() => expect(token().value).toBe(""));
+    await user.click(view.getByRole("button", { name: "Forget token" }));
+    expect(invoke).toHaveBeenCalledWith("set_machine_client_token", {
+      name: "dev", destinationId: "third", token: null,
+    });
+    expect(invoke.mock.calls.some(([command]) => command === "connect_machine")).toBe(false);
+  });
+
   it("surfaces connect_machine auth errors in #target-error-banner and reconnects after saving a token in Settings", async () => {
     let tokenStored = false;
     let activeMachine = null;
@@ -870,6 +1003,7 @@ describe("saved remote machines switcher", () => {
           machines: [
             {
               name: "winbox",
+              destination_id: "win-id",
               transport: "ssh",
               host: "op@win.internal",
               workspace: "C:\\Users\\op\\repo",
@@ -910,6 +1044,9 @@ describe("saved remote machines switcher", () => {
     await user.click(view.container.querySelector("#settings-machine-token-save"));
 
     await waitFor(() => expect(view.container.querySelector("#target-error-banner")).toBeNull());
+    const connections = invoke.mock.calls.filter(([command]) => command === "connect_machine");
+    expect(connections).toHaveLength(2);
+    expect(connections.every(([, args]) => args.destinationId === "win-id")).toBe(true);
     expect(view.container.querySelector("#workspace-cwd").textContent).toBe(
       "C:\\Users\\op\\repo",
     );

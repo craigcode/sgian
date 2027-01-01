@@ -54,8 +54,7 @@ use super::*;
 // after a grace period (via libc); Windows has no signals, so kills are a
 // direct `Child::kill()` (TerminateProcess — immediate, no grace) plus a
 // kill-on-close Job Object so `cmd.exe` shim grandchildren die with the
-// session. npm's `claude.cmd` shim must be spawned via `cmd.exe /c`
-// (CreateProcess cannot run batch scripts — see resolve_agent_bin).
+// session. Only simple flags may go through a Windows batch shim.
 // On platforms that are neither unix nor Windows, CreateAgentPane
 // fails with a clean error.
 // ---------------------------------------------------------------------------
@@ -90,7 +89,6 @@ pub(crate) const SGIAN_ANTIGRAVITY_TRANSPORT_ENV: &str = "SGIAN_ANTIGRAVITY_TRAN
 pub(crate) const AGENT_LOG_DIR: &str = "agents";
 /// Conversation log cap, trimmed to HALF on overflow (hysteresis, like
 /// scrollback) at a line boundary so every kept line stays parseable.
-#[cfg(any(unix, windows))]
 pub(crate) const AGENT_LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// Bootstrap replay bounds: last 1 MiB / 500 normalized events per agent pane.
 pub(crate) const AGENT_REPLAY_MAX_BYTES: u64 = 1024 * 1024;
@@ -237,27 +235,116 @@ pub(crate) fn agent_bin_display(bin: &AgentBinPlan) -> String {
     }
 }
 
-/// (T2) Pure: turn a resolved bin plan into the spawn program + full argv.
-/// ViaCmd wraps the script in `cmd.exe /c` (CreateProcess cannot run batch
-/// scripts); the script path stays a single argv element — std's Windows
-/// command-line builder quotes it (and any spaced args) for cmd.exe, and with
-/// claude's own flags always following there is no bare-quoted-string /c
-/// parsing hazard. NotFound has no command; the caller maps it to the clean
-/// CLI-not-found error before spawn.
+/// Windows trims spaces and periods from path components. Refuse alternate
+/// spellings of scripts when a caller needs to pass arbitrary arguments.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_native_cli(program: &str) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    let lower = name.to_ascii_lowercase();
+    !name.is_empty()
+        && !name.ends_with([' ', '.'])
+        && !program.contains('"')
+        && !program.chars().any(char::is_control)
+        && !matches!(lower.as_str(), "cmd" | "cmd.exe")
+        && !lower.ends_with(".cmd")
+        && !lower.ends_with(".bat")
+}
+
+/// The Codex npm launcher needs TOML flags containing quotes and workspace
+/// paths. Recognize the standard npm target, never interpret a batch script
+/// or copy an arbitrary entry point from it. Resolve Node before changing
+/// directories so a workspace-local node.exe cannot win by accident.
+fn npm_codex_command(script: &Path, args: &[String]) -> Option<(String, Vec<String>)> {
+    let script = if script.is_absolute() {
+        script.to_path_buf()
+    } else if script.components().count() == 1 {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(script))
+            .find(|path| path.is_file())?
+    } else {
+        return None;
+    };
+    if !script
+        .file_name()?
+        .to_str()?
+        .eq_ignore_ascii_case("codex.cmd")
+    {
+        return None;
+    }
+    let mut text = String::new();
+    File::open(&script)
+        .ok()?
+        .take(8193)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() > 8192 {
+        return None;
+    }
+    let dir = script.parent()?;
+    let text = text.to_ascii_lowercase().replace('\\', "/");
+    let relative = [
+        "node_modules/@openai/codex/bin/codex.js",
+        "../@openai/codex/bin/codex.js",
+    ]
+    .into_iter()
+    .find(|target| {
+        text.lines()
+            .any(|line| line.trim_end().ends_with(&format!("\"%dp0%/{target}\" %*")))
+    })?;
+    let entry = dir.join(relative);
+    if !entry.is_file() {
+        return None;
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let node = std::iter::once(dir.to_path_buf())
+        .chain(std::env::split_paths(&path).filter(|dir| dir.is_absolute()))
+        .map(|dir| dir.join("node.exe"))
+        .find(|path| path.is_file())?;
+    let mut argv = vec![entry.to_str()?.to_string()];
+    argv.extend_from_slice(args);
+    Some((node.to_str()?.to_string(), argv))
+}
+
+/// Never serialize arbitrary strings for cmd.exe. Even a quoted argument
+/// can undergo expansion or another parse when a batch file forwards %*.
+/// Keep this check at the shared spawn boundary, after all flags are added.
 pub(crate) fn agent_command_argv(
     bin: &AgentBinPlan,
     args: &[String],
-) -> Option<(String, Vec<String>)> {
+) -> Result<(String, Vec<String>), String> {
     match bin {
-        AgentBinPlan::Direct(bin) => Some((bin.clone(), args.to_vec())),
-        AgentBinPlan::ViaCmd(script) => Some((
-            "cmd.exe".to_string(),
-            std::iter::once("/c".to_string())
-                .chain([script.to_string_lossy().into_owned()])
-                .chain(args.iter().cloned())
-                .collect(),
-        )),
-        AgentBinPlan::NotFound => None,
+        #[cfg(windows)]
+        AgentBinPlan::Direct(bin) if !windows_native_cli(bin) => {
+            Err("CLI requires a native executable on Windows".into())
+        }
+        AgentBinPlan::Direct(bin) => Ok((bin.clone(), args.to_vec())),
+        AgentBinPlan::ViaCmd(script) => {
+            let simple_arg = |arg: &String| {
+                !arg.is_empty()
+                    && arg.chars().all(|c| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(c, '-' | '_' | '.' | '/' | ':' | '@' | '+' | '=' | ',')
+                    })
+            };
+            let safe_path = script.to_str().filter(|path| {
+                !path.is_empty()
+                    && path.chars().all(|c| {
+                        c.is_alphanumeric()
+                            || matches!(c, '-' | '_' | '.' | '/' | '\\' | ':' | ' ' | '+')
+                    })
+            });
+            if let Some(path) = safe_path.filter(|_| args.iter().all(simple_arg)) {
+                // Rust recognizes .cmd/.bat and applies Windows batch-specific
+                // quoting, including for a script path with spaces.
+                return Ok((path.to_string(), args.to_vec()));
+            }
+            npm_codex_command(script, args).ok_or_else(||
+                "CLI requires a native executable or the standard Codex npm launcher for these arguments or this script path".to_string())
+        }
+        AgentBinPlan::NotFound => {
+            Err("CLI not found on PATH (configure its agent binary override)".into())
+        }
     }
 }
 
@@ -1082,6 +1169,10 @@ pub(crate) const AGENT_QUEUE_MAX: usize = 8;
 /// A prompt waiting for the pane's running turn to end.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedPrompt {
+    /// Authority at acceptance, for rechecking delayed dispatch. Never
+    /// supplied by or exposed to a client, including in queue previews.
+    #[serde(skip)]
+    pub(crate) lease: AgentLease,
     /// Names the prompt for `remove_queued_agent_message`.
     pub id: String,
     pub text: String,
@@ -1433,6 +1524,8 @@ pub(crate) fn queue_agent_stdin(
 /// so the fork/exec runs WITHOUT it (M7), same contract as `SpawnPlan`.
 #[cfg(any(unix, windows))]
 pub(crate) struct AgentSpawnPlan {
+    /// The mode encoded in the arguments, independent of a concurrent reload.
+    pub(crate) effective_mode: &'static str,
     pub(crate) backend: AgentBackendKind,
     pub(crate) bin: AgentBinPlan,
     pub(crate) args: Vec<String>,
@@ -1458,6 +1551,7 @@ pub(crate) struct AgentSpawnPlan {
 /// under the lock by `TerminalStore::commit_agent_spawn`.
 #[cfg(any(unix, windows))]
 pub(crate) struct PreparedAgentSpawn {
+    pub(crate) effective_mode: &'static str,
     pub(crate) backend: AgentBackendKind,
     pub(crate) child: std::process::Child,
     #[cfg(windows)]
@@ -1548,6 +1642,7 @@ pub(crate) fn codex_app_server_handshake(
 ) -> Result<PreparedAgentSpawn, String> {
     use crate::codex_app_server::{RequestKind, Session};
     let PreparedAgentSpawn {
+        effective_mode,
         backend,
         child,
         #[cfg(windows)]
@@ -1678,6 +1773,7 @@ pub(crate) fn codex_app_server_handshake(
         }));
     }
     Ok(PreparedAgentSpawn {
+        effective_mode,
         backend,
         child,
         #[cfg(windows)]
@@ -1718,6 +1814,7 @@ pub(crate) fn acp_handshake(
 ) -> Result<PreparedAgentSpawn, String> {
     use crate::acp::RequestKind;
     let PreparedAgentSpawn {
+        effective_mode,
         backend,
         child,
         #[cfg(windows)]
@@ -1844,6 +1941,7 @@ pub(crate) fn acp_handshake(
         }
     };
     Ok(PreparedAgentSpawn {
+        effective_mode,
         backend,
         child,
         #[cfg(windows)]
@@ -1889,13 +1987,8 @@ pub(crate) fn codex_incoming_events(incoming: crate::codex_app_server::Incoming)
 #[cfg(any(unix, windows))]
 pub(crate) fn execute_agent_spawn(plan: &AgentSpawnPlan) -> Result<PreparedAgentSpawn, String> {
     let provider = plan.backend.as_str();
-    let Some((program, argv)) = agent_command_argv(&plan.bin, &plan.args) else {
-        // Windows PATH probe found no provider executable/shim (an explicit
-        // config/env override skips the probe and fails at spawn instead).
-        return Err(format!(
-            "{provider} CLI not found on PATH (configure its agent binary override)"
-        ));
-    };
+    let (program, argv) =
+        agent_command_argv(&plan.bin, &plan.args).map_err(|error| format!("{provider} {error}"))?;
     let mut command = Command::new(&program);
     command.args(&argv);
     command.current_dir(&plan.cwd);
@@ -1942,6 +2035,7 @@ pub(crate) fn execute_agent_spawn(plan: &AgentSpawnPlan) -> Result<PreparedAgent
             }
         };
     Ok(PreparedAgentSpawn {
+        effective_mode: plan.effective_mode,
         backend: plan.backend,
         child,
         #[cfg(windows)]
@@ -2792,7 +2886,11 @@ pub(crate) fn read_agent_log_tail(
         return Vec::new();
     }
     let mut data = Vec::new();
-    if file.read_to_end(&mut data).is_err() {
+    if std::io::Read::by_ref(&mut file)
+        .take(max_bytes)
+        .read_to_end(&mut data)
+        .is_err()
+    {
         return Vec::new();
     }
     // A seek into the tail can land mid-line; drop the first partial line.
@@ -2814,6 +2912,36 @@ pub(crate) fn read_agent_log_tail(
         events.drain(..events.len() - max_events);
     }
     events
+}
+
+/// Fetch older conversation records on demand when the aggregate bootstrap
+/// budget cannot accommodate every pane. Each page ends before the supplied
+/// sequence. A single large event may exceed the usual page budget.
+pub(crate) fn agent_history_page(
+    dir: &Path,
+    pane_id: &str,
+    before_seq: Option<u64>,
+) -> Result<Value, String> {
+    let mut events = read_agent_log_tail(dir, pane_id, AGENT_LOG_MAX_BYTES, usize::MAX);
+    events.retain(|event| {
+        event["seq"]
+            .as_u64()
+            .is_some_and(|seq| before_seq.is_none_or(|before| seq < before))
+    });
+    let mut bytes = 0;
+    let mut start = events.len();
+    for event in events.iter().rev().take(AGENT_REPLAY_MAX_EVENTS) {
+        let size = encoded_size(event)? + 1;
+        if bytes > 0 && bytes + size > AGENT_REPLAY_MAX_BYTES as usize {
+            break;
+        }
+        if size + 1024 > MAX_FRAME_BYTES as usize {
+            return Err("agent event exceeds maximum history response size".into());
+        }
+        bytes += size;
+        start -= 1;
+    }
+    Ok(json!({ "events": &events[start..], "has_more": start > 0 }))
 }
 
 /// (T2) The seq a pane's next event should continue from: the highest seq
@@ -3301,7 +3429,9 @@ pub(crate) fn verify_agent_bin_exists(plan: &AgentSpawnPlan) -> Result<(), Strin
         )),
         AgentBinPlan::ViaCmd(script) => {
             if script.is_file() {
-                Ok(())
+                agent_command_argv(&plan.bin, &plan.args)
+                    .map(|_| ())
+                    .map_err(|error| format!("{provider} {error}"))
             } else {
                 Err(format!(
                     "{provider} CLI not found: '{}' is not executable or not on PATH",
@@ -3444,9 +3574,9 @@ fn parse_agent_output_line(pane_id: &str, line: &str) -> Option<Value> {
             tracing::warn!(
                 pane_id = %pane_id,
                 event = "agent_line_malformed",
-                %error,
-                "malformed agent output line: {}",
-                utf8_prefix_max_bytes(line, 200)
+                category = ?error.classify(),
+                bytes = line.len(),
+                "malformed agent output line omitted"
             );
             None
         }
@@ -3476,11 +3606,8 @@ pub(crate) fn execute_per_turn_agent_spawn(
         }
         plan_args.push(prompt_arg(prompt.trim_end_matches('\n')));
     }
-    let Some((program, argv)) = agent_command_argv(&plan.bin, &plan_args) else {
-        return Err(format!(
-            "{provider} CLI not found on PATH (configure its agent binary override)"
-        ));
-    };
+    let (program, argv) =
+        agent_command_argv(&plan.bin, &plan_args).map_err(|error| format!("{provider} {error}"))?;
     let mut command = Command::new(&program);
     command.args(&argv);
     command.current_dir(&plan.cwd);
@@ -3596,7 +3723,7 @@ fn per_turn_agent_reader_main(ctx: PerTurnReaderCtx) {
             .unwrap_or(false)
     };
 
-    let mut saw_turn_complete = false;
+    let mut completion = None;
     let mut saw_error_event = false;
     let mut reader = BufReader::new(stdout);
     let mut buffer = Vec::new();
@@ -3656,8 +3783,10 @@ fn per_turn_agent_reader_main(ctx: PerTurnReaderCtx) {
                     saw_error_event = true;
                 }
                 "turn_complete" => {
-                    saw_turn_complete = true;
-                    agent_end_turn(&shared);
+                    // Reporting completion is not the same as exiting. Keep
+                    // this slot reserved until the process has been reaped.
+                    completion = Some(event);
+                    continue;
                 }
                 _ => {}
             }
@@ -3675,58 +3804,61 @@ fn per_turn_agent_reader_main(ctx: PerTurnReaderCtx) {
         *guard = None;
     }
     let stderr_tail = stderr_handle.join().unwrap_or_default();
-    let was_interrupted = shared
-        .lock()
-        .map(|mut s| {
-            s.turn_running = false;
-            std::mem::replace(&mut s.interrupted, false)
-        })
-        .unwrap_or(false);
-
     if !owns_session() {
         return;
     }
 
-    if !saw_turn_complete {
-        if was_interrupted {
-            append_and_emit_agent_event(
+    // The next prompt cannot emit a user_message before this turn's
+    // completion. Never touch the killer or the flag after releasing it.
+    let Ok(mut log) = events.lock() else {
+        agent_end_turn(&shared);
+        return;
+    };
+    let was_interrupted = shared
+        .lock()
+        .map(|mut s| {
+            s.turn_running = false;
+            std::mem::take(&mut s.interrupted)
+        })
+        .unwrap_or(false);
+
+    if let Some(event) = completion {
+        log.emit(&router, &pane_id, event);
+    } else if was_interrupted {
+        log.emit(
+            &router,
+            &pane_id,
+            json!({
+                "kind": "turn_complete",
+                "subtype": "interrupted",
+                "is_error": true,
+            }),
+        );
+    } else {
+        let trimmed_stderr = stderr_tail.trim();
+        if !saw_error_event {
+            let message = if !trimmed_stderr.is_empty() {
+                trimmed_stderr.to_string()
+            } else if let Some(code) = exit_code {
+                format!("{} CLI exited with code {code}", backend.as_str())
+            } else {
+                format!("{} CLI terminated before completing turn", backend.as_str())
+            };
+            log.emit(
                 &router,
-                &events,
                 &pane_id,
-                json!({
-                    "kind": "turn_complete",
-                    "subtype": "interrupted",
-                    "is_error": true,
-                }),
-            );
-        } else {
-            let trimmed_stderr = stderr_tail.trim();
-            if !saw_error_event {
-                let message = if !trimmed_stderr.is_empty() {
-                    trimmed_stderr.to_string()
-                } else if let Some(code) = exit_code {
-                    format!("{} CLI exited with code {code}", backend.as_str())
-                } else {
-                    format!("{} CLI terminated before completing turn", backend.as_str())
-                };
-                append_and_emit_agent_event(
-                    &router,
-                    &events,
-                    &pane_id,
-                    json!({"kind": "error", "message": message}),
-                );
-            }
-            append_and_emit_agent_event(
-                &router,
-                &events,
-                &pane_id,
-                json!({
-                    "kind": "turn_complete",
-                    "subtype": "error_during_execution",
-                    "is_error": true,
-                }),
+                json!({"kind": "error", "message": message}),
             );
         }
+        log.emit(
+            &router,
+            &pane_id,
+            json!({
+                "kind": "turn_complete",
+                "subtype": "error_during_execution",
+                "is_error": true,
+            }),
+        );
     }
 }
 
@@ -3767,8 +3899,8 @@ pub(crate) fn start_per_turn_agent_workers(
                 pane_id = %stderr_pane_id,
                 event = "agent_stderr",
                 truncated,
-                "agent CLI stderr: {}",
-                trimmed
+                bytes = line.len(),
+                "agent CLI stderr omitted"
             );
             if !trimmed.is_empty() {
                 if !tail.is_empty() {
@@ -3854,6 +3986,24 @@ impl TerminalStore {
         } else {
             spec.backend
         };
+        self.agent_plan(pane_id, backend, self.configured_mode_for(pane_id), &spec)
+    }
+
+    /// A new process for an existing logical session keeps its transport
+    /// and permission mode until restart, just like a persistent CLI.
+    pub(crate) fn plan_agent_turn(&self, pane_id: &str) -> AgentSpawnPlan {
+        let session = &self.agent_sessions[pane_id];
+        let spec = self.agent_specs.get(pane_id).cloned().unwrap_or_default();
+        self.agent_plan(pane_id, session.backend, &session.permission_mode, &spec)
+    }
+
+    fn agent_plan(
+        &self,
+        pane_id: &str,
+        backend: AgentBackendKind,
+        permission_mode: &str,
+        spec: &AgentPaneSpec,
+    ) -> AgentSpawnPlan {
         let adapter = backend.adapter();
         let bin = resolve_provider_bin(&self.agent_config, backend);
         let resume_session_id = self
@@ -3868,7 +4018,6 @@ impl TerminalStore {
             })
             .or_else(|| self.agent_resume.get(pane_id).cloned())
             .filter(|id| is_safe_cli_token(id));
-        let permission_mode = self.configured_mode_for(pane_id);
         let pane_cwd = self.pane_start_dir(pane_id);
         let mut args = if let Some(per_turn_args) = adapter.per_turn_spawn_args {
             per_turn_args(
@@ -3928,6 +4077,7 @@ impl TerminalStore {
             )
         };
         AgentSpawnPlan {
+            effective_mode: (adapter.effective_permission_mode)(permission_mode),
             backend,
             bin,
             args,
@@ -3977,15 +4127,12 @@ impl TerminalStore {
             next_seq: agent_log_last_seq(&self.agents_dir, pane_id),
             pending_escape: String::new(),
         }));
-        let effective_mode =
-            (plan.backend.adapter().effective_permission_mode)(self.configured_mode_for(pane_id))
-                .to_string();
         self.agent_sessions.insert(
             pane_id.to_string(),
             AgentSession {
                 backend: plan.backend,
                 generation,
-                permission_mode: effective_mode,
+                permission_mode: plan.effective_mode.to_string(),
                 input: None,
                 killer: Arc::new(Mutex::new(None)),
                 shared,
@@ -3999,6 +4146,7 @@ impl TerminalStore {
     /// No vt100 model is created — agent panes have no terminal screen.
     pub(crate) fn commit_agent_spawn(&mut self, pane_id: &str, prepared: PreparedAgentSpawn) {
         let PreparedAgentSpawn {
+            effective_mode,
             backend,
             child,
             #[cfg(windows)]
@@ -4100,13 +4248,12 @@ impl TerminalStore {
             while let Ok(Some(truncated)) =
                 read_capped_line(&mut reader, &mut line, AGENT_OUTPUT_LINE_MAX)
             {
-                let text = String::from_utf8_lossy(&line);
                 tracing::warn!(
                     pane_id = %stderr_pane_id,
                     event = "agent_stderr",
                     truncated,
-                    "agent CLI stderr: {}",
-                    text.trim_end()
+                    bytes = line.len(),
+                    "agent CLI stderr omitted"
                 );
             }
         });
@@ -4143,15 +4290,12 @@ impl TerminalStore {
         };
         #[cfg(windows)]
         let killer = AgentChildKiller { child, job };
-        let effective_mode =
-            (backend.adapter().effective_permission_mode)(self.configured_mode_for(pane_id))
-                .to_string();
         self.agent_sessions.insert(
             pane_id.to_string(),
             AgentSession {
                 backend,
                 generation,
-                permission_mode: effective_mode,
+                permission_mode: effective_mode.to_string(),
                 input: Some(input),
                 killer: Arc::new(Mutex::new(Some(killer))),
                 shared,
@@ -4308,7 +4452,7 @@ pub(crate) struct DaemonClient {
     /// Whether ensure_daemon may spawn a daemon. Read-only ctl commands connect with
     /// this off so `ctl panes` for a typo'd workspace can't create dirs and daemons.
     pub(crate) auto_spawn: bool,
-    /// Explicit per-client credential (e.g. from `<app_support>/machines/<name>.token`).
+    /// Explicit per-client credential (e.g. from `<app_support>/machines/<destination-id>.token`).
     pub(crate) client_token: Option<String>,
     /// Optional loopback TCP endpoint (`127.0.0.1:<port>`) used for local SSH
     /// tunnel forwarding on Windows (#114) and loopback attach tests (#116).
@@ -4342,7 +4486,7 @@ impl Drop for SubscriptionHandle {
 
 impl DaemonClient {
     pub(crate) fn has_client_token(&self) -> bool {
-        self.client_token.is_some() || client_token_from_env().is_some()
+        self.client_token.is_some() || client_token_configured()
     }
     pub(crate) fn connect_or_spawn(cwd: PathBuf) -> Result<Self, String> {
         let client = Self::new(cwd)?;
@@ -4350,8 +4494,17 @@ impl DaemonClient {
         Ok(client)
     }
 
-    pub(crate) fn connect_machine(machine_name: &str) -> Result<Self, String> {
-        let (client, _) = ensure_machine_client(machine_name)?;
+    pub(crate) fn connect_machine(
+        machine_name: &str,
+        destination_id: Option<&str>,
+    ) -> Result<Self, String> {
+        let (client, _) = ensure_machine_destination(
+            &machines_support_dir(),
+            machine_name,
+            destination_id,
+            None,
+            None,
+        )?;
         Ok(client)
     }
 
@@ -4368,10 +4521,12 @@ impl DaemonClient {
         check_persisted_cwd(&cwd, &data_dir)?;
         // (M6) A remote client has no workspace token file; its per-client
         // credential rides the hello instead and the daemon decides.
-        let token = match read_token(&data_dir.join(TOKEN_FILE))? {
-            Some(token) => token,
-            None if client_token_from_env().is_some() => String::new(),
-            None => return Err(no_daemon_error(&cwd)),
+        let token = match client_token_from_env()? {
+            Some(_) => String::new(),
+            None => match read_token(&data_dir.join(TOKEN_FILE))? {
+                Some(token) => token,
+                None => return Err(no_daemon_error(&cwd)),
+            },
         };
 
         let client = Self {
@@ -4387,7 +4542,7 @@ impl DaemonClient {
         client.raw_request(DaemonRequest::Ping).map_err(|error| {
             // (M6) A presented credential that the daemon refused is not a
             // missing daemon; say which it was.
-            if client_token_from_env().is_some() && error.contains("authentication") {
+            if client_token_configured() && error.contains("authentication") {
                 format!("client credential refused: {error}")
             } else {
                 no_daemon_error(&client.cwd)
@@ -4397,6 +4552,7 @@ impl DaemonClient {
     }
 
     pub(crate) fn new(cwd: PathBuf) -> Result<Self, String> {
+        client_token_from_env()?;
         let workspace_key = workspace_key(&cwd);
         ensure_app_private_roots()?;
         let data_dir = workspace_data_dir_for(&cwd, &workspace_key);
@@ -4424,6 +4580,9 @@ impl DaemonClient {
     }
 
     pub(crate) fn ensure_daemon(&self) -> Result<(), String> {
+        if self.client_token.is_none() {
+            client_token_from_env()?;
+        }
         if self.raw_request(DaemonRequest::Ping).is_ok() {
             return Ok(());
         }

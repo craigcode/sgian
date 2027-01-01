@@ -117,12 +117,62 @@ fn worktreeinclude_lines_accept_only_literal_paths_inside_the_repo() {
         ".git/config",
         "a/../b",
         "a/.git",
+        "a/.Git/config",
     ] {
         assert!(
             matches!(parse_include_line(bad), Some(Err(_))),
             "accepted {bad:?}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn worktreeinclude_rejects_linked_sources_destinations_and_manifests() {
+    use std::os::unix::fs::symlink;
+    let test = TestRepo::new();
+    let outside = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("fixture"), "external").unwrap();
+    symlink(outside.path(), test.repo.join("outside")).unwrap();
+    test.write("build/config/settings", "local");
+    test.write("build/sub/valid", "valid");
+    symlink(outside.path(), test.repo.join("build/sub/link")).unwrap();
+    symlink(outside.path(), target.path().join("build")).unwrap();
+    symlink(outside.path().join("missing"), target.path().join(".env")).unwrap();
+    test.write(
+        ".worktreeinclude",
+        "outside/fixture\nbuild/config/settings\n.env\n",
+    );
+    let (copied, skipped) = worktree::copy_included(&test.repo, target.path());
+    assert!(copied.is_empty());
+    assert_eq!(skipped.len(), 3);
+    assert!(skipped[..2]
+        .iter()
+        .all(|s| s.reason.contains("symbolic link")));
+    assert!(!outside.path().join("config").exists());
+    assert!(!outside.path().join("missing").exists());
+    assert!(!target.path().join("outside").exists());
+
+    let clean = tempfile::tempdir().unwrap();
+    test.write(".worktreeinclude", "build/sub\n");
+    let (copied, skipped) = worktree::copy_included(&test.repo, clean.path());
+    assert_eq!(copied, ["build/sub"]);
+    assert!(skipped.is_empty());
+    assert!(clean.path().join("build/sub/valid").is_file());
+    assert!(!clean.path().join("build/sub/link").exists());
+
+    fs::remove_file(test.repo.join(".worktreeinclude")).unwrap();
+    fs::write(outside.path().join("manifest"), ".env\n").unwrap();
+    symlink(
+        outside.path().join("manifest"),
+        test.repo.join(".worktreeinclude"),
+    )
+    .unwrap();
+    let (copied, skipped) = worktree::copy_included(&test.repo, clean.path());
+    assert!(copied.is_empty());
+    assert_eq!(skipped[0].path, ".worktreeinclude");
+    assert!(!clean.path().join(".env").exists());
 }
 
 #[test]
@@ -828,6 +878,73 @@ fn ctl_worktree_diff_and_checkpoint_parsers() {
 }
 
 #[test]
+fn read_only_credentials_cannot_select_an_unrelated_git_repository() {
+    let test = TestRepo::new();
+    let other = TestRepo::new();
+    other.write("other.txt", "private synthetic file\n");
+    test.write("local.txt", "synthetic workspace file\n");
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        test.repo.clone(),
+        dir.path().into(),
+        Config {
+            worktree_dir: Some(test.worktrees.display().to_string()),
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let issued = server.handle_identity_issue("reader", &[], None).unwrap();
+    let reader = server
+        .identity_for_client_token(issued["token"].as_str().unwrap())
+        .unwrap();
+    let read = |value| server.handle_as(serde_json::from_value(value).unwrap(), None, &reader);
+    for command in [
+        "git_diff",
+        "checkpoint_list",
+        "git_branch_status",
+        "pr_status",
+        "worktree_list",
+    ] {
+        let input = if command == "worktree_list" {
+            json!({"command": command, "repo": other.repo})
+        } else {
+            json!({"command": command, "target": {"repo": other.repo}})
+        };
+        assert!(
+            read(input).unwrap_err().contains("read-only credential"),
+            "{command}"
+        );
+    }
+    for path in ["..", "nested/../other"] {
+        assert!(read(json!({"command": "git_diff", "target": {"repo": path}})).is_err());
+    }
+    for target in [
+        json!({}),
+        json!({"repo": "."}),
+        json!({"repo": test.repo}),
+        json!({"pane_id": "pane-1"}),
+    ] {
+        let result = read(json!({"command": "git_diff", "target": target})).unwrap();
+        assert!(result["patch"]
+            .as_str()
+            .unwrap()
+            .contains("synthetic workspace file"));
+    }
+    worktree::create(&test.worktrees, &test.repo, "review", None, None).unwrap();
+    read(json!({"command": "git_diff", "target": {"worktree": "review"}})).unwrap();
+    let broad =
+        serde_json::from_value(json!({"command": "git_diff", "target": {"repo": other.repo}}))
+            .unwrap();
+    let result = server
+        .handle_as(broad, None, &ClientIdentity::root(IdentityPolicy::Required))
+        .unwrap();
+    assert!(result["patch"]
+        .as_str()
+        .unwrap()
+        .contains("private synthetic file"));
+}
+
+#[test]
 fn git_requests_have_the_right_scopes_and_wire_names() {
     let target = GitTarget::default();
     for read in [
@@ -1136,6 +1253,7 @@ fn daemon_runs_a_pane_in_a_worktree_and_reviews_its_changes() {
     let ledger_kinds = |key: &str| -> Vec<String> {
         let ledger: Value = client
             .request(DaemonRequest::PaneLedger {
+                page: None,
                 pane_id: key.to_string(),
                 limit: 0,
                 verify: true,
@@ -1211,6 +1329,7 @@ fn agent_messages_checkpoint_worktree_panes_automatically() {
     let send = |client: &DaemonClient, pane: &Pane, text: &str| {
         client
             .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+                lease: AgentLease::default(),
                 message_id: None,
                 pane_id: pane.id.clone(),
                 text: text.to_string(),
@@ -1281,6 +1400,80 @@ fn agent_messages_checkpoint_worktree_panes_automatically() {
     assert_eq!(checkpoints(&client, &in_worktree).len(), 2);
     drop(reader);
     daemon.shutdown();
+}
+
+#[test]
+fn large_git_patch_is_clipped_in_the_pipe_and_reported() {
+    let test = TestRepo::new();
+    test.write("README.md", &"λ".repeat(gitdiff::PATCH_MAX_BYTES));
+    let result = diff(&test, &test.repo, DiffScope::Uncommitted);
+    assert!(result.truncated);
+    assert!(result.patch.starts_with("diff --git"));
+    assert!(result.patch.len() <= gitdiff::PATCH_MAX_BYTES);
+    assert!(!result.patch.contains('�'));
+}
+
+#[cfg(unix)]
+#[test]
+fn git_and_gh_pipe_collection_caps_both_streams_and_preserves_the_requested_end() {
+    use crate::git::{output_before, Capture};
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = dir.path().join("output");
+    fs::write(&fixture, vec![b'x'; 9 * 1024 * 1024]).unwrap();
+    let capture = |limit| {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.current_dir(dir.path()).args([
+            "-c",
+            "printf begin; cat output; printf end; cat output >&2; printf diagnostic >&2",
+        ]);
+        output_before(
+            &mut command,
+            Some(Instant::now() + Duration::from_secs(15)),
+            "gh",
+            limit,
+        )
+    };
+    let prefix = capture(Capture::Prefix(6)).unwrap();
+    assert!(prefix.truncated);
+    assert_eq!(prefix.stdout, "beginx");
+    assert_eq!(prefix.stderr.len(), 64 * 1024);
+    assert!(prefix.stderr.ends_with("diagnostic"));
+    let tail = capture(Capture::Tail(5)).unwrap();
+    assert!(tail.truncated);
+    assert_eq!(tail.stdout, "xxend");
+    assert!(capture(Capture::Complete)
+        .unwrap_err()
+        .contains("output exceeds"));
+}
+
+#[cfg(unix)]
+#[test]
+fn deadline_terminates_inherited_pipes_even_when_the_leader_already_exited() {
+    use crate::git::{output_before, Capture};
+    // The descendant owns the last write end. Its EOF proves that the
+    // deadline stopped it, not just that the collector stopped waiting.
+    use std::os::unix::net::UnixStream;
+    for leader in ["exit 0", "wait"] {
+        let (mut monitor, writer) = UnixStream::pair().unwrap();
+        monitor
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        let writer: std::os::fd::OwnedFd = writer.into();
+        command.stdin(std::process::Stdio::from(writer));
+        command.args(["-c", &format!("exec 3<&0; sleep 5 <&3 & {leader}")]);
+        let start = Instant::now();
+        let result = output_before(
+            &mut command,
+            Some(start + Duration::from_millis(200)),
+            "gh",
+            Capture::Complete,
+        );
+        drop(command);
+        assert_eq!(result.unwrap_err(), "gh did not finish in time");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(monitor.read(&mut [0]).unwrap(), 0);
+    }
 }
 
 #[cfg(unix)]
@@ -1423,6 +1616,7 @@ fn prompt_submit_hooks_checkpoint_shell_panes_in_worktrees() {
     // The pane's ledger carries each capture and what triggered it.
     let ledger: Value = client
         .request(DaemonRequest::PaneLedger {
+            page: None,
             pane_id: in_worktree.id.clone(),
             limit: 0,
             verify: false,

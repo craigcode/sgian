@@ -196,7 +196,7 @@ describe("saved machine palette commands", () => {
   it("exposes switch-machine, switch-local-workspace, and reload-saved-machines", () => {
     const controller = createController({
       savedMachines: [
-        { name: "gpu", transport: "ssh", host: "op@gpu", workspace: "/srv/gpu" },
+        { name: "gpu", destination_id: "selected", transport: "ssh", host: "op@gpu", workspace: "/srv/gpu" },
       ],
       activeMachine: "gpu",
       localWorkspace: "/Users/op/sgian",
@@ -205,7 +205,7 @@ describe("saved machine palette commands", () => {
     const switchRemote = commands.find((command) => command.id === "switch-machine-gpu");
     expect(switchRemote?.label).toContain("gpu");
     switchRemote.run();
-    expect(controller.connectMachine).toHaveBeenCalledWith("gpu");
+    expect(controller.connectMachine).toHaveBeenCalledWith("gpu", "selected");
 
     const switchLocal = commands.find((command) => command.id === "switch-local-workspace");
     expect(switchLocal?.label).toContain("sgian");

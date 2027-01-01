@@ -170,18 +170,20 @@ struct AgentPaneInfo: Codable, Equatable, Sendable {
 struct LeaseInfo: Codable, Equatable, Sendable {
     var holder: String?
     var sinceMs: UInt64?
+    var generation: UInt64?
     /// Why the holder took the keyboard, when it said.
     var why: String?
 
     enum CodingKeys: String, CodingKey {
-        case holder
+        case holder, generation
         case sinceMs = "since_ms"
         case why
     }
 
-    init(holder: String?, sinceMs: UInt64? = nil, why: String? = nil) {
+    init(holder: String?, sinceMs: UInt64? = nil, generation: UInt64? = nil, why: String? = nil) {
         self.holder = holder
         self.sinceMs = sinceMs
+        self.generation = generation
         self.why = LeaseInfo.cleaned(why)
     }
 
@@ -189,7 +191,22 @@ struct LeaseInfo: Codable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         holder = try container.decodeIfPresent(String.self, forKey: .holder)
         sinceMs = try container.decodeIfPresent(UInt64.self, forKey: .sinceMs)
+        generation = try container.decodeIfPresent(UInt64.self, forKey: .generation)
         why = LeaseInfo.cleaned(try? container.decodeIfPresent(String.self, forKey: .why))
+    }
+
+    static func agentRequest(
+        _ command: String, paneID: String, holder: String, lease: LeaseInfo?,
+        fields: [String: JSONValue] = [:]
+    ) -> [String: JSONValue] {
+        var request = fields
+        request["command"] = .string(command)
+        request["pane_id"] = .string(paneID)
+        request["holder"] = .string(holder)
+        if lease?.holder != nil, let generation = lease?.generation, let exact = Double(exactly: generation) {
+            request["generation"] = .number(exact)
+        }
+        return request
     }
 
     private static func cleaned(_ why: String?) -> String? {
@@ -218,7 +235,8 @@ struct LeaseInfo: Codable, Equatable, Sendable {
         if transition == "taken", let holder = event["holder"]?.stringValue, !holder.isEmpty {
             leases[paneID] = LeaseInfo(
                 holder: holder,
-                sinceMs: event["since_ms"]?.numberValue.map { UInt64($0) },
+                sinceMs: event["since_ms"]?.numberValue.flatMap { UInt64(exactly: $0) },
+                generation: event["generation"]?.numberValue.flatMap { UInt64(exactly: $0) },
                 why: event["why"]?.stringValue
             )
         } else {

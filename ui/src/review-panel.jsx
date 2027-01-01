@@ -90,7 +90,7 @@ function NewWorktree({ review, actions }) {
   );
 }
 
-function Worktrees({ review, actions }) {
+function Worktrees({ review, actions, canManage }) {
   const managed = (review.worktrees ?? []).filter((entry) => entry.managed && entry.name);
   const selected = managed.find((entry) => entry.name === review.target);
   const busy = Boolean(review.busy);
@@ -133,7 +133,7 @@ function Worktrees({ review, actions }) {
           </li>
         ))}
       </ul>
-      {selected ? (
+      {canManage && selected ? (
         review.confirm?.kind === "remove" ? (
           <Confirm
             question={`Remove ${selected.name}?${cost ? ` This ${cost}.` : ""} Its checkpoints go too, and its branch if already merged.`}
@@ -171,7 +171,7 @@ function Worktrees({ review, actions }) {
           </div>
         )
       ) : null}
-      <NewWorktree review={review} actions={actions} />
+      {canManage && <NewWorktree review={review} actions={actions} />}
     </section>
   );
 }
@@ -240,6 +240,7 @@ function commentPlace(comment) {
  */
 function SendControls({ state, review, selectLabel, buttonText, disabled = false, onSend, children }) {
   const [chosen, setChosen] = useState(null);
+  if (!state.canInput) return children ?? null;
   const { here, others, preferred } = sendTargets(
     review.worktrees,
     review.target,
@@ -687,21 +688,23 @@ function CommentEditor({ initial, onSave, onCancel }) {
   );
 }
 
-function Checkpoints({ review, actions }) {
+function Checkpoints({ review, actions, canManage }) {
   const busy = Boolean(review.busy);
   const newestFirst = [...review.checkpoints].reverse();
   return (
     <section aria-label="Checkpoints">
       <h3>
         Checkpoints
-        <button
-          type="button"
-          className="review-button"
-          disabled={busy || !review.diff}
-          onClick={() => void actions.createCheckpoint()}
-        >
-          Save one now
-        </button>
+        {canManage && (
+          <button
+            type="button"
+            className="review-button"
+            disabled={busy || !review.diff}
+            onClick={() => void actions.createCheckpoint()}
+          >
+            Save one now
+          </button>
+        )}
       </h3>
       {review.diff && newestFirst.length === 0 ? (
         <p className="review-empty">None yet. Agent turns in a worktree save one automatically.</p>
@@ -722,17 +725,19 @@ function Checkpoints({ review, actions }) {
                 </span>
                 <span className="review-item-meta">{checkpointTime(checkpoint.created_at_ms)}</span>
               </button>
-              <button
-                type="button"
-                className="review-button"
-                aria-label={`Restore checkpoint ${checkpoint.id}`}
-                disabled={busy}
-                onClick={() => actions.askConfirm("restore", checkpoint.id)}
-              >
-                Restore…
-              </button>
+              {canManage && (
+                <button
+                  type="button"
+                  className="review-button"
+                  aria-label={`Restore checkpoint ${checkpoint.id}`}
+                  disabled={busy}
+                  onClick={() => actions.askConfirm("restore", checkpoint.id)}
+                >
+                  Restore…
+                </button>
+              )}
             </div>
-            {review.confirm?.kind === "restore" && review.confirm.id === checkpoint.id ? (
+            {canManage && review.confirm?.kind === "restore" && review.confirm.id === checkpoint.id ? (
               <Confirm
                 question={`Put every file back to checkpoint ${checkpoint.id}? The current state is saved as a new checkpoint first.`}
                 action="Restore"
@@ -1001,11 +1006,13 @@ export function ReviewPanel({ state, controller }) {
         ) : null}
         <div className="review-body">
           <div className="review-side">
-            <Worktrees review={review} actions={actions} />
+            <Worktrees review={review} actions={actions} canManage={state.canManage} />
             <Files review={review} actions={actions} onShow={showDiff} />
             <Comments state={state} review={review} actions={actions} onShow={showDiff} />
-            <Branch key={review.target ?? ""} review={review} actions={actions} onShow={showDiff} />
-            <Checkpoints review={review} actions={actions} />
+            {state.canManage && (
+              <Branch key={review.target ?? ""} review={review} actions={actions} onShow={showDiff} />
+            )}
+            <Checkpoints review={review} actions={actions} canManage={state.canManage} />
           </div>
           <div ref={mainRef} className="review-main">
             {review.checkLog ? (

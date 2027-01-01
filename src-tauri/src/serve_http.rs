@@ -17,16 +17,83 @@ pub(crate) const SERVE_DEFAULT_PORT: u16 = 8321;
 /// the largest, a few KiB).
 const SERVE_BODY_MAX: usize = 1024 * 1024;
 const SERVE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'";
+img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ServeOptions {
     pub(crate) workspace: PathBuf,
     pub(crate) port: u16,
-    pub(crate) allow_write: bool,
+    pub(crate) access: ServeAccess,
 }
 
-/// `serve [--port N] [--allow-write]`.
+/// The HTTP bridge has its own ceiling even if the desk uses a root token.
+/// A new daemon write must be explicitly classified here before serving it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ServeAccess {
+    ReadOnly,
+    Input,
+    Manage,
+}
+
+impl ServeAccess {
+    pub(crate) fn effective(self, identity: &Value) -> Self {
+        if identity["scopes"]
+            .as_array()
+            .is_some_and(|scopes| scopes.iter().any(|v| v == "write"))
+        {
+            self
+        } else {
+            Self::ReadOnly
+        }
+    }
+
+    pub(crate) fn permits(self, request: &DaemonRequest) -> bool {
+        use DaemonRequest::*;
+        match request_scope(request) {
+            ClientScope::Read => true,
+            ClientScope::Admin => false,
+            ClientScope::Write => match request {
+                SendInputAs { .. }
+                | TakeLease { .. }
+                | ReleaseLease { .. }
+                | SendAgentMessage { .. }
+                | AgentApproval { .. }
+                | InterruptAgent { .. }
+                | RemoveQueuedAgentMessage { .. } => self != Self::ReadOnly,
+                CreatePane { .. }
+                | CreateAgentPaneWithSpec { .. }
+                | ClosePane { .. }
+                | RenamePane { .. }
+                | RestartPaneTerminal { .. }
+                | EnsurePaneTerminal { .. }
+                | ResizePaneTerminal { .. }
+                | SetActivePane { .. }
+                | UpdateWorkspaceLayout { .. }
+                | WorktreeCreate { .. }
+                | WorktreeRemove { .. }
+                | CheckpointCreate { .. }
+                | CheckpointRestore { .. }
+                | GitCommit { .. }
+                | GitPush { .. }
+                | PrCreate { .. }
+                | PrCheckLog { .. } => self == Self::Manage,
+                _ => false,
+            },
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::Input => "terminal input, agent controls and leases",
+            Self::Manage => {
+                "input, leases, pane management and repository writes including push and removal"
+            }
+        }
+    }
+}
+
 pub(crate) fn parse_serve_args(
     workspace: PathBuf,
     args: &[String],
@@ -34,7 +101,7 @@ pub(crate) fn parse_serve_args(
     let mut options = ServeOptions {
         workspace,
         port: SERVE_DEFAULT_PORT,
-        allow_write: false,
+        access: ServeAccess::ReadOnly,
     };
     let mut index = 0;
     while index < args.len() {
@@ -48,7 +115,16 @@ pub(crate) fn parse_serve_args(
                     .map_err(|_| format!("invalid --port '{value}'"))?;
                 index += 1;
             }
-            "--allow-write" => options.allow_write = true,
+            "--allow-write" | "--allow-management" => {
+                if options.access != ServeAccess::ReadOnly {
+                    return Err("choose either --allow-write or --allow-management".to_string());
+                }
+                options.access = if args[index] == "--allow-write" {
+                    ServeAccess::Input
+                } else {
+                    ServeAccess::Manage
+                };
+            }
             other => return Err(format!("unexpected argument for serve: {other}")),
         }
         index += 1;
@@ -104,6 +180,20 @@ pub(crate) fn frontend_command(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     }
+    let agent_lease = || -> Result<AgentLease, String> {
+        let generation = match &args["generation"] {
+            Value::Null => None,
+            value => Some(
+                value
+                    .as_u64()
+                    .ok_or("generation must be an unsigned integer")?,
+            ),
+        };
+        Ok(AgentLease {
+            holder: Some(holder.to_owned()),
+            generation,
+        })
+    };
     /// The working tree a review command acts on: a pane's, or a managed
     /// worktree of the workspace's repository by name. `repo` is refused
     /// rather than passed on: `git_diff` is a read, so a read-only view could
@@ -176,20 +266,24 @@ pub(crate) fn frontend_command(
             model: opt_text(args, "model"),
         },
         "send_agent_message" => DaemonRequest::SendAgentMessage {
+            lease: agent_lease()?,
             pane_id: text(args, "paneId")?,
             text: text(args, "text")?,
             message_id: opt_text(args, "messageId"),
         },
         "agent_approval" => DaemonRequest::AgentApproval {
+            lease: agent_lease()?,
             pane_id: text(args, "paneId")?,
             request_id: text(args, "requestId")?,
             allow: args["allow"].as_bool().unwrap_or(false),
             message: opt_text(args, "message"),
         },
         "interrupt_agent" => DaemonRequest::InterruptAgent {
+            lease: agent_lease()?,
             pane_id: text(args, "paneId")?,
         },
         "remove_queued_agent_message" => DaemonRequest::RemoveQueuedAgentMessage {
+            lease: agent_lease()?,
             pane_id: text(args, "paneId")?,
             id: text(args, "id")?,
         },
@@ -337,20 +431,16 @@ pub(crate) fn assets_present() -> bool {
     WEB_ASSETS.get_file("index.html").is_some()
 }
 
-/// One parsed HTTP/1.1 request: enough for three routes plus the session
-/// key, which arrives once in the URL (`?key=`) and afterwards as the
-/// `sgian_serve` cookie or the `X-Sgian-Key` header (curl, tests).
+/// The fragment in the printed URL never reaches HTTP. Only an explicit
+/// request header authenticates an API call, including the event stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HttpRequest {
     pub(crate) method: String,
     pub(crate) path: String,
     pub(crate) host: Option<String>,
     pub(crate) content_length: usize,
-    pub(crate) query_key: Option<String>,
     pub(crate) presented_key: Option<String>,
 }
-
-pub(crate) const SERVE_COOKIE: &str = "sgian_serve";
 
 const HEAD_MAX: usize = 64 * 1024;
 
@@ -369,7 +459,6 @@ pub(crate) fn parse_request_head(head: &str) -> Option<HttpRequest> {
     let mut host = None;
     let mut content_length = 0;
     let mut presented_key = None;
-    let mut cookie_key = None;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -381,27 +470,15 @@ pub(crate) fn parse_request_head(head: &str) -> Option<HttpRequest> {
             content_length = value.parse().ok()?;
         } else if name.eq_ignore_ascii_case("x-sgian-key") {
             presented_key = Some(value.to_string());
-        } else if name.eq_ignore_ascii_case("cookie") {
-            cookie_key = value
-                .split(';')
-                .filter_map(|pair| pair.trim().split_once('='))
-                .find(|(k, _)| *k == SERVE_COOKIE)
-                .map(|(_, v)| v.trim().to_string());
         }
     }
-    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-    let query_key = query
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .find(|(k, _)| *k == "key")
-        .map(|(_, v)| v.to_string());
+    let path = target.split('?').next()?;
     Some(HttpRequest {
         method,
         path: path.to_string(),
         host,
         content_length,
-        query_key,
-        presented_key: presented_key.or(cookie_key),
+        presented_key,
     })
 }
 
@@ -418,21 +495,8 @@ pub(crate) fn host_is_loopback(host: Option<&str>) -> bool {
     matches!(bare, "localhost" | "127.0.0.1" | "[::1]")
 }
 
-fn host_port(host: &str) -> Option<&str> {
-    match host.rsplit_once(':') {
-        Some((_, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
-            Some(port)
-        }
-        _ => None,
-    }
-}
-
-/// Block cross-origin and cross-port browser requests (`SameSite=Strict`
-/// cookies are shared across all ports on `127.0.0.1` / `localhost`, so
-/// another local web server on a different port could otherwise POST to
-/// `/api/invoke` using a `no-cors` simple request). Non-browser clients
-/// (curl, raw socket tests) that omit `Origin` and `Sec-Fetch-Site` continue
-/// to authenticate via the session key.
+/// In addition to the key, require exact browser origins including host and
+/// port. Non-browser clients can omit the browser metadata.
 pub(crate) fn origin_and_fetch_site_allowed(head: &str, host: Option<&str>) -> bool {
     let is_post_invoke =
         head.starts_with("POST /api/invoke ") || head.starts_with("POST /api/invoke?");
@@ -461,28 +525,13 @@ pub(crate) fn origin_and_fetch_site_allowed(head: &str, host: Option<&str>) -> b
         {
             return false;
         }
-        if name.eq_ignore_ascii_case("origin") {
-            let origin_host = value
-                .strip_prefix("http://")
-                .or_else(|| value.strip_prefix("https://"));
-            let Some(origin_host) = origin_host else {
-                return false;
-            };
-            let origin_host = origin_host.split('/').next().unwrap_or(origin_host);
-            if !host_is_loopback(Some(origin_host)) {
-                return false;
-            }
-            if let Some(req_host) = host {
-                if host_port(req_host) != host_port(origin_host) {
-                    return false;
-                }
-            }
+        if name.eq_ignore_ascii_case("origin")
+            && (host.is_none() || value.strip_prefix("http://") != host)
+        {
+            return false;
         }
     }
-    if is_post_invoke && has_simple_content_type && !has_custom_header {
-        return false;
-    }
-    true
+    !(is_post_invoke && has_simple_content_type && !has_custom_header)
 }
 
 /// Redact secret `env` values from `get_config` before returning over HTTP so
@@ -506,6 +555,7 @@ fn redact_served_config(value: &mut Value) {
 
 fn check_served_agent_lease(
     client: &DaemonClient,
+    lease: &mut AgentLease,
     pane_id: &str,
     holder: &str,
 ) -> Result<(), String> {
@@ -523,6 +573,9 @@ fn check_served_agent_lease(
             "lease policy is 'required': take a lease before writing ({pane_id})"
         ));
     }
+    // Keep a caller's stale generation intact. When absent, pin the
+    // preflight result so a release before dispatch also fails closed.
+    lease.generation = lease.generation.or(info.generation);
     Ok(())
 }
 
@@ -553,6 +606,7 @@ fn write_json(stream: &mut std::net::TcpStream, status: u16, body: &Value) -> st
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -575,11 +629,8 @@ fn write_json(stream: &mut std::net::TcpStream, status: u16, body: &Value) -> st
 /// embedders and tests.
 pub(crate) struct ServeHandle {
     pub(crate) addr: std::net::SocketAddr,
-    /// Loopback TCP has no peer identity, so another local account could
-    /// otherwise drive the desk user's daemon through this port (S2 of the
-    /// 2026-09-20 review). The key is printed once with the URL, becomes an
-    /// HttpOnly SameSite=Strict cookie on first load, and every request
-    /// must carry it.
+    pub(crate) access: ServeAccess,
+    /// The key is held in the page's memory, never a host-wide cookie.
     pub(crate) key: String,
     #[allow(dead_code)]
     stop: Arc<AtomicBool>,
@@ -587,9 +638,9 @@ pub(crate) struct ServeHandle {
 }
 
 impl ServeHandle {
-    /// The URL to open once: it sets the cookie and redirects to `/`.
+    /// The page removes the fragment from its history before bootstrapping.
     pub(crate) fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/?key={}", self.addr.port(), self.key)
+        format!("http://127.0.0.1:{}/#key={}", self.addr.port(), self.key)
     }
 }
 
@@ -597,22 +648,47 @@ impl ServeHandle {
 struct ServeSession {
     client: DaemonClient,
     holder: String,
-    allow_write: bool,
+    access: ServeAccess,
     key: String,
-    /// Open connections, including event streams; over the cap a request is
-    /// answered 503 and dropped (S13 of the 2026-09-20 review).
-    active: AtomicUsize,
 }
 
 /// One viewer needs a handful; a tunnel from a phone will not open sixty.
 const SERVE_MAX_CONNECTIONS: usize = 64;
 
-struct ConnectionSlot<'a>(&'a AtomicUsize);
+const SERVE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
-impl Drop for ConnectionSlot<'_> {
+/// Owned by the pending closure, then by its worker. A failed spawn drops
+/// the closure and returns its slot without needing a second error path.
+struct ConnectionSlot(Arc<AtomicUsize>);
+
+impl Drop for ConnectionSlot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+fn admit_connection(
+    stream: &mut std::net::TcpStream,
+    active: &Arc<AtomicUsize>,
+) -> Option<ConnectionSlot> {
+    let prior = active.fetch_add(1, Ordering::AcqRel);
+    let slot = ConnectionSlot(Arc::clone(active));
+    if prior >= SERVE_MAX_CONNECTIONS {
+        // The accept loop must never block behind a rejected client.
+        if stream.set_nonblocking(true).is_ok() {
+            let _ = write_response(
+                stream,
+                503,
+                "Service Unavailable",
+                &[("Content-Type", "text/plain; charset=utf-8")],
+                b"too many connections",
+            );
+        }
+        return None;
+    }
+    // Applies to every response including SSE headers and event writes.
+    stream.set_write_timeout(Some(SERVE_WRITE_TIMEOUT)).ok()?;
+    Some(slot)
 }
 
 impl ServeHandle {
@@ -630,7 +706,7 @@ impl ServeHandle {
 /// Bind and start serving on a background thread. `port` 0 picks a free one.
 pub(crate) fn start_serve(options: ServeOptions) -> Result<ServeHandle, String> {
     let client = DaemonClient::connect_existing(options.workspace.clone())?;
-    start_serve_with(client, options.port, options.allow_write)
+    start_serve_with(client, options.port, options.access)
 }
 
 /// `start_serve` over an already-connected client (tests use a daemon whose
@@ -638,9 +714,10 @@ pub(crate) fn start_serve(options: ServeOptions) -> Result<ServeHandle, String> 
 pub(crate) fn start_serve_with(
     client: DaemonClient,
     port: u16,
-    allow_write: bool,
+    access: ServeAccess,
 ) -> Result<ServeHandle, String> {
     let identity: Value = client.request(DaemonRequest::Whoami)?;
+    let access = access.effective(&identity);
     let holder = identity["holder"]
         .as_str()
         .map(str::to_string)
@@ -658,23 +735,42 @@ pub(crate) fn start_serve_with(
     let session = Arc::new(ServeSession {
         client,
         holder,
-        allow_write,
+        access,
         key: key.clone(),
-        active: AtomicUsize::new(0),
     });
-    let thread = thread::spawn(move || {
-        for incoming in listener.incoming() {
-            if stop_flag.load(Ordering::SeqCst) {
-                break;
+    let active = Arc::new(AtomicUsize::new(0));
+    let thread = thread::Builder::new()
+        .name("serve-accept".into())
+        .spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = incoming else {
+                    continue;
+                };
+                let Some(slot) = admit_connection(&mut stream, &active) else {
+                    continue;
+                };
+                let session = Arc::clone(&session);
+                if thread::Builder::new()
+                    .name("serve-client".into())
+                    .spawn(move || {
+                        let _slot = slot;
+                        handle_connection(stream, &session);
+                    })
+                    .is_err()
+                {
+                    tracing::warn!(
+                        event = "serve_worker_unavailable",
+                        "HTTP worker unavailable"
+                    );
+                }
             }
-            let Ok(stream) = incoming else {
-                continue;
-            };
-            let session = Arc::clone(&session);
-            thread::spawn(move || handle_connection(stream, &session));
-        }
-    });
+        })
+        .map_err(|e| format!("cannot start HTTP listener: {e}"))?;
     Ok(ServeHandle {
+        access,
         addr,
         key,
         stop,
@@ -696,26 +792,14 @@ fn read_with_deadline(
                 "request read deadline exceeded",
             )
         })?;
-    let _ = stream.set_read_timeout(Some(remaining));
+    stream.set_read_timeout(Some(remaining))?;
     stream.read(buf)
 }
 
 fn handle_connection(mut stream: std::net::TcpStream, session: &ServeSession) {
-    if session.active.fetch_add(1, Ordering::SeqCst) >= SERVE_MAX_CONNECTIONS {
-        session.active.fetch_sub(1, Ordering::SeqCst);
-        let _ = write_response(
-            &mut stream,
-            503,
-            "Service Unavailable",
-            &[("Content-Type", "text/plain; charset=utf-8")],
-            b"too many connections",
-        );
-        return;
-    }
-    let _slot = ConnectionSlot(&session.active);
     let client = &session.client;
     let holder = session.holder.as_str();
-    let allow_write = session.allow_write;
+    let access = session.access;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     // Read the head, then exactly Content-Length bytes of body within a fixed
     // overall deadline so trickle writes cannot reset the socket timeout.
@@ -772,51 +856,23 @@ fn handle_connection(mut stream: std::net::TcpStream, session: &ServeSession) {
         );
         return;
     }
-    // The session key: `?key=` once (sets the cookie and redirects to `/`),
-    // then the cookie or header on everything. Anything else is refused
-    // before it can touch the daemon.
-    if let Some(offered) = request.query_key.as_deref() {
-        if constant_time_eq(offered, &session.key) {
-            let cookie = format!(
-                "{SERVE_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/",
-                session.key
-            );
-            let _ = write_response(
-                &mut stream,
-                303,
-                "See Other",
-                &[
-                    ("Location", "/"),
-                    ("Set-Cookie", &cookie),
-                    ("Cache-Control", "no-store"),
-                ],
-                b"",
-            );
-            return;
-        }
-    }
-    let keyed = request
-        .presented_key
-        .as_deref()
-        .is_some_and(|presented| constant_time_eq(presented, &session.key));
-    if !keyed {
-        let (kind, body): (&str, &[u8]) = if request.path.starts_with("/api/") {
-            (
-                "application/json",
-                br#"{"ok":false,"error":"missing or wrong session key"}"#,
-            )
-        } else {
-            (
-                "text/plain; charset=utf-8",
-                b"Open the URL that `sgian ctl serve` printed (it carries this run's key).",
-            )
-        };
-        let _ = write_response(
+    // Only the static app shell is public. Never serve a private response
+    // on a route that can be fetched without the session header.
+    let asset = matches!(request.method.as_str(), "GET" | "HEAD")
+        && (matches!(
+            request.path.as_str(),
+            "/" | "/index.html" | "/licenses/xterm.txt"
+        ) || request.path.starts_with("/assets/"));
+    if !asset
+        && !request
+            .presented_key
+            .as_deref()
+            .is_some_and(|key| constant_time_eq(key, &session.key))
+    {
+        let _ = write_json(
             &mut stream,
             401,
-            "Unauthorized",
-            &[("Content-Type", kind), ("Cache-Control", "no-store")],
-            body,
+            &json!({ "ok": false, "error": "missing or wrong session key" }),
         );
         return;
     }
@@ -848,25 +904,22 @@ fn handle_connection(mut stream: std::net::TcpStream, session: &ServeSession) {
                 Ok(FrontendCall::Unsupported(why)) => Err(format!(
                     "{command} is not available in a served view: {why}"
                 )),
-                Ok(FrontendCall::Request(daemon_request)) => {
-                    if !allow_write && is_view_local_write(command) {
+                Ok(FrontendCall::Request(mut daemon_request)) => {
+                    if access != ServeAccess::Manage && is_view_local_write(command) {
                         Ok(json!({ "ok": true }))
-                    } else if !allow_write && request_scope(&daemon_request) != ClientScope::Read {
-                        Err(format!(
-                            "read-only view: {command} needs `sgian ctl serve --allow-write` on the desk machine"
-                        ))
-                    } else if request_scope(&daemon_request) == ClientScope::Admin {
-                        // --allow-write is typing and leases, never configuration
-                        // or shutdown from a served page (S5 of the review).
-                        Err(format!("{command} is not available from a served view"))
+                    } else if !access.permits(&daemon_request) {
+                        if access == ServeAccess::ReadOnly {
+                            Err(format!("read-only view: {command} is unavailable"))
+                        } else {
+                            Err(format!(
+                                "{command} is not available from a served view with this access"
+                            ))
+                        }
                     } else {
-                        if let DaemonRequest::SendAgentMessage { pane_id, .. }
-                        | DaemonRequest::AgentApproval { pane_id, .. }
-                        | DaemonRequest::InterruptAgent { pane_id }
-                        | DaemonRequest::RemoveQueuedAgentMessage { pane_id, .. } =
-                            &daemon_request
-                        {
-                            if let Err(err) = check_served_agent_lease(client, pane_id, holder) {
+                        if let Some((pane_id, lease)) = daemon_request.agent_control() {
+                            if let Err(err) =
+                                check_served_agent_lease(client, lease, pane_id, holder)
+                            {
                                 let _ = write_json(
                                     &mut stream,
                                     200,
@@ -881,6 +934,17 @@ fn handle_connection(mut stream: std::net::TcpStream, session: &ServeSession) {
                             .map(|mut value| {
                                 if command == "get_config" {
                                     redact_served_config(&mut value);
+                                } else if command == "bootstrap_workspace" {
+                                    // A live policy reload can reduce workspace-token authority.
+                                    let current = if access == ServeAccess::ReadOnly {
+                                        access
+                                    } else {
+                                        client
+                                            .request::<Value>(DaemonRequest::Whoami)
+                                            .map(|identity| access.effective(&identity))
+                                            .unwrap_or(ServeAccess::ReadOnly)
+                                    };
+                                    value["served_access"] = json!(current);
                                 }
                                 value
                             })
@@ -997,14 +1061,13 @@ pub(crate) fn control_serve(options: ServeOptions) -> Result<(), String> {
                 .to_string(),
         );
     }
-    let allow_write = options.allow_write;
     let mut handle = start_serve(options)?;
     let port = handle.addr.port();
     let mut stdout = std::io::stdout();
     let _ = writeln!(
         stdout,
-        "serving the Sgian web client ({}). Open this once; it sets this run's session cookie:\n  {}\nfrom another machine, first: ssh -N -L {port}:127.0.0.1:{port} <this-host>  then open the same URL with localhost",
-        if allow_write { "writes allowed" } else { "read-only; add --allow-write to type" },
+        "Serving Sgian ({}). Open this private link again after refreshing.\n  {}\nOn another machine, forward the port with ssh -N -L {port}:127.0.0.1:{port} <this-host> and open the same link.",
+        handle.access.label(),
         handle.url()
     );
     let _ = stdout.flush();
@@ -1012,4 +1075,34 @@ pub(crate) fn control_serve(options: ServeOptions) -> Result<(), String> {
         let _ = thread.join();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn served_view_bounds_workers_before_spawn_and_sets_the_write_timeout() {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+
+        let active = Arc::new(AtomicUsize::new(SERVE_MAX_CONNECTIONS - 1));
+        let slot = admit_connection(&mut stream, &active).unwrap();
+        assert_eq!(active.load(Ordering::Acquire), SERVE_MAX_CONNECTIONS);
+        assert_eq!(stream.write_timeout().unwrap(), Some(SERVE_WRITE_TIMEOUT));
+
+        // Dropping a worker before it starts (e.g. a spawn error) frees capacity.
+        let unstarted = move || drop(slot);
+        assert!(admit_connection(&mut stream, &active).is_none());
+        assert_eq!(active.load(Ordering::Acquire), SERVE_MAX_CONNECTIONS);
+        let mut status = [0; 12];
+        peer.read_exact(&mut status).unwrap();
+        assert_eq!(&status, b"HTTP/1.1 503");
+        drop(unstarted);
+        assert_eq!(active.load(Ordering::Acquire), SERVE_MAX_CONNECTIONS - 1);
+        assert!(admit_connection(&mut stream, &active).is_some());
+    }
 }

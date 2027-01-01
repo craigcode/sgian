@@ -88,9 +88,11 @@ function harness({
   worktrees = [WORKSPACE, FIX],
   overrides = {},
   activePaneId = "pane-b",
+  canManage = true,
+  canInput = true,
   deliver = vi.fn(() => "sent"),
 } = {}) {
-  const state = { review: createReviewState(), activePaneId, panes: PANES };
+  const state = { review: createReviewState(), activePaneId, panes: PANES, canInput, canManage };
   const subscribers = new Set();
   const replies = {
     worktree_list: () => ({ worktrees }),
@@ -387,6 +389,15 @@ describe("ReviewPanel", () => {
     expect(region.textContent).toContain("--- x");
     await user.click(screen.getByRole("button", { name: /new name\.txt/ }));
     expect(screen.getByRole("heading", { name: "old name.txt → new name.txt" })).toBeTruthy();
+  });
+
+  it("keeps the diff and checkpoint comparison available to viewers without write actions", async () => {
+    const { user, calls } = await openPanel({ canManage: false, canInput: false });
+    expect(screen.getByRole("region", { name: "Changes to src/a.js" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Restore checkpoint|Save one now|New worktree|Commit/ })).toBeNull();
+    await user.click(screen.getByTitle("Show what changed since this checkpoint"));
+    expect(calls("git_diff").at(-1).fromCheckpoint).toBe("1");
+    expect(calls("checkpoint_restore")).toEqual([]);
   });
 
   it("draws a long file in full only when asked, one file at a time", async () => {

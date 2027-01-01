@@ -113,7 +113,7 @@ function initialState() {
     paneStates: new Map([[pane.id, "live"]]),
     agentStates: new Map(),
     // Keyboard leases (docs/design/keyboard-lease-and-ledger.md): pane_id →
-    // { holder, sinceMs } for HELD panes only. `holder` is this client's own
+    // { holder, sinceMs, why, generation? } for HELD panes only. `holder` is this client's own
     // label (from the backend) so the badge can say "you".
     leases: new Map(),
     holder: null,
@@ -145,6 +145,12 @@ function initialState() {
     terminalResizeSyncs: new Map(),
     terminalViews: new Map(),
     terminalEngineAvailable: null,
+    servedAccess: null,
+    get canManage() { return !this.servedAccess || this.servedAccess === "manage"; },
+    get canInput() { return this.canManage || this.servedAccess === "input"; },
+    get accessLabel() {
+      return { read_only: "Read-only", input: "Input and leases", manage: "Management" }[this.servedAccess];
+    },
     chats: new Map(),
     chatViews: new Map(),
     chatDrafts: new Map(),
@@ -181,6 +187,7 @@ function initialState() {
     localWorkspace: null,
     savedMachines: [],
     activeMachine: null,
+    activeDestinationId: null,
     credentialFromEnv: false,
     switchingTarget: null,
     targetError: null,
@@ -230,8 +237,12 @@ export function createAppController({
   nativeListen,
   nativeClose,
   landing = "panes",
+  served = false,
+  loadTerminal,
 } = {}) {
   const state = initialState();
+  if (served) state.servedAccess = "read_only";
+  let loadingTerminal = false;
   const fallbackPanes = new Map();
   const subscribers = new Set();
   const unlisteners = [];
@@ -461,6 +472,13 @@ export function createAppController({
     return typeof error?.message === "string" && error.message.endsWith(" timed out");
   }
 
+  // The bridge supplies the authenticated holder. Pin each action to the
+  // observed lease when the daemon exposes its generation.
+  function agentTarget(paneId) {
+    const generation = leaseFor(paneId)?.generation;
+    return generation == null ? { paneId } : { paneId, generation };
+  }
+
   function sendAgentMessage(paneId, rawText) {
     const text = String(rawText || "").trim();
     if (!paneId || !text || !paneIsAgent(paneId)) return;
@@ -475,7 +493,7 @@ export function createAppController({
     notify();
     invokeWithTimeout(
       "send_agent_message",
-      { paneId, text, messageId },
+      { ...agentTarget(paneId), text, messageId },
       SEND_AGENT_MESSAGE_TIMEOUT_MS,
     ).catch((error) => {
       if (!state.panes.has(paneId) || !paneIsAgent(paneId)) return;
@@ -500,7 +518,7 @@ export function createAppController({
   /** Take one waiting prompt off a pane's queue. */
   function removeQueuedPrompt(paneId, id) {
     if (!paneId || !id || !paneIsAgent(paneId)) return;
-    invokeWithTimeout("remove_queued_agent_message", { paneId, id }).catch((error) => {
+    invokeWithTimeout("remove_queued_agent_message", { ...agentTarget(paneId), id }).catch((error) => {
       if (!state.panes.has(paneId) || !paneIsAgent(paneId)) return;
       applyAgentEvent(getOrCreateChat(paneId), {
         kind: "error",
@@ -512,7 +530,7 @@ export function createAppController({
 
   function interruptAgent(paneId) {
     if (!paneId) return;
-    invokeWithTimeout("interrupt_agent", { paneId }).catch((error) => {
+    invokeWithTimeout("interrupt_agent", agentTarget(paneId)).catch((error) => {
       if (!state.panes.has(paneId) || !paneIsAgent(paneId)) return;
       applyAgentEvent(getOrCreateChat(paneId), {
         kind: "error",
@@ -524,7 +542,7 @@ export function createAppController({
 
   function sendAgentApproval(paneId, requestId, allow, message) {
     if (!paneId || !requestId) return;
-    invokeWithTimeout("agent_approval", { paneId, requestId, allow, message })
+    invokeWithTimeout("agent_approval", { ...agentTarget(paneId), requestId, allow, message })
       .then(() => {
         if (!state.panes.has(paneId) || !paneIsAgent(paneId)) return;
         clearAgentPermission(getOrCreateChat(paneId), requestId);
@@ -541,6 +559,7 @@ export function createAppController({
   }
 
   async function persistWorkspaceLayout() {
+    if (!state.canManage) return;
     if (!bridgeInvoke || !state.layout) return;
     try {
       await invokeWithTimeout("update_workspace_layout", { layout: state.layout });
@@ -572,6 +591,7 @@ export function createAppController({
   }
 
   async function syncActivePane(paneId) {
+    if (!state.canManage) return;
     if (!paneId || !bridgeInvoke) return;
     if (activeSync.inFlight) {
       activeSync.pending = paneId;
@@ -595,6 +615,17 @@ export function createAppController({
     const snapshotIds = new Set(snapshotPanes.map((pane) => pane.id));
     const addedPaneIds = [];
     let changed = false;
+    if (served) {
+      const access = ["input", "manage"].includes(snapshot.served_access)
+        ? snapshot.served_access : "read_only";
+      changed = state.servedAccess !== access;
+      state.servedAccess = access;
+      if (changed) {
+        for (const view of state.terminalViews.values()) {
+          view.terminal.options.disableStdin = !state.canInput;
+        }
+      }
+    }
 
     for (const pane of snapshotPanes) {
       const existing = state.panes.get(pane.id);
@@ -779,6 +810,7 @@ export function createAppController({
   }
 
   async function ensurePaneTerminal(paneId) {
+    if (!state.canManage) return;
     if (!paneId || !bridgeInvoke) return;
     try {
       await invokeWithTimeout("ensure_pane_terminal", { paneId });
@@ -797,9 +829,9 @@ export function createAppController({
     // xterm is required for shell rendering, but it is not required for the
     // native bridge, workspace snapshot, or agent chat. Keep booting when the
     // asset is unavailable so agent panes and diagnostics remain usable.
-    const terminalAvailable = terminals.available();
+    const terminalAvailable = loadTerminal && landing === "overview" ? null : terminals.available();
     state.terminalEngineAvailable = terminalAvailable;
-    if (!terminalAvailable) setBootStatus("terminal engine unavailable");
+    if (terminalAvailable === false) setBootStatus("terminal engine unavailable");
     try {
       await wireBackendEvents();
     } catch (error) {
@@ -824,7 +856,7 @@ export function createAppController({
       terminals.setText(pane.id, text);
     }
     state.ready = "true";
-    state.bootStatus = terminalAvailable
+    state.bootStatus = terminalAvailable !== false
       ? bridgeInvoke
         ? "native"
         : "browser"
@@ -919,6 +951,7 @@ export function createAppController({
       }
       if (!state.switchingTarget) {
         state.activeMachine = normalized.activeMachine;
+        state.activeDestinationId = normalized.activeDestinationId;
       }
       state.credentialFromEnv = normalized.credentialFromEnv;
       state.savedMachines = normalized.machines;
@@ -1025,9 +1058,9 @@ export function createAppController({
     void refreshWorkspaceTargets();
   }
 
-  async function connectMachine(name) {
+  async function connectMachine(name, destinationId) {
     const trimmed = String(name || "").trim();
-    if (!trimmed) return false;
+    if (!trimmed || !destinationId) return false;
     targetSwitchSeq += 1;
     const seq = targetSwitchSeq;
     state.switchingTarget = trimmed;
@@ -1037,14 +1070,16 @@ export function createAppController({
     try {
       const snapshot = await invokeWithTimeout(
         "connect_machine",
-        { name: trimmed },
+        { name: trimmed, destinationId },
         CONNECT_MACHINE_TIMEOUT_MS,
       );
       if (stopped || seq !== targetSwitchSeq) return false;
+      state.activeDestinationId = destinationId;
       await applySwitchedSnapshot(snapshot, trimmed);
       return true;
     } catch (error) {
       if (stopped || seq !== targetSwitchSeq) return false;
+      state.activeDestinationId = destinationId;
       applySwitchedError(error, trimmed);
       return false;
     }
@@ -1065,10 +1100,12 @@ export function createAppController({
         BOOTSTRAP_TIMEOUT_MS,
       );
       if (stopped || seq !== targetSwitchSeq) return false;
+      state.activeDestinationId = null;
       await applySwitchedSnapshot(snapshot, null);
       return true;
     } catch (error) {
       if (stopped || seq !== targetSwitchSeq) return false;
+      state.activeDestinationId = null;
       applySwitchedError(error, null);
       return false;
     }
@@ -1076,26 +1113,32 @@ export function createAppController({
 
   async function retryTarget() {
     if (state.activeMachine) {
-      return connectMachine(state.activeMachine);
+      const selected = state.savedMachines.find((machine) => machine.name === state.activeMachine);
+      return connectMachine(state.activeMachine, state.activeDestinationId ?? selected?.destination_id);
     }
     return connectLocalWorkspace();
   }
 
-  async function saveMachineClientToken(name, rawToken) {
+  async function saveMachineClientToken(name, destinationId, rawToken) {
     const trimmedName = String(name || "").trim();
-    if (!trimmedName) return false;
+    if (!trimmedName || !destinationId) return false;
     const trimmedToken = typeof rawToken === "string" ? rawToken.trim() : "";
     try {
       await invokeWithTimeout("set_machine_client_token", {
         name: trimmedName,
+        destinationId,
         token: trimmedToken || null,
       });
       state.machineTokenStatus = trimmedToken
         ? `Saved credential for ${trimmedName}.`
         : `Cleared credential for ${trimmedName}.`;
       await refreshWorkspaceTargets();
-      if (state.activeMachine === trimmedName) {
-        await connectMachine(trimmedName);
+      if (
+        state.activeMachine === trimmedName &&
+        (!state.activeDestinationId || state.activeDestinationId === destinationId) &&
+        state.savedMachines.some((machine) => machine.destination_id === destinationId)
+      ) {
+        await connectMachine(trimmedName, destinationId);
       } else {
         notify();
       }
@@ -1103,6 +1146,7 @@ export function createAppController({
     } catch (error) {
       state.machineTokenStatus = `Failed to update credential: ${formatError(error)}`;
       notify();
+      void refreshWorkspaceTargets();
       return false;
     }
   }
@@ -1581,6 +1625,7 @@ export function createAppController({
   }
 
   async function writeToPane(paneId, data) {
+    if (!state.canInput) return;
     if (!paneId || !data) return;
     if (paneIsEnded(state, paneId)) {
       setBootStatus("session ended");
@@ -1630,12 +1675,32 @@ export function createAppController({
     void refreshWorkspaceTargets();
   }
 
-  function closeOverview() {
+  async function loadPendingTerminal() {
+    if (loadingTerminal || state.terminalEngineAvailable !== null || !loadTerminal) return;
+    loadingTerminal = true;
+    try {
+      await loadTerminal();
+    } catch (error) {
+      console.error("[sgian] failed to initialize xterm", error);
+    }
+    if (stopped) return;
+    state.terminalEngineAvailable = terminals.available();
+    if (!state.terminalEngineAvailable) setBootStatus("terminal engine unavailable");
+    notify();
+    // Avoid taking focus back if the visitor navigated while assets loaded.
+    const focused = document.activeElement;
+    if (focused === document.body || focused?.matches(".pane[data-active=true]")) {
+      queueMicrotask(focusActiveSurface);
+    }
+  }
+
+  function closeOverview(focusSelected = false) {
     const restore = state.overviewFocusRestore;
     state.overviewFocusRestore = null;
     state.overviewOpen = false;
     notify();
-    if (restore?.isConnected) restore.focus();
+    void loadPendingTerminal();
+    if (focusSelected !== true && restore?.isConnected && restore !== document.body) restore.focus();
     else queueMicrotask(focusActiveSurface);
   }
 
@@ -2021,6 +2086,8 @@ export function createAppController({
     ) {
       return;
     }
+    if (!state.canManage && ["split", "close", "rename", "new-agent"].includes(action.type)) return;
+    if (!state.canInput && ["lease-take", "lease-release", "paste"].includes(action.type)) return;
     if (action.type === "copy" && !activeHasSelection(state)) return;
     event.preventDefault();
     event.stopPropagation();
@@ -2082,8 +2149,9 @@ export function createAppController({
     }
     const chatView = state.chatViews.get(state.activePaneId);
     if (chatView?.root?.isConnected) {
-      if (!chatView.root.contains(document.activeElement) && !chatView.textarea?.disabled) {
-        chatView.textarea?.focus({ preventScroll: true });
+      if (!chatView.root.contains(document.activeElement)) {
+        const target = chatView.textarea && !chatView.textarea.disabled ? chatView.textarea : chatView.root;
+        target.focus({ preventScroll: true });
       }
       return;
     }

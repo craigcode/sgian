@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE,
-    ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL,
@@ -98,6 +98,96 @@ fn current_user_sid_string() -> Option<String> {
         let s = String::from_utf16_lossy(std::slice::from_raw_parts(sid_str, len));
         LocalFree(sid_str as *mut core::ffi::c_void);
         Some(s)
+    }
+}
+
+/// Refuse to write a secret when a custom data directory broadly shares
+/// newly created files through its inherited ACL.
+pub(super) fn check_new_token_file(file: &std::fs::File) -> Result<(), String> {
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("failed to inspect new token file: {error}"))?;
+    check_token_file(file, &meta)
+}
+
+/// Check the handle opened with FILE_FLAG_OPEN_REPARSE_POINT. SYSTEM and
+/// Administrators are the privileged principals normally inherited from a
+/// user profile. Refuse grants to any other account and unknown ACE types.
+pub(super) fn check_token_file(
+    file: &std::fs::File,
+    meta: &std::fs::Metadata,
+) -> Result<(), String> {
+    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        EqualSid, GetAce, IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
+        OWNER_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileType, FILE_ATTRIBUTE_REPARSE_POINT, FILE_TYPE_DISK,
+    };
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
+    {
+        return Err("token file must be a regular file without reparse points".into());
+    }
+    let sid = current_user_sid_string().ok_or("cannot determine token file owner")?;
+    let mut owner = null_mut();
+    let mut acl = null_mut();
+    let mut descriptor = null_mut();
+    let mut user = null_mut();
+    // SAFETY: the descriptor owns owner/acl and all ACE pointers until the
+    // matching LocalFree. GetAce returns an ACE from the validated system ACL.
+    unsafe {
+        if ConvertStringSidToSidW(wide(&sid).as_ptr(), &mut user) == 0 {
+            return Err("cannot determine token file owner".into());
+        }
+        let private = GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut descriptor,
+        ) == 0
+            && !owner.is_null()
+            && EqualSid(user, owner) != 0
+            && !acl.is_null()
+            && (0..u32::from((*acl).AceCount)).all(|index| {
+                let mut raw = null_mut();
+                if GetAce(acl, index, &mut raw) == 0 || raw.is_null() {
+                    return false;
+                }
+                let header = &*raw.cast::<ACE_HEADER>();
+                // ACCESS_DENIED_ACE_TYPE and inherit-only entries grant nothing here.
+                if header.AceType == 1 || u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
+                    return true;
+                }
+                if header.AceType != 0
+                    || usize::from(header.AceSize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+                {
+                    return false;
+                }
+                let trustee =
+                    std::ptr::addr_of_mut!((*raw.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast();
+                EqualSid(user, trustee) != 0
+                    || IsWellKnownSid(trustee, WinLocalSystemSid) != 0
+                    || IsWellKnownSid(trustee, WinBuiltinAdministratorsSid) != 0
+            });
+        LocalFree(user);
+        free_security_descriptor(descriptor);
+        if private {
+            Ok(())
+        } else {
+            Err("token file must be private to the current user".into())
+        }
     }
 }
 
@@ -301,6 +391,22 @@ fn win_wait_ms(ms: u64) -> u32 {
     }
 }
 
+/// Only a confirmed cancellation can be retried without losing read bytes
+/// or duplicating a write that raced the deadline.
+fn drained_transfer_result(
+    result: io::Result<usize>,
+    wait_error: Option<io::Error>,
+) -> io::Result<usize> {
+    match result {
+        Err(error) if error.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) => {
+            Err(wait_error.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::WouldBlock, "named-pipe I/O deadline expired")
+            }))
+        }
+        other => other,
+    }
+}
+
 /// Run one overlapped transfer (`op` = ReadFile/WriteFile) to completion,
 /// bounding the completion wait by `timeout_ms` (`TIMEOUT_NEVER_MS` =
 /// infinite). The direction mutex is held for the WHOLE operation
@@ -356,28 +462,23 @@ fn overlapped_transfer(
                 Ok(done as usize)
             }
         }
-        WAIT_TIMEOUT => {
-            // Deadline expired: cancel, then DRAIN — cancellation is
-            // asynchronous, so the kernel may still touch the OVERLAPPED
-            // after CancelIoEx returns. GetOverlappedResult(bWait = TRUE)
-            // blocks until the canceled op is fully complete, after which
-            // the OVERLAPPED is safe to reuse.
-            // SAFETY: handle/OVERLAPPED valid as above.
-            unsafe {
+        _ => {
+            let wait_error = (wait != WAIT_TIMEOUT).then(io::Error::last_os_error);
+            // CancelIoEx returns before cancellation finishes. On timeout
+            // or failed wait, drain the operation before reusing OVERLAPPED.
+            let mut done: u32 = 0;
+            // SAFETY: handle/OVERLAPPED remain valid under the direction lock.
+            let ok = unsafe {
                 CancelIoEx(handle, overlapped_ptr);
-                let mut done: u32 = 0;
-                GetOverlappedResult(handle, overlapped_ptr, &mut done, 1);
-            }
-            // Match std UnixStream semantics: an expired read/write
-            // deadline reports WouldBlock, which callers were written
-            // against (e.g. the M6 quiet-but-alive liveness check).
-            Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "named-pipe I/O deadline expired",
-            ))
+                GetOverlappedResult(handle, overlapped_ptr, &mut done, 1)
+            };
+            let result = if ok != 0 {
+                Ok(done as usize)
+            } else {
+                Err(io::Error::last_os_error())
+            };
+            drained_transfer_result(result, wait_error)
         }
-        // WAIT_FAILED (or anything unexpected): surface the OS error.
-        _ => Err(io::Error::last_os_error()),
     }
 }
 
@@ -924,6 +1025,32 @@ impl Drop for WindowsNamedPipeListener {
 mod windows_pipe_tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn cancellation_race_preserves_completed_bytes_and_real_io_errors() {
+        assert_eq!(drained_transfer_result(Ok(17), None).unwrap(), 17);
+        assert_eq!(drained_transfer_result(Ok(0), None).unwrap(), 0);
+        let failure = |code: u32| Err(io::Error::from_raw_os_error(code as i32));
+        assert_eq!(
+            drained_transfer_result(failure(ERROR_OPERATION_ABORTED), None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            drained_transfer_result(failure(ERROR_BROKEN_PIPE), None)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_BROKEN_PIPE as i32)
+        );
+        let wait_error = Some(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(
+            drained_transfer_result(failure(ERROR_OPERATION_ABORTED), wait_error)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 
     /// VAL-IPC-037: the Windows pipe name is per-user (SID-scoped), not a
     /// bare path hash. Mirrors `pipe_name_from_path`'s composition exactly so

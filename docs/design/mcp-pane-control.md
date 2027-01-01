@@ -58,9 +58,9 @@ refused for an agent pane, which has none.
 - **Sending needs the keyboard.** `sgian_pane_send` sends only while the
   server holds the pane's lease. The server never forces a take: a keyboard
   someone else holds stays theirs, and a person can take the agent's with
-  `--force` as they can anyone's. For a shell pane the write carries the
-  lease generation it just read, so the daemon refuses it if the keyboard
-  changed hands in between.
+  `--force` as they can anyone's. Writes to shell and agent panes carry the
+  holder and generation the server just read. The daemon checks the lease
+  again at dispatch, including a release and retake by the same holder.
 - **The agent has its own holder.** The lease holder is `mcp:` and the
   client name from `initialize`, reduced to lower-case letters, digits and
   dashes (`mcp:claude-code`), or `mcp:agent` when the client gave none. It
@@ -95,11 +95,6 @@ tool name contains `approve`, `close`, `config`, `interrupt` or `force`.
   credential and the lease, as before. Under `identity: required` give the
   agent's MCP server a credential with only `read` and the daemon refuses
   its writes whatever the key says.
-- For a prompt to an agent pane under the workspace token, the lease check
-  is made by `sgian mcp` before it sends, because `send_agent_message`
-  carries no holder. The daemon enforces it only for a credentialed
-  connection. A keyboard that changes hands between the check and the send
-  is not caught for agent panes.
 - An agent can send to the pane it is running in. The prompt queue's limit
   of eight bounds that; nothing refuses it.
 - Each agent decides for itself whether to ask the person before an MCP

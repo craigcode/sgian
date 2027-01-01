@@ -7,6 +7,45 @@
 use super::*;
 
 #[test]
+fn grant_replay_survives_reopen_and_fails_closed_on_storage_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || GrantStore::new(dir.path(), dir.path());
+    let now = now_millis();
+    let path = dir.path().join(GRANT_REPLAY_FILE);
+    let store = open();
+    fs::create_dir(&path).unwrap();
+    assert!(store.reserve_grant_id("first", now + 60_000, now).is_err());
+    fs::remove_dir(&path).unwrap();
+    store.reserve_grant_id("first", now + 60_000, now).unwrap();
+    store.reserve_grant_id("short", now + 10, now).unwrap();
+    drop(store);
+    #[cfg(unix)]
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let reopened = open();
+    assert!(reopened
+        .reserve_grant_id("first", now + 60_000, now + 20)
+        .unwrap_err()
+        .contains("already been used"));
+    reopened
+        .reserve_grant_id("second", now + 60_000, now + 20)
+        .unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        json!({"first": now + 60_000, "second": now + 60_000})
+    );
+    fs::write(&path, b"{").unwrap();
+    assert!(open()
+        .reserve_grant_id("third", now + 60_000, now)
+        .unwrap_err()
+        .contains("malformed"));
+    assert_eq!(fs::read(&path).unwrap(), b"{");
+}
+
+#[test]
 fn hmac_sha256_matches_rfc_4231_vectors_and_grant_args_parse() {
     // RFC 4231 Test Case 1: 20 bytes of 0x0b, data = "Hi There"
     let key1 = [0x0bu8; 20];
@@ -331,6 +370,16 @@ fn grant_exec_verifies_spawns_verbatim_filters_env_holds_lease_and_ledgers() {
         assert!(gone.unwrap_err().contains("unknown grant terminal"));
     }
 
+    let remaining: LeaseInfo = client
+        .request(DaemonRequest::LeaseStatus {
+            pane_id: pane1.clone(),
+        })
+        .unwrap();
+    assert_eq!(
+        remaining.generation, taken.generation,
+        "grant release must preserve a takeover"
+    );
+
     let panes: PaneList = client
         .request(DaemonRequest::ListPanes)
         .expect("list panes");
@@ -348,6 +397,9 @@ fn grant_exec_verifies_spawns_verbatim_filters_env_holds_lease_and_ledgers() {
     let summary = ledger_verify(&pane_ledger_path).expect("pane ledger chain valid");
     assert!(summary.records >= 5);
     let records = read_ledger_tail(&pane_ledger_path, 0);
+    assert!(records.iter().any(|r| r["type"] == "lease.taken"
+        && r["payload"]["holder"] == "kranz:r-07"
+        && r["payload"]["force"] == false));
     let exec_records: Vec<&Value> = records
         .iter()
         .filter(|r| r["type"] == json!("grant.exec"))
@@ -435,9 +487,42 @@ fn grant_refusals_cover_hmac_expiry_replay_escape_permissions_and_unknown_fields
             timeout_ms: Some(3_000),
         })
         .expect("wait");
+    let pane_id = ok_once["pane_id"].as_str().unwrap().to_owned();
+    let next = make_grant("reuse", &repo_str, now + 60_000);
+    let signature = sign_grant(key, &next);
+    let reused: Value = client
+        .request(DaemonRequest::GrantExec {
+            grant: next,
+            signature,
+            pane: Some(pane_id.clone()),
+        })
+        .unwrap();
+    let lease = || {
+        client
+            .request::<LeaseInfo>(DaemonRequest::LeaseStatus {
+                pane_id: pane_id.clone(),
+            })
+            .unwrap()
+    };
+    let original = lease();
     let _: Value = client
         .request(DaemonRequest::GrantRelease { terminal_id: tid })
         .expect("release");
+
+    assert_eq!(
+        lease().generation,
+        original.generation,
+        "the second handle still owns the lease"
+    );
+    let _: Value = client
+        .request(DaemonRequest::GrantRelease {
+            terminal_id: reused["terminal_id"].as_str().unwrap().to_owned(),
+        })
+        .unwrap();
+    assert!(
+        lease().holder.is_none(),
+        "the final handle returns the lease"
+    );
 
     // 2. Replaying the exact same signed grant is refused.
     let replay_err = client
@@ -448,6 +533,21 @@ fn grant_refusals_cover_hmac_expiry_replay_escape_permissions_and_unknown_fields
         })
         .unwrap_err();
     assert!(replay_err.contains("already been used"), "{replay_err}");
+
+    let too_long = make_grant("long", &repo_str, now + MAX_GRANT_TTL_MS);
+    let mut future = make_grant("future", &repo_str, now + MAX_GRANT_CLOCK_SKEW_MS * 3);
+    future["issued_ms"] = json!(now + MAX_GRANT_CLOCK_SKEW_MS * 2);
+    for (grant, reason) in [(too_long, "lifetime"), (future, "future")] {
+        let signature = sign_grant(key, &grant);
+        let error = client
+            .request::<Value>(DaemonRequest::GrantExec {
+                grant,
+                signature,
+                pane: None,
+            })
+            .unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
 
     // 3. Expired grant is refused.
     let expired = make_grant("g-expired", &repo_str, now.saturating_sub(1));
@@ -593,7 +693,7 @@ fn grant_refusals_cover_hmac_expiry_replay_escape_permissions_and_unknown_fields
     // Every refusal above was durably chained into `ledger/grants.jsonl`.
     let grants_ledger = daemon.data_dir.path().join(LEDGER_DIR).join("grants.jsonl");
     let chain = ledger_verify(&grants_ledger).expect("grants.jsonl hash chain valid");
-    assert_eq!(chain.records, 7, "all 7 refusals recorded");
+    assert_eq!(chain.records, 9, "all 9 refusals recorded");
     let records = read_ledger_tail(&grants_ledger, 0);
     assert!(records.iter().all(|r| r["type"] == json!("grant.refused")));
 
@@ -722,6 +822,15 @@ fn grant_kill_terminates_running_pty_child_and_wakes_concurrent_grant_wait() {
     assert!(released["exit_status"]["signal"]
         .as_str()
         .is_some_and(|s| !s.is_empty()));
+    let remaining: LeaseInfo = client
+        .request(DaemonRequest::LeaseStatus {
+            pane_id: pane_id.clone(),
+        })
+        .unwrap();
+    assert!(
+        remaining.holder.is_none(),
+        "grant release should return the keyboard"
+    );
     let status: PaneStatus = client
         .request(DaemonRequest::PaneStatus { pane_id })
         .expect("pane status after kill+release");

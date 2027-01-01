@@ -166,7 +166,7 @@ follow SemVer once the first public tag exists.
 - A Review panel in the web client (the served page and the Linux app) for
   worktrees, diffs and checkpoints. A read-only served page can view them,
   including untracked files that are not ignored; changing anything needs
-  `--allow-write`.
+  `--allow-management`.
 - Line comments in the Review panel's diff. They are sent together to a
   pane you pick, by default the first agent started in that worktree: a chat
   agent gets one message (or a draft while its turn runs), and a terminal
@@ -203,6 +203,47 @@ See [the design note](docs/design/worktrees-diff-checkpoints.md). The native
 Windows client does not show worktrees, diffs or checkpoints yet.
 
 ### Fixes
+
+- Require TLS on SSM data channels and keep negotiated protection across
+  reconnects. Refuse repeated handshakes and damaged messages. Check the
+  local tunnel peer on supported Unix platforms. A failed write stops the
+  tunnel. Read-only sessions warn when a ledger event cannot be recorded.
+- Skip linked paths on both sides of worktree copies. Save setup approvals
+  atomically, use private temporary files and validate SSH and GitHub hosts.
+  Bound Git and GitHub CLI output and stop timed-out child processes.
+- Windows uses a native SSM capture helper and requires native AWS and SSH
+  commands. Provider batch launchers accept only simple arguments. Standard
+  Codex npm installs can pass structured flags through Node. Preserve pipe
+  transfers that finish during cancellation. On macOS, open pull requests
+  only over HTTP or HTTPS.
+- Remember used execution grants across restarts. Limit grants to 24 hours
+  and return a grant-owned keyboard when its last handle is released.
+  Enforce keyboard ownership on agent controls and reject stale lease
+  generations. Retain up to 256 inactive credentials and verify large
+  remote ledgers in pages.
+- Limit concurrent served connections and time out stalled writes. Create
+  release certificates privately and verify the Windows signing package
+  and plug-in before use.
+- Serialize credential updates and stop live streams on revocation or expiry
+  even if saving fails. Apply identity policy changes to open connections
+  and limit read-only Git requests to workspace targets.
+- Bind saved machine credentials and tunnels to their destination. Re-enter
+  old name-only credentials once after upgrading. Invalid token files stop
+  connection attempts. Background macOS checks use only the selected
+  machine's own credential. Windows vault recovery works while disconnected.
+- Open served views with an in-memory key. Reopen the private link after
+  refreshing. Use `--allow-management` for pane and repository changes.
+  `--allow-write` covers input, agent controls and leases. The overview
+  reflects access, stays reachable on phones and loads before the terminal.
+- Preserve the keyboard holder on failed lease saves. Acknowledge subscriptions
+  before sending live events. Limit bootstrap size and page older agent events.
+- Apply current environment filtering to restored shells. Keep permission
+  mode and transport fixed until agent restart and finish child cleanup
+  before launching another turn.
+- Redact MCP output before clipping it to size. Restart older daemons for
+  the new pane read request. Exclude raw log text from support bundles.
+- Verify the Linux build manifest before staging packages and update
+  `tao` to 0.37.3.
 
 - Interrupting a Codex, Gemini or Antigravity pane that runs one process a
   turn no longer lets the next waiting prompt start while the stopped

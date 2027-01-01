@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn ssh_forward_socket_is_a_single_absolute_path() {
+    assert!(valid_forward_socket("/tmp/sgian/daemon.sock"));
+    for bad in [
+        "relative",
+        "/tmp/../other",
+        "/tmp/end/..",
+        "/tmp/a:b",
+        "/tmp/socket\n",
+        "/tmp/a b",
+    ] {
+        assert!(!valid_forward_socket(bad));
+    }
+}
+
+#[test]
 fn machine_entry_validation_enforces_naming_and_shell_safety() {
     // Reserved and malformed names are rejected.
     for bad_name in ["", "local", "LOCAL", "-flag", ".dot", "a/b", "has space"] {
@@ -134,7 +149,8 @@ fn ctl_machine_add_list_remove_persists_global_config_and_private_token() {
         "global config.json must never store plaintext client tokens"
     );
 
-    let token_path = machine_default_token_path_in(app_dir.path(), "devbox");
+    let entry = load_global_machines_in(app_dir.path()).unwrap().remove(0);
+    let token_path = machine_default_token_path_in(app_dir.path(), &entry);
     assert_eq!(
         read_token(&token_path).expect("read token"),
         Some(fixture_cred.clone())
@@ -156,7 +172,10 @@ fn ctl_machine_add_list_remove_persists_global_config_and_private_token() {
         );
         assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
         fs::remove_file(&token_path).unwrap();
+        // A leftover temporary path must never receive a credential either.
+        std::os::unix::fs::symlink(&outside, token_path.with_extension("token.tmp")).unwrap();
         write_machine_token_in(app_dir.path(), "devbox", &fixture_cred).unwrap();
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
     }
 
     // `machine list` reports token_configured = true without exposing the secret.
@@ -804,6 +823,16 @@ fn machine_token_gui_helper_writes_clears_and_refuses_external_token_file() {
 
     let statuses = list_saved_machine_statuses_in(app_dir).unwrap();
     assert_eq!(statuses.len(), 2);
+    let gpu_id = &statuses
+        .iter()
+        .find(|s| s.name == "gpu")
+        .unwrap()
+        .destination_id;
+    let ext_id = &statuses
+        .iter()
+        .find(|s| s.name == "ext")
+        .unwrap()
+        .destination_id;
     assert!(
         !statuses
             .iter()
@@ -813,7 +842,7 @@ fn machine_token_gui_helper_writes_clears_and_refuses_external_token_file() {
     );
 
     let issued_val = format!("sgc_{}", "c".repeat(64));
-    set_or_clear_machine_token_in(app_dir, "gpu", Some(&issued_val)).unwrap();
+    set_or_clear_machine_token_in(app_dir, "gpu", gpu_id, Some(&issued_val)).unwrap();
     let statuses = list_saved_machine_statuses_in(app_dir).unwrap();
     assert!(
         statuses
@@ -823,7 +852,7 @@ fn machine_token_gui_helper_writes_clears_and_refuses_external_token_file() {
             .token_configured
     );
 
-    set_or_clear_machine_token_in(app_dir, "gpu", Some("   ")).unwrap();
+    set_or_clear_machine_token_in(app_dir, "gpu", gpu_id, Some("   ")).unwrap();
     let statuses = list_saved_machine_statuses_in(app_dir).unwrap();
     assert!(
         !statuses
@@ -833,12 +862,61 @@ fn machine_token_gui_helper_writes_clears_and_refuses_external_token_file() {
             .token_configured
     );
 
-    let ext_err = set_or_clear_machine_token_in(app_dir, "ext", Some(&issued_val)).unwrap_err();
+    let ext_err =
+        set_or_clear_machine_token_in(app_dir, "ext", ext_id, Some(&issued_val)).unwrap_err();
     assert!(ext_err.contains("external token_file"));
 
     let unknown_err =
-        set_or_clear_machine_token_in(app_dir, "missing", Some(&issued_val)).unwrap_err();
+        set_or_clear_machine_token_in(app_dir, "missing", gpu_id, Some(&issued_val)).unwrap_err();
     assert!(unknown_err.contains("unknown machine"));
+}
+
+#[test]
+fn machine_gui_rejects_stale_save_clear_and_connect_after_alias_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path();
+    let add = |host: &str| {
+        let entry = MachineEntry {
+            name: "gpu".into(),
+            transport: "ssh".into(),
+            host: Some(host.into()),
+            port: None,
+            workspace: "/work".into(),
+            target: None,
+            token_file: None,
+        };
+        control_machine_in(
+            app,
+            MachineCommand::Add {
+                entry: entry.clone(),
+                token_stdin: true,
+            },
+            host.as_bytes(),
+            true,
+        )
+        .unwrap();
+        entry
+    };
+    let old = add("old");
+    let displayed = list_saved_machine_statuses_in(app).unwrap().remove(0);
+    assert_eq!(displayed.destination_id, old.destination_id());
+    let new = add("new");
+    let path = machine_default_token_path_in(app, &new);
+    for token in [Some("draft"), None] {
+        let error = set_or_clear_machine_token_in(app, "gpu", &displayed.destination_id, token)
+            .unwrap_err();
+        assert!(error.contains("changed destination"));
+        assert!(read_token(&path).unwrap().as_deref() == Some("new"));
+    }
+    let result = ensure_machine_destination(
+        app,
+        "gpu",
+        Some(&displayed.destination_id),
+        Some("/nonexistent/ssh"),
+        None,
+    );
+    assert!(matches!(result, Err(error) if error.contains("changed destination")));
+    assert!(!machine_runtime_dir_in(app, &new).exists());
 }
 
 #[test]
@@ -1071,4 +1149,185 @@ fn remote_discovery_command_escapes_backslashes_quotes_and_expansions() {
         remote_discovery_command("foo\\\"; id #`$(whoami)\n"),
         r#"sgian ctl --workspace "foo\\\"; id #\`\$(whoami)" --json ipc-endpoint"#
     );
+}
+
+#[test]
+fn client_overrides_fail_closed_for_unusable_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("credential");
+    let resolve = || resolve_client_token_override(None, Some(path.clone().into_os_string()));
+    assert!(resolve_client_token_override(None, None).unwrap().is_none());
+    assert!(resolve_client_token_override(Some("".into()), None).is_err());
+    assert!(resolve().is_err(), "missing");
+    fs::create_dir(&path).unwrap();
+    assert!(resolve().is_err(), "directory");
+    fs::remove_dir(&path).unwrap();
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .private_mode()
+        .open(&path)
+        .unwrap();
+    assert!(resolve().is_err(), "empty");
+    file.write_all(&vec![b'x'; 4099]).unwrap();
+    drop(file);
+    assert!(resolve().is_err(), "too large");
+    fs::write(&path, b"sample\r\n").unwrap();
+    assert_eq!(resolve().unwrap().as_deref(), Some("sample"));
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(resolve().is_err(), "shared file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let other = dir.path().join("other");
+        fs::rename(&path, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(
+            resolve().is_err(),
+            "symlink to an otherwise acceptable credential"
+        );
+    }
+}
+
+#[test]
+fn destination_identity_is_shared_with_native_clients() {
+    let entry = MachineEntry {
+        name: "devbox".into(),
+        transport: "ssh".into(),
+        host: Some("ubuntu@10.0.1.5".into()),
+        port: Some(2222),
+        workspace: "/srv/repo".into(),
+        target: None,
+        token_file: None,
+    };
+    let id = entry.destination_id();
+    assert_eq!(
+        id,
+        "2ad0a95e4a5188b00c65084e9a5b5e2a65314a320179ea32260a3a8371654484"
+    );
+    for changed in [
+        MachineEntry {
+            name: "devbox2".into(),
+            ..entry.clone()
+        },
+        MachineEntry {
+            transport: "ssm".into(),
+            ..entry.clone()
+        },
+        MachineEntry {
+            host: Some("other".into()),
+            ..entry.clone()
+        },
+        MachineEntry {
+            port: None,
+            ..entry.clone()
+        },
+        MachineEntry {
+            workspace: "/srv/other".into(),
+            ..entry.clone()
+        },
+        MachineEntry {
+            target: Some("test".into()),
+            ..entry.clone()
+        },
+    ] {
+        assert_ne!(id, changed.destination_id());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn retargeting_a_machine_never_reuses_old_tunnel_or_credential() {
+    use std::os::unix::net::UnixListener;
+    // Two local stubs represent live authenticated tunnels. A request to
+    // either one is visible without starting SSH or any external service.
+    fn stub(socket: &Path, expected: &'static str) -> (UnixListener, thread::JoinHandle<()>) {
+        ensure_private_dir(socket.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(socket).unwrap();
+        let worker = listener.try_clone().unwrap();
+        worker.set_nonblocking(true).unwrap();
+        let handle = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                if let Ok((stream, _)) = worker.accept() {
+                    break stream;
+                }
+                assert!(Instant::now() < deadline, "expected a local tunnel probe");
+                thread::sleep(Duration::from_millis(5));
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let hello: Value = serde_json::from_str(&line).unwrap();
+            assert!(
+                hello["client_token"].as_str() == Some(expected),
+                "credential crossed destinations"
+            );
+            stream.write_all(b"{\"ok\":true,\"result\":{}}\n").unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains("ping"));
+            stream
+                .write_all(b"{\"ok\":true,\"result\":{\"ok\":true}}\n")
+                .unwrap();
+        });
+        (listener, handle)
+    }
+    for live in [true, false] {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let app = dir.path();
+        let old = MachineEntry {
+            name: "dev".into(),
+            transport: "ssh".into(),
+            host: Some("first".into()),
+            port: None,
+            workspace: "/srv/one".into(),
+            target: None,
+            token_file: None,
+        };
+        let new = MachineEntry {
+            host: Some("second".into()),
+            workspace: "/srv/two".into(),
+            ..old.clone()
+        };
+        let add = |entry: &MachineEntry, token: &str| {
+            control_machine_in(
+                app,
+                MachineCommand::Add {
+                    entry: entry.clone(),
+                    token_stdin: !token.is_empty(),
+                },
+                token.as_bytes(),
+                true,
+            )
+        };
+        add(&old, "first").unwrap();
+        let old_path = machine_runtime_dir_in(app, &old).join(SOCKET_FILE);
+        let (first, worker) = stub(&old_path, "first");
+        let attach = || ensure_machine_client_with_ssh_in(app, "dev", Some("/nonexistent/ssh"));
+        let (old_client, _) = attach().unwrap();
+        worker.join().unwrap();
+        if !live {
+            fs::remove_file(&old_path).unwrap();
+        }
+        assert!(add(&new, "").is_err());
+        assert_eq!(load_global_machines_in(app).unwrap(), vec![old.clone()]);
+        add(&new, "second").unwrap();
+        assert!(!old_path.exists());
+        assert!(!machine_default_token_path_in(app, &old).exists());
+        let new_path = machine_runtime_dir_in(app, &new).join(SOCKET_FILE);
+        assert_ne!(old_path, new_path);
+        let (_second, worker) = stub(&new_path, "second");
+        assert!(old_client.machine_reconnect.unwrap().reconnect().is_err());
+        let (_, endpoint) = attach().unwrap();
+        assert_eq!(Path::new(&endpoint.endpoint), new_path);
+        worker.join().unwrap();
+        assert!(
+            matches!(first.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
 }

@@ -84,6 +84,50 @@ fn approvals_are_kept_per_repository_and_a_damaged_file_grants_nothing() {
     assert!(Approvals::load(dir.path()).is_err());
 }
 
+#[test]
+fn concurrent_worktree_approvals_and_staging_use_independent_private_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let script = SetupScript {
+        hash: crate::git::sha256_hex(b"local"),
+        content: "local".into(),
+    };
+    let old_temp = Approvals::path(data).with_extension("json.tmp");
+    fs::write(&old_temp, "untouched").unwrap();
+    let staged = worktree_setup::stage(data, &script).unwrap();
+    let old_stage = staged.with_extension("sh.tmp");
+    fs::write(&old_stage, "untouched").unwrap();
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for i in 0..8 {
+            let (start, script) = (&start, &script);
+            scope.spawn(move || {
+                start.wait();
+                assert!(Approvals::approve_in(data, "repo", &format!("h{i}")).unwrap());
+                worktree_setup::stage(data, script).unwrap();
+            });
+        }
+    });
+    let saved = Approvals::load(data).unwrap();
+    for i in 0..8 {
+        assert!(saved.is_approved("repo", &format!("h{i}")));
+    }
+    assert!(!Approvals::approve_in(data, "repo", "h0").unwrap());
+    assert_eq!(fs::read_to_string(old_temp).unwrap(), "untouched");
+    assert_eq!(fs::read_to_string(old_stage).unwrap(), "untouched");
+    assert_eq!(fs::read_to_string(&staged).unwrap(), script.content);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for file in [staged, Approvals::path(data)] {
+            assert_eq!(
+                fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+}
+
 /// The runner runs the staged copy, says how it went, then becomes the
 /// person's shell; a path is an argument, never part of the program.
 #[cfg(unix)]
@@ -258,6 +302,7 @@ fn daemon_runs_an_approved_setup_script_in_a_pane_and_asks_again_when_it_changes
     let kinds = |key: &str| -> Vec<String> {
         let ledger: Value = client
             .request(DaemonRequest::PaneLedger {
+                page: None,
                 pane_id: key.to_string(),
                 limit: 0,
                 verify: true,

@@ -1,11 +1,10 @@
 use super::*;
 
 pub(crate) const MACHINES_DIR: &str = "machines";
-pub(crate) const TUNNEL_LOCK_FILE: &str = "tunnel.lock";
 pub(crate) const TUNNEL_PID_FILE: &str = "tunnel.pid";
 pub(crate) const TUNNEL_LOG_FILE: &str = "tunnel.log";
 #[cfg(windows)]
-pub(crate) const TUNNEL_PORT_FILE: &str = "tunnel.port";
+mod windows_tunnel;
 pub(crate) const GLOBAL_CONFIG_LOCK_FILE: &str = "config.lock";
 pub(crate) const MAX_MACHINES: usize = 64;
 const TUNNEL_LOCK_WAIT: Duration = Duration::from_secs(15);
@@ -101,6 +100,31 @@ fn has_shell_metachar(value: &str) -> bool {
 }
 
 impl MachineEntry {
+    /// Shared with the two native clients. Names are mutable aliases, so a
+    /// credential, socket or port file must never be looked up by name alone.
+    pub(crate) fn destination_id(&self) -> String {
+        let port = self.port.map(|p| p.to_string()).unwrap_or_default();
+        let fields = [
+            self.name.as_str(),
+            &self.transport,
+            self.host.as_deref().unwrap_or_default(),
+            &port,
+            &self.workspace,
+            self.target.as_deref().unwrap_or_default(),
+        ];
+        git::sha256_hex(fields.join("\0").as_bytes())
+    }
+
+    fn check_destination(&self, expected: &str) -> Result<(), String> {
+        if expected != self.destination_id() {
+            return Err(format!(
+                "machine '{}' changed destination; select it again",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
         let name = validate_machine_name(&self.name)?;
         match self.transport.as_str() {
@@ -218,7 +242,7 @@ pub(crate) fn validate_machines(entries: &[MachineEntry]) -> Result<(), String> 
 }
 
 /// Root directory holding the user's global `config.json`, `machines/` token
-/// files, and `runtime/machines/` SSH tunnel sockets. Honors
+/// files, and per-destination `runtime/m-*/` tunnel state. Honors
 /// `SGIAN_MACHINES_HOME` so CLI and GUI integration tests remain hermetic and
 /// never touch the developer's real `~/Library/Application Support/Sgian`.
 pub(crate) fn machines_support_dir() -> PathBuf {
@@ -231,12 +255,38 @@ pub(crate) fn machines_support_dir() -> PathBuf {
     app_support_dir()
 }
 
-pub(crate) fn machine_default_token_path_in(app_dir: &Path, name: &str) -> PathBuf {
-    app_dir.join(MACHINES_DIR).join(format!("{name}.token"))
+pub(crate) fn machine_default_token_path_in(app_dir: &Path, entry: &MachineEntry) -> PathBuf {
+    app_dir
+        .join(MACHINES_DIR)
+        .join(format!("{}.token", entry.destination_id()))
 }
 
-pub(crate) fn machine_runtime_dir_in(app_dir: &Path, name: &str) -> PathBuf {
-    app_dir.join(RUNTIME_DIR).join(MACHINES_DIR).join(name)
+pub(crate) fn machine_runtime_dir_in(app_dir: &Path, entry: &MachineEntry) -> PathBuf {
+    // Keep the forwarded socket short enough for Darwin's sockaddr_un.
+    app_dir
+        .join(RUNTIME_DIR)
+        .join(format!("m-{}", &entry.destination_id()[..24]))
+}
+
+// The lock is stable across destination changes, outside the directory
+// removed on retirement. Take it before loading any saved credential.
+fn lock_machine(app_dir: &Path, name: &str) -> Result<File, String> {
+    let name = validate_machine_name(name)?;
+    acquire_advisory_lock_bounded(
+        &app_dir.join(MACHINES_DIR).join(format!("{name}.lock")),
+        TUNNEL_LOCK_WAIT,
+    )
+}
+
+fn saved_machine(app_dir: &Path, name: &str) -> Result<MachineEntry, String> {
+    load_global_machines_in(app_dir)?
+        .into_iter()
+        .find(|m| m.name == name)
+        .ok_or_else(|| {
+            format!(
+                "unknown machine '{name}' (run `sgian ctl machine list` to inspect saved machines)"
+            )
+        })
 }
 
 pub(crate) fn load_global_machines_in(app_dir: &Path) -> Result<Vec<MachineEntry>, String> {
@@ -279,16 +329,16 @@ fn acquire_advisory_lock_bounded(lock_path: &Path, wait: Duration) -> Result<Fil
     }
 }
 
-pub(crate) fn save_global_machines_in(
-    app_dir: &Path,
-    machines: Vec<MachineEntry>,
-) -> Result<(), String> {
-    validate_machines(&machines)?;
-    ensure_private_dir(app_dir)?;
-    let _lock = acquire_advisory_lock_bounded(
+fn lock_global_machines(app_dir: &Path) -> Result<File, String> {
+    acquire_advisory_lock_bounded(
         &app_dir.join(GLOBAL_CONFIG_LOCK_FILE),
         Duration::from_secs(5),
-    )?;
+    )
+}
+
+// Caller holds the global lock across read, modification and replacement.
+fn save_global_machines_in(app_dir: &Path, machines: Vec<MachineEntry>) -> Result<(), String> {
+    validate_machines(&machines)?;
     let config_path = app_dir.join(CONFIG_FILE);
     let mut config = read_config_file(&config_path)?.unwrap_or_default();
     config.machines = machines;
@@ -299,12 +349,21 @@ pub(crate) fn save_global_machines_in(
     write_file_atomic(&temp_path, &config_path, &encoded, true)
 }
 
+#[cfg(test)]
 pub(crate) fn write_machine_token_in(
     app_dir: &Path,
     name: &str,
     raw_token: &str,
 ) -> Result<PathBuf, String> {
-    let name = validate_machine_name(name)?;
+    let _lock = lock_machine(app_dir, name)?;
+    write_destination_token(app_dir, &saved_machine(app_dir, name)?, raw_token)
+}
+
+fn write_destination_token(
+    app_dir: &Path,
+    entry: &MachineEntry,
+    raw_token: &str,
+) -> Result<PathBuf, String> {
     let token = raw_token.trim();
     if token.is_empty() {
         return Err("machine client token must be non-empty".to_string());
@@ -314,7 +373,7 @@ pub(crate) fn write_machine_token_in(
     }
     let dir = app_dir.join(MACHINES_DIR);
     ensure_private_dir(&dir)?;
-    let final_path = machine_default_token_path_in(app_dir, &name);
+    let final_path = machine_default_token_path_in(app_dir, entry);
     if let Ok(meta) = fs::symlink_metadata(&final_path) {
         if meta.file_type().is_symlink() {
             return Err(format!(
@@ -323,11 +382,20 @@ pub(crate) fn write_machine_token_in(
             ));
         }
     }
-    let temp_path = final_path.with_extension("token.tmp");
-    let mut payload = token.as_bytes().to_vec();
-    payload.push(b'\n');
-    write_file_atomic(&temp_path, &final_path, &payload, true)?;
-    set_private_file_permissions(&final_path)?;
+    // A leftover predictable .tmp file could itself be a link or have broad
+    // permissions. Create a fresh private file and check it before any write.
+    let mut temp = tempfile::NamedTempFile::new_in(&dir)
+        .map_err(|error| format!("failed to create machine token: {error}"))?;
+    #[cfg(windows)]
+    windows_transport::check_new_token_file(temp.as_file())?;
+    writeln!(temp, "{token}")
+        .and_then(|_| temp.as_file().sync_all())
+        .map_err(|error| format!("failed to write machine token: {error}"))?;
+    temp.persist(&final_path)
+        .map_err(|error| format!("failed to replace machine token: {error}"))?;
+    if let Ok(directory) = File::open(&dir) {
+        let _ = directory.sync_all();
+    }
     Ok(final_path)
 }
 
@@ -335,8 +403,8 @@ pub(crate) fn resolve_machine_client_token_in(
     app_dir: &Path,
     entry: &MachineEntry,
 ) -> Result<(Option<String>, PathBuf), String> {
-    let default_path = machine_default_token_path_in(app_dir, &entry.name);
-    if let Some(env_token) = client_token_from_env() {
+    let default_path = machine_default_token_path_in(app_dir, entry);
+    if let Some(env_token) = client_token_from_env()? {
         let env_path = std::env::var_os("SGIAN_CLIENT_TOKEN_FILE")
             .map(PathBuf::from)
             .unwrap_or(default_path);
@@ -382,7 +450,20 @@ pub(crate) fn extract_first_json_object(raw: &str) -> Option<&str> {
     (end >= start).then_some(&raw[start..=end])
 }
 
+/// OpenSSH parses -L as a colon-delimited specification, even when it is
+/// passed as one argv element. A remote socket must remain one absolute path.
+pub(crate) fn valid_forward_socket(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.contains(':')
+        && !path.split('/').any(|part| part == "..")
+        && !path.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 fn discover_remote_forward_target(entry: &MachineEntry, ssh_bin: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    if !windows_native_cli(ssh_bin) {
+        return Err("machine discovery requires a native SSH executable on Windows".into());
+    }
     let host = entry
         .host
         .as_deref()
@@ -436,15 +517,11 @@ fn discover_remote_forward_target(entry: &MachineEntry, ssh_bin: &str) -> Result
     }
     match discovery.transport.as_str() {
         "unix_socket" => {
-            let remote_sock = discovery.endpoint.trim();
-            if !remote_sock.starts_with('/')
-                || remote_sock
-                    .chars()
-                    .any(|c| c.is_whitespace() || c.is_control())
-            {
+            let remote_sock = &discovery.endpoint;
+            if !valid_forward_socket(remote_sock) {
                 return Err(format!(
-                    "remote machine '{}' reported an invalid unix socket path: {}",
-                    entry.name, discovery.endpoint
+                    "remote machine '{}' reported an invalid unix socket path",
+                    entry.name
                 ));
             }
             Ok(remote_sock.to_string())
@@ -469,15 +546,17 @@ fn discover_remote_forward_target(entry: &MachineEntry, ssh_bin: &str) -> Result
 pub(crate) struct MachineReconnectSpec {
     pub(crate) app_dir: PathBuf,
     pub(crate) machine_name: String,
+    pub(crate) destination_id: String,
     pub(crate) ssh_bin_override: Option<String>,
     pub(crate) aws_bin_override: Option<String>,
 }
 
 impl MachineReconnectSpec {
     pub(crate) fn reconnect(&self) -> Result<DaemonClient, String> {
-        let (client, _) = ensure_machine_client_with_bins_in(
+        let (client, _) = ensure_machine_destination(
             &self.app_dir,
             &self.machine_name,
+            Some(&self.destination_id),
             self.ssh_bin_override.as_deref(),
             self.aws_bin_override.as_deref(),
         )?;
@@ -488,6 +567,7 @@ impl MachineReconnectSpec {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedMachineStatus {
     pub name: String,
+    pub destination_id: String,
     pub transport: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -506,6 +586,7 @@ pub struct SavedMachineStatus {
 pub struct WorkspaceTargetsSnapshot {
     pub local_workspace: String,
     pub active_machine: Option<String>,
+    pub active_destination_id: Option<String>,
     pub credential_from_env: bool,
     pub machines: Vec<SavedMachineStatus>,
 }
@@ -521,14 +602,15 @@ pub(crate) fn list_saved_machine_statuses_in(
                 .token_file
                 .as_deref()
                 .map(PathBuf::from)
-                .unwrap_or_else(|| machine_default_token_path_in(app_dir, &entry.name));
+                .unwrap_or_else(|| machine_default_token_path_in(app_dir, &entry));
             let token_configured = read_token(&token_path).ok().flatten().is_some();
-            let runtime_dir = machine_runtime_dir_in(app_dir, &entry.name);
+            let runtime_dir = machine_runtime_dir_in(app_dir, &entry);
             #[cfg(unix)]
             let tunnel_present = runtime_dir.join(SOCKET_FILE).exists();
             #[cfg(windows)]
-            let tunnel_present = runtime_dir.join(TUNNEL_PORT_FILE).exists();
+            let tunnel_present = windows_tunnel::live_port(&runtime_dir).is_some();
             SavedMachineStatus {
+                destination_id: entry.destination_id(),
                 name: entry.name,
                 transport: entry.transport,
                 host: entry.host,
@@ -546,14 +628,15 @@ pub(crate) fn list_saved_machine_statuses_in(
 pub(crate) fn set_or_clear_machine_token_in(
     app_dir: &Path,
     machine_name: &str,
+    destination_id: &str,
     token: Option<&str>,
 ) -> Result<(), String> {
     let name = validate_machine_name(machine_name)?;
-    let machines = load_global_machines_in(app_dir)?;
-    let entry = machines
-        .into_iter()
-        .find(|m| m.name == name)
-        .ok_or_else(|| format!("unknown machine '{name}'"))?;
+    let _lock = lock_machine(app_dir, &name)?;
+    let entry = saved_machine(app_dir, &name)?;
+    // The settings dialog may predate an alias replacement. Check what the
+    // user saw while holding the same lock used to replace the destination.
+    entry.check_destination(destination_id)?;
     if entry.token_file.is_some() {
         return Err(format!(
             "machine '{name}' uses an external token_file; update that file directly or re-add without --token-file"
@@ -561,9 +644,9 @@ pub(crate) fn set_or_clear_machine_token_in(
     }
     let trimmed = token.map(str::trim).filter(|t| !t.is_empty());
     if let Some(secret) = trimmed {
-        write_machine_token_in(app_dir, &name, secret).map(|_| ())
+        write_destination_token(app_dir, &entry, secret).map(|_| ())
     } else {
-        let path = machine_default_token_path_in(app_dir, &name);
+        let path = machine_default_token_path_in(app_dir, &entry);
         if let Ok(meta) = fs::symlink_metadata(&path) {
             if meta.is_dir() && !meta.file_type().is_symlink() {
                 return Err(format!(
@@ -655,12 +738,26 @@ enum SpawnedTunnelChild {
 }
 
 impl SpawnedTunnelChild {
-    fn pid(&self) -> Option<u32> {
-        match self {
-            Self::Process(c) => Some(c.id()),
+    fn record(
+        &self,
+        runtime_dir: &Path,
+        _addr: Option<std::net::SocketAddr>,
+    ) -> Result<(), String> {
+        let child = match self {
+            Self::Process(c) => c,
             #[cfg(test)]
-            Self::InProcessThread(_) => None,
-        }
+            Self::InProcessThread(_) => return Ok(()),
+        };
+        #[cfg(unix)]
+        let record = format!("{}\n", child.id()).into_bytes();
+        #[cfg(windows)]
+        let record = windows_tunnel::encode(
+            child,
+            _addr.expect("Windows tunnel requires loopback").port(),
+        )
+        .map_err(|e| format!("failed to identify the tunnel process: {e}"))?;
+        let path = runtime_dir.join(TUNNEL_PID_FILE);
+        write_file_atomic(&path.with_extension("pid.tmp"), &path, &record, false)
     }
 
     fn try_wait(&mut self) -> Result<Option<String>, String> {
@@ -712,26 +809,42 @@ pub(crate) fn ensure_machine_client_with_bins_in(
     ssh_bin_override: Option<&str>,
     aws_bin_override: Option<&str>,
 ) -> Result<(DaemonClient, NativeIpcEndpoint), String> {
-    let name = validate_machine_name(machine_name)?;
-    let machines = load_global_machines_in(app_dir)?;
-    let entry = machines
-        .into_iter()
-        .find(|m| m.name == name)
-        .ok_or_else(|| {
-            format!(
-                "unknown machine '{name}' (run `sgian ctl machine list` to inspect saved machines)"
-            )
-        })?;
+    ensure_machine_destination(
+        app_dir,
+        machine_name,
+        None,
+        ssh_bin_override,
+        aws_bin_override,
+    )
+}
 
+pub(crate) fn ensure_machine_destination(
+    app_dir: &Path,
+    machine_name: &str,
+    expected: Option<&str>,
+    ssh_bin_override: Option<&str>,
+    aws_bin_override: Option<&str>,
+) -> Result<(DaemonClient, NativeIpcEndpoint), String> {
+    let name = validate_machine_name(machine_name)?;
+    let _lock = lock_machine(app_dir, &name)?;
+    let entry = saved_machine(app_dir, &name)?;
+    if let Some(expected) = expected {
+        entry.check_destination(expected)?;
+    }
+    if let Ok(expected) = std::env::var("SGIAN_MACHINE_DESTINATION") {
+        entry.check_destination(&expected)?;
+    }
     let (client_token, token_path) = resolve_machine_client_token_in(app_dir, &entry)?;
-    let runtime_dir = machine_runtime_dir_in(app_dir, &name);
+    if client_token.is_none() {
+        return Err(format!("machine '{name}' needs a credential for this destination (use `sgian ctl identity issue` on the remote and save with --token-stdin or --token-file)"));
+    }
+    let runtime_dir = machine_runtime_dir_in(app_dir, &entry);
     ensure_private_dir(&runtime_dir)?;
-    let _lock =
-        acquire_advisory_lock_bounded(&runtime_dir.join(TUNNEL_LOCK_FILE), TUNNEL_LOCK_WAIT)?;
 
     let reconnect_spec = MachineReconnectSpec {
         app_dir: app_dir.to_path_buf(),
         machine_name: name.clone(),
+        destination_id: entry.destination_id(),
         ssh_bin_override: ssh_bin_override.map(str::to_string),
         aws_bin_override: aws_bin_override.map(str::to_string),
     };
@@ -758,25 +871,21 @@ pub(crate) fn ensure_machine_client_with_bins_in(
     }
 
     #[cfg(windows)]
-    if let Ok(port_text) = fs::read_to_string(runtime_dir.join(TUNNEL_PORT_FILE)) {
-        if let Ok(port) = port_text.trim().parse::<u16>() {
-            if port > 0 {
-                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-                let (candidate, endpoint) = build_machine_client_and_endpoint(
-                    &entry,
-                    &runtime_dir,
-                    local_sock.clone(),
-                    Some(addr),
-                    client_token.clone(),
-                    token_path.clone(),
-                    reconnect_spec.clone(),
-                );
-                match probe_machine_client(&candidate, &name) {
-                    TunnelProbe::Ready => return Ok((candidate, endpoint)),
-                    TunnelProbe::AuthFailed(err) => return Err(err),
-                    TunnelProbe::NotReady(_) => {}
-                }
-            }
+    if let Some(port) = windows_tunnel::live_port(&runtime_dir) {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let (candidate, endpoint) = build_machine_client_and_endpoint(
+            &entry,
+            &runtime_dir,
+            local_sock.clone(),
+            Some(addr),
+            client_token.clone(),
+            token_path.clone(),
+            reconnect_spec.clone(),
+        );
+        match probe_machine_client(&candidate, &name) {
+            TunnelProbe::Ready => return Ok((candidate, endpoint)),
+            TunnelProbe::AuthFailed(err) => return Err(err),
+            TunnelProbe::NotReady(_) => {}
         }
     }
 
@@ -790,7 +899,8 @@ pub(crate) fn ensure_machine_client_with_bins_in(
 
     #[cfg(windows)]
     let (local_bind, tcp_endpoint): (String, Option<std::net::SocketAddr>) = {
-        let _ = fs::write(runtime_dir.join("tunnel.stop"), b"1");
+        windows_tunnel::stop(&runtime_dir, entry.transport == "ssm")
+            .map_err(|e| format!("failed to stop previous tunnel: {e}"))?;
         let reservation = std::net::TcpListener::bind(("127.0.0.1", 0))
             .map_err(|error| format!("failed to allocate local tunnel port: {error}"))?;
         let local_port = reservation
@@ -798,14 +908,6 @@ pub(crate) fn ensure_machine_client_with_bins_in(
             .map_err(|error| format!("failed to read local tunnel port: {error}"))?
             .port();
         drop(reservation);
-        let port_path = runtime_dir.join(TUNNEL_PORT_FILE);
-        let temp_path = port_path.with_extension("port.tmp");
-        write_file_atomic(
-            &temp_path,
-            &port_path,
-            format!("{local_port}\n").as_bytes(),
-            false,
-        )?;
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], local_port));
         (addr.to_string(), Some(addr))
     };
@@ -942,14 +1044,9 @@ pub(crate) fn ensure_machine_client_with_bins_in(
         SpawnedTunnelChild::Process(proc)
     };
 
-    if let Some(pid) = child.pid() {
-        let pid_path = runtime_dir.join(TUNNEL_PID_FILE);
-        let _ = write_file_atomic(
-            &pid_path.with_extension("pid.tmp"),
-            &pid_path,
-            format!("{pid}\n").as_bytes(),
-            false,
-        );
+    if let Err(error) = child.record(&runtime_dir, tcp_endpoint) {
+        child.kill_and_wait();
+        return Err(error);
     }
 
     let (candidate, endpoint) = build_machine_client_and_endpoint(
@@ -1070,10 +1167,10 @@ fn terminate_previous_tunnel(runtime_dir: &Path, expected_sock: &Path) {
     let _ = fs::remove_file(&pid_path);
 }
 
-fn cleanup_machine_state_in(app_dir: &Path, name: &str) {
-    let token_path = machine_default_token_path_in(app_dir, name);
+fn cleanup_machine_state_in(app_dir: &Path, entry: &MachineEntry) -> Result<(), String> {
+    let token_path = machine_default_token_path_in(app_dir, entry);
     let _ = fs::remove_file(&token_path);
-    let runtime_dir = machine_runtime_dir_in(app_dir, name);
+    let runtime_dir = machine_runtime_dir_in(app_dir, entry);
     #[cfg(unix)]
     {
         let sock = runtime_dir.join(SOCKET_FILE);
@@ -1081,7 +1178,12 @@ fn cleanup_machine_state_in(app_dir: &Path, name: &str) {
         terminate_previous_tunnel(&runtime_dir, &sock);
         let _ = remove_stale_socket(&sock);
     }
+    #[cfg(windows)]
+    windows_tunnel::stop(&runtime_dir, entry.transport == "ssm").map_err(|error| {
+        format!("machine configuration saved but the old tunnel could not be stopped: {error}")
+    })?;
     let _ = fs::remove_dir_all(&runtime_dir);
+    Ok(())
 }
 
 // ----- `sgian ctl machine ...` CLI parsing & execution -----
@@ -1236,14 +1338,12 @@ pub(crate) fn control_machine_in<R: Read>(
                         .token_file
                         .as_deref()
                         .map(|p| Path::new(p).exists())
-                        .unwrap_or_else(|| {
-                            machine_default_token_path_in(app_dir, &entry.name).exists()
-                        });
-                    let runtime_dir = machine_runtime_dir_in(app_dir, &entry.name);
+                        .unwrap_or_else(|| machine_default_token_path_in(app_dir, entry).exists());
+                    let runtime_dir = machine_runtime_dir_in(app_dir, entry);
                     #[cfg(unix)]
                     let tunnel_present = runtime_dir.join(SOCKET_FILE).exists();
                     #[cfg(windows)]
-                    let tunnel_present = runtime_dir.join(TUNNEL_PORT_FILE).exists();
+                    let tunnel_present = windows_tunnel::live_port(&runtime_dir).is_some();
                     json!({
                         "name": entry.name,
                         "transport": entry.transport,
@@ -1261,39 +1361,56 @@ pub(crate) fn control_machine_in<R: Read>(
             Ok(Value::Array(rows))
         }
         MachineCommand::Add { entry, token_stdin } => {
+            entry.validate()?;
+            let mut buf = String::new();
             if token_stdin {
-                let mut buf = String::new();
                 stdin
-                    .take(4096)
+                    .take(4099)
                     .read_to_string(&mut buf)
                     .map_err(|error| format!("failed to read token from stdin: {error}"))?;
-                let first_line = buf.lines().next().unwrap_or("").trim();
-                if first_line.is_empty() {
+                if buf.lines().next().unwrap_or("").trim().is_empty() {
                     return Err("--token-stdin received an empty token on stdin".to_string());
                 }
-                write_machine_token_in(app_dir, &entry.name, first_line)?;
             }
+            let _tunnel = lock_machine(app_dir, &entry.name)?;
+            let _global = lock_global_machines(app_dir)?;
             let mut machines = load_global_machines_in(app_dir)?;
+            let previous = machines.iter().find(|m| m.name == entry.name).cloned();
+            let retired = previous.filter(|old| old.destination_id() != entry.destination_id());
+            if retired.is_some() && !token_stdin && entry.token_file.is_none() {
+                return Err(
+                    "changing a machine destination requires --token-stdin or --token-file".into(),
+                );
+            }
             if let Some(existing) = machines.iter_mut().find(|m| m.name == entry.name) {
                 *existing = entry.clone();
             } else {
                 machines.push(entry.clone());
             }
+            validate_machines(&machines)?;
+            if token_stdin {
+                write_destination_token(app_dir, &entry, buf.lines().next().unwrap_or(""))?;
+            }
             save_global_machines_in(app_dir, machines)?;
+            if let Some(old) = retired {
+                cleanup_machine_state_in(app_dir, &old)?;
+            }
             Ok(json!({
                 "ok": true,
                 "machine": entry,
             }))
         }
         MachineCommand::Remove { name } => {
+            let _tunnel = lock_machine(app_dir, &name)?;
+            let _global = lock_global_machines(app_dir)?;
             let mut machines = load_global_machines_in(app_dir)?;
-            let before = machines.len();
-            machines.retain(|m| m.name != name);
-            if machines.len() == before {
-                return Err(format!("unknown machine '{name}'"));
-            }
+            let index = machines
+                .iter()
+                .position(|m| m.name == name)
+                .ok_or_else(|| format!("unknown machine '{name}'"))?;
+            let removed = machines.remove(index);
             save_global_machines_in(app_dir, machines)?;
-            cleanup_machine_state_in(app_dir, &name);
+            cleanup_machine_state_in(app_dir, &removed)?;
             Ok(json!({
                 "ok": true,
                 "removed": name,

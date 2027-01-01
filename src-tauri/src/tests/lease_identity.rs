@@ -193,6 +193,97 @@ fn ledger_chain_appends_verifies_and_detects_tampering() {
 }
 
 #[test]
+fn ledger_tail_counts_valid_records_and_preserves_order_with_a_torn_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger");
+    fs::write(&path, "1\n2\ninvalid\n3\n{").unwrap();
+    assert_eq!(read_ledger_tail(&path, 2), vec![json!(2), json!(3)]);
+    assert_eq!(
+        read_ledger_tail(&path, 0),
+        vec![json!(1), json!(2), json!(3)]
+    );
+}
+
+#[test]
+fn ledger_paged_verification_pins_the_snapshot_and_checks_every_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        dir.path().into(),
+        dir.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    let pane = "pane-1";
+    let ledger_dir = server.ledger.lock().unwrap().dir.clone();
+    let path = ledger_path(&ledger_dir, pane);
+    let mut heads = HashMap::new();
+    let payload = json!({"data": "x".repeat(LEDGER_PAGE_BYTES / 2)});
+    for _ in 0..32 {
+        ledger_append(
+            &ledger_dir,
+            &mut heads,
+            pane,
+            "session.started",
+            payload.clone(),
+            false,
+        )
+        .unwrap();
+    }
+    assert!(fs::metadata(&path).unwrap().len() > MAX_FRAME_BYTES);
+    let expected = heads.get(pane).unwrap().clone();
+    let mut count = 0;
+    let fetch = |cursor| server.handle_pane_ledger(pane, 0, true, Some(cursor));
+    let summary = verify_remote_ledger(pane, |cursor| {
+        let page = fetch(cursor)?;
+        assert!((serde_json::to_vec(&page).unwrap().len() as u64) < MAX_FRAME_BYTES);
+        if count == 0 {
+            ledger_append(
+                &ledger_dir,
+                &mut heads,
+                pane,
+                "session.terminated",
+                json!({}),
+                false,
+            )
+            .unwrap();
+        }
+        count += 1;
+        Ok(page)
+    })
+    .unwrap();
+    assert!(count > 1);
+    assert_eq!((summary.records, summary.head), expected);
+    assert!(server
+        .handle_pane_ledger(pane, 0, true, None)
+        .unwrap_err()
+        .contains("paged verification"));
+}
+
+#[test]
+fn ledger_remote_verification_rejects_broken_or_incomplete_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut heads = HashMap::new();
+    let pane = "pane-1";
+    let mut record =
+        || ledger_append(dir.path(), &mut heads, pane, "test", json!({}), false).unwrap();
+    let first = record();
+    let second = record();
+    let start = json!({"pane_id": pane, "ok":true, "records":2, "head":second.h,
+                       "items":[first], "next":{"offset":10,"end":20}});
+    let mut tampered = json!({"pane_id":pane,"items":[second]});
+    tampered["items"][0]["payload"] = json!({"changed":true});
+    for (end, expected) in [
+        (tampered, "hash mismatch"),
+        (json!({"pane_id":pane,"items":[]}), "disagrees"),
+        (json!({"pane_id":pane}), "missing ledger items"),
+    ] {
+        let mut pages = [start.clone(), end].into_iter();
+        let error = verify_remote_ledger(pane, |_| Ok(pages.next().unwrap())).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
 fn ledger_hash_depends_on_version_prefix_and_prev() {
     let body = r#"{"a":1}"#;
     let genesis = ledger_hash("", body);
@@ -628,6 +719,7 @@ fn format_watch_event_lines_and_json() {
     let lease = DaemonEvent::LeaseState {
         pane_id: "pane-1".to_string(),
         transition: LeaseTransition::Taken,
+        generation: Some(7),
         holder: Some("alice".to_string()),
         since_ms: Some(1),
         note: None,
@@ -1299,6 +1391,169 @@ fn client_credentials_gate_writes_and_attribute_leases_over_ipc() {
     daemon.shutdown();
 }
 
+#[test]
+fn credential_concurrent_changes_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        dir.path().into(),
+        dir.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    // A leftover fixed temp file must not be shared with the writer.
+    let old_temp = server.clients_path.with_extension("json.tmp");
+    fs::write(&old_temp, b"unrelated").unwrap();
+    let issue = || server.handle_identity_issue("viewer", &[], None).unwrap();
+    let doomed = issue();
+    let retained = issue();
+    let barrier = std::sync::Barrier::new(3);
+    let added = thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            server
+                .handle_identity_revoke(doomed["id"].as_str().unwrap())
+                .unwrap();
+        });
+        scope.spawn(|| {
+            barrier.wait();
+            server
+                .identity_for_client_token(retained["token"].as_str().unwrap())
+                .unwrap();
+        });
+        barrier.wait();
+        issue()
+    });
+    assert_eq!(fs::read(old_temp).unwrap(), b"unrelated");
+    drop(server);
+    let reopened = DaemonServer::with_config(
+        dir.path().into(),
+        dir.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    assert!(reopened
+        .identity_for_client_token(doomed["token"].as_str().unwrap())
+        .is_none());
+    let clients = reopened.handle_identity_list().unwrap();
+    assert_eq!(clients.as_array().unwrap().len(), 3);
+    assert!(clients[1]["last_seen_ms"].as_u64().unwrap() > 0);
+    assert_eq!(clients[2]["id"], added["id"]);
+}
+
+#[test]
+fn credential_store_failure_stops_streams_and_retries_revocation() {
+    for expire in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = DaemonServer::with_config(
+            dir.path().into(),
+            dir.path().join("data"),
+            Config::default(),
+        )
+        .unwrap();
+        let issued = server.handle_identity_issue("viewer", &[], None).unwrap();
+        let id = issued["id"].as_str().unwrap();
+        let (mut client, stream) = test_transport_pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        server
+            .register_subscription(stream, frame::WIRE_VERSION, Some(id), false)
+            .map_err(|e| e.0)
+            .unwrap();
+        let saved_path = server.clients_path.clone();
+        server.clients_path = dir.path().join("missing").join(CLIENTS_FILE);
+        if expire {
+            server.clients.lock().unwrap().clients[0].expires_at_ms = Some(0);
+            server.expire_credentials();
+        } else {
+            let error = server.handle_identity_revoke(id).unwrap_err();
+            assert!(error.contains("in memory only"));
+        }
+        assert!(!server.credential_is_active(id));
+        assert_eq!(server.router.subscriber_count(), 0);
+        assert_eq!(client.read(&mut [0]).expect("stream closed"), 0);
+        server.expire_credentials();
+        assert!(server.clients.lock().unwrap().pending_save);
+        assert!(load_clients_file(&saved_path).clients[0]
+            .revoked_at_ms
+            .is_none());
+        server.clients_path = saved_path;
+        server.expire_credentials();
+        assert!(!server.clients.lock().unwrap().pending_save);
+        assert!(load_clients_file(&server.clients_path).clients[0]
+            .revoked_at_ms
+            .is_some());
+    }
+}
+
+#[test]
+fn subscription_ack_precedes_concurrent_output_and_errors_omit_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        dir.path().into(),
+        dir.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    for version in [1, frame::WIRE_VERSION] {
+        let (client, stream) = test_transport_pair().unwrap();
+        let mut conn = DaemonConnection {
+            reader: BufReader::new(client),
+            wire_version: version,
+            advertises_framed: version >= frame::WIRE_VERSION,
+            advertises_subscribe_ack: true,
+        };
+        conn.set_read_timeout(Some(Duration::from_secs(2)));
+        let sub_id = thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while server.router.subscriber_count() == 0 {
+                    assert!(Instant::now() < deadline);
+                    thread::yield_now();
+                }
+                server.router.broadcast(&DaemonEvent::PtyOutput {
+                    pane_id: "other-pane".into(),
+                    data: "private synthetic output".into(),
+                });
+            });
+            server
+                .register_subscription(stream, version, None, true)
+                .map_err(|e| e.0)
+                .unwrap()
+        });
+        conn.await_subscribe_ack().expect("ack before live events");
+        let error = conn
+            .await_subscribe_ack()
+            .expect_err("second event is output");
+        assert!(error.contains("pty_output"));
+        assert!(!error.contains("other-pane"));
+        assert!(!error.contains("private synthetic output"));
+        server.router.remove_subscriber(sub_id);
+    }
+}
+
+#[test]
+fn credential_policy_reload_changes_authority_on_existing_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        dir.path().into(),
+        dir.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    let root = ClientIdentity::root(IdentityPolicy::Open);
+    let request = |request| server.handle_as(request, None, &root);
+    let write = || request(DaemonRequest::SetSyncInput { enabled: true });
+    write().unwrap();
+    server.config.write().unwrap().identity = Some("required".into());
+    assert!(write().unwrap_err().contains("'write' scope required"));
+    let me = request(DaemonRequest::Whoami).unwrap();
+    assert_eq!(me["identity_policy"], "required");
+    assert_eq!(me["scopes"], json!(["read", "admin"]));
+    server.config.write().unwrap().identity = Some("open".into());
+    write().unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn revoked_credential_cannot_subscribe_and_live_stream_ends() {
@@ -1373,7 +1628,7 @@ fn revoked_credential_cannot_register_a_subscription_after_authorization() {
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("timeout");
     let (error, stream) = server
-        .register_subscription(stream, frame::WIRE_VERSION, Some(id))
+        .register_subscription(stream, frame::WIRE_VERSION, Some(id), true)
         .expect_err("revoked credential must not become a router subscriber");
     assert_eq!(error, "client credential revoked");
     assert_eq!(server.router.subscriber_count(), 0);
@@ -1381,6 +1636,102 @@ fn revoked_credential_cannot_register_a_subscription_after_authorization() {
     let mut byte = [0];
     assert_eq!(client.read(&mut byte).expect("EOF, not timeout"), 0);
     assert_eq!(server.router.subscriber_count(), 0);
+}
+
+#[test]
+fn inactive_credentials_are_bounded_without_evicting_live_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        dir.path().into(),
+        dir.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    let active = server.handle_identity_issue("active", &[], None).unwrap();
+    {
+        let mut clients = server.clients.lock().unwrap();
+        let mut inactive = clients.clients[0].clone();
+        inactive.token_hash.clear();
+        inactive.expires_at_ms = Some(1);
+        for i in 0..MAX_INACTIVE_CLIENTS + 2 {
+            inactive.id = format!("inactive-{i}");
+            inactive.revoked_at_ms = (i % 2 == 0).then_some(1);
+            clients.clients.push(inactive.clone());
+        }
+    }
+    let next = server.handle_identity_issue("next", &[], None).unwrap();
+    let saved = load_clients_file(&server.clients_path);
+    assert_eq!(saved.clients.len(), MAX_INACTIVE_CLIENTS + 2);
+    assert_eq!(saved.clients[1].id, "inactive-2");
+    assert_eq!(
+        saved
+            .clients
+            .iter()
+            .filter(|c| c.is_active(now_millis()))
+            .count(),
+        2
+    );
+    assert!(server
+        .identity_for_client_token(active["token"].as_str().unwrap())
+        .is_some());
+    server
+        .handle_identity_revoke(next["id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        load_clients_file(&server.clients_path).clients.len(),
+        MAX_INACTIVE_CLIENTS + 1
+    );
+}
+
+#[test]
+fn agent_controls_pin_ownership_and_reject_stale_or_spoofed_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        dir.path().into(),
+        dir.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    let pane = "pane-1";
+    let take = |holder, force| server.handle_take_lease(pane, holder, force, Some("testing"), None);
+    let unheld = server
+        .begin_agent_control(pane, &AgentLease::default())
+        .unwrap();
+    assert!(take("alice", false).unwrap_err().contains("in progress"));
+    drop(unheld);
+    let generation = take("alice", false).unwrap()["generation"]
+        .as_u64()
+        .unwrap();
+    let lease = AgentLease {
+        holder: Some("alice".into()),
+        generation: Some(generation),
+    };
+    let command = server.begin_agent_control(pane, &lease).unwrap();
+    let interrupt = server.begin_agent_control(pane, &lease).unwrap();
+    assert!(take("bob", true).unwrap_err().contains("in progress"));
+    drop(command);
+    let release = || server.handle_release_lease(pane, "alice", "done", Some(generation), None);
+    assert!(release().unwrap_err().contains("in progress"));
+    drop(interrupt);
+    release().unwrap();
+    take("alice", false).unwrap();
+    for mut raw in [
+        json!({"command":"send_agent_message","text":"test"}),
+        json!({"command":"agent_approval","request_id":"req","allow":false}),
+        json!({"command":"interrupt_agent"}),
+        json!({"command":"remove_queued_agent_message","id":"id"}),
+    ] {
+        raw["pane_id"] = json!(pane);
+        let invoke = |raw: &Value| {
+            server
+                .handle(serde_json::from_value(raw.clone()).unwrap())
+                .unwrap_err()
+        };
+        assert!(invoke(&raw).contains("held by alice"));
+        raw["holder"] = json!("alice");
+        raw["generation"] = json!(generation);
+        assert!(invoke(&raw).contains("stale lease"));
+    }
 }
 
 #[cfg(unix)]
@@ -1420,10 +1771,22 @@ fn agent_control_honours_the_keyboard_lease_for_credentials() {
         .expect("take");
     assert!(taken.ok, "{taken:?}");
 
+    let spoof = bob_conn
+        .request(&DaemonRequest::InterruptAgent {
+            pane_id: pane_id.clone(),
+            lease: AgentLease {
+                holder: Some("alice".into()),
+                generation: None,
+            },
+        })
+        .unwrap();
+    assert!(spoof.error.unwrap().contains("does not match"));
+
     for (name, request) in [
         (
             "send_agent_message",
             DaemonRequest::SendAgentMessage {
+                lease: AgentLease::default(),
                 pane_id: pane_id.clone(),
                 text: "hi".into(),
                 message_id: None,
@@ -1432,6 +1795,7 @@ fn agent_control_honours_the_keyboard_lease_for_credentials() {
         (
             "agent_approval",
             DaemonRequest::AgentApproval {
+                lease: AgentLease::default(),
                 pane_id: pane_id.clone(),
                 request_id: "r1".into(),
                 allow: false,
@@ -1441,6 +1805,7 @@ fn agent_control_honours_the_keyboard_lease_for_credentials() {
         (
             "interrupt_agent",
             DaemonRequest::InterruptAgent {
+                lease: AgentLease::default(),
                 pane_id: pane_id.clone(),
             },
         ),
@@ -3580,6 +3945,59 @@ fn lease_generation_refuses_stale_commands() {
 }
 
 #[test]
+fn lease_failed_writes_preserve_generation_state_and_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        dir.path().into(),
+        dir.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    let pane = "pane-1";
+    let take = |holder, force| server.handle_take_lease(pane, holder, force, Some("testing"), None);
+    let ledger_dir = server.ledger.lock().unwrap().dir.clone();
+    let ledger = ledger_path(&ledger_dir, pane);
+    let missing = ledger_dir.join("missing");
+    server.ledger.lock().unwrap().dir = missing.clone();
+    assert!(take("alice", false).is_err());
+    assert!(server.lease_info(pane).unwrap().holder.is_none());
+    server.ledger.lock().unwrap().dir = ledger_dir.clone();
+    let original = take("alice", false).unwrap();
+    let generation = original["generation"].as_u64();
+    let release = || server.handle_release_lease(pane, "alice", "done", generation, None);
+    let workspace_before = fs::read(&server.persist_path).unwrap();
+    let ledger_before = fs::read(&ledger).unwrap();
+    let verify = || {
+        let info = server.lease_info(pane).unwrap();
+        assert_eq!(info.holder.as_deref(), Some("alice"));
+        assert_eq!(info.generation, generation);
+        assert_eq!(fs::read(&server.persist_path).unwrap(), workspace_before);
+        assert_eq!(fs::read(&ledger).unwrap(), ledger_before);
+    };
+    server.ledger.lock().unwrap().dir = missing;
+    assert!(take("bob", true).is_err());
+    assert!(release().is_err());
+    verify();
+    server.ledger.lock().unwrap().dir = ledger_dir;
+    server.ledger.lock().unwrap().fail_lease_sync = true;
+    assert!(take("bob", true).unwrap_err().contains("sync failure"));
+    assert!(release().unwrap_err().contains("sync failure"));
+    verify();
+    server.ledger.lock().unwrap().fail_lease_sync = false;
+    // A workspace failure follows the successful ledger sync. Neither
+    // half of a force-take may survive in the ledger on its own.
+    let blocker = server.persist_path.with_extension("json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    assert!(take("bob", true).is_err());
+    assert!(release().is_err());
+    verify();
+    fs::rename(&blocker, dir.path().join("unblocked")).unwrap();
+    release().unwrap();
+    assert!(server.lease_info(pane).unwrap().holder.is_none());
+    assert_eq!(ledger_verify(&ledger).unwrap().records, 2);
+}
+
+#[test]
 fn lease_generations_never_repeat_across_restarts() {
     let data_dir = tempfile::tempdir().expect("data dir");
     let cwd = PathBuf::from("/tmp/sgian-lease-gen");
@@ -3711,6 +4129,23 @@ fn lease_survives_daemon_restart_via_workspace_json() {
 
 #[test]
 fn serve_maps_frontend_commands_and_guards_assets() {
+    let agent_args = json!({"paneId":"p1","holder":"forged","generation":7});
+    assert_eq!(
+        frontend_command("interrupt_agent", &agent_args, "phone").unwrap(),
+        FrontendCall::Request(DaemonRequest::InterruptAgent {
+            pane_id: "p1".into(),
+            lease: AgentLease {
+                holder: Some("phone".into()),
+                generation: Some(7)
+            }
+        })
+    );
+    assert!(frontend_command(
+        "interrupt_agent",
+        &json!({"paneId":"p1","generation":"7"}),
+        "phone"
+    )
+    .is_err());
     let call = frontend_command(
         "write_to_pane",
         &json!({ "paneId": "p1", "data": "ls\n" }),
@@ -3889,7 +4324,6 @@ fn serve_maps_frontend_commands_and_guards_assets() {
             path: "/api/invoke".into(),
             host: Some("localhost:8321".into()),
             content_length: 12,
-            query_key: None,
             presented_key: None,
         }
     );
@@ -3897,8 +4331,7 @@ fn serve_maps_frontend_commands_and_guards_assets() {
         "GET /api/events?key=abc HTTP/1.1\r\nHost: localhost\r\nCookie: a=b; sgian_serve=k1\r\n",
     )
     .expect("parse");
-    assert_eq!(keyed.query_key.as_deref(), Some("abc"));
-    assert_eq!(keyed.presented_key.as_deref(), Some("k1"));
+    assert!(keyed.presented_key.is_none());
     let header = parse_request_head(
         "GET / HTTP/1.1\r\nHost: localhost\r\nX-Sgian-Key: k2\r\nCookie: sgian_serve=k1\r\n",
     )
@@ -3916,7 +4349,7 @@ fn serve_maps_frontend_commands_and_guards_assets() {
         &args(&["--port", "9000", "--allow-write"]),
     )
     .expect("args");
-    assert_eq!((opts.port, opts.allow_write), (9000, true));
+    assert_eq!((opts.port, opts.access), (9000, ServeAccess::Input));
     assert_eq!(
         parse_serve_args(PathBuf::from("/w"), &[])
             .expect("bare")
@@ -3925,6 +4358,100 @@ fn serve_maps_frontend_commands_and_guards_assets() {
     );
     assert!(parse_serve_args(PathBuf::from("/w"), &args(&["--port", "x"])).is_err());
     assert!(parse_serve_args(PathBuf::from("/w"), &args(&["--bogus"])).is_err());
+}
+
+#[test]
+fn serve_access_is_an_explicit_ceiling_for_every_frontend_write() {
+    use ServeAccess::*;
+    let params = json!({
+        "paneId":"pane", "title":"test", "data":"", "text":"hi", "requestId":"id",
+        "message":"message", "id":"1", "note":"done", "name":"tree", "jobId":123
+    });
+    for (required, commands) in [
+        (
+            Some(ReadOnly),
+            &[
+                "bootstrap_workspace",
+                "get_config",
+                "lease_status",
+                "project_notes",
+                "worktree_list",
+                "git_diff",
+                "checkpoint_list",
+                "git_branch_status",
+                "pr_status",
+            ][..],
+        ),
+        (
+            Some(Input),
+            &[
+                "write_to_pane",
+                "take_lease",
+                "release_lease",
+                "send_agent_message",
+                "agent_approval",
+                "interrupt_agent",
+                "remove_queued_agent_message",
+            ][..],
+        ),
+        (
+            Some(Manage),
+            &[
+                "create_pane",
+                "close_pane",
+                "rename_pane",
+                "create_agent_pane",
+                "ensure_pane_terminal",
+                "restart_pane_terminal",
+                "resize_pane_terminal",
+                "set_active_pane",
+                "update_workspace_layout",
+                "worktree_create",
+                "worktree_remove",
+                "checkpoint_create",
+                "checkpoint_restore",
+                "git_commit",
+                "git_push",
+                "pr_create",
+                "pr_check_log",
+            ][..],
+        ),
+        (None, &["write_config"][..]),
+    ] {
+        for command in commands {
+            let FrontendCall::Request(request) =
+                frontend_command(command, &params, "phone").unwrap()
+            else {
+                panic!("expected daemon request for {command}")
+            };
+            assert_eq!(
+                ReadOnly.permits(&request),
+                required == Some(ReadOnly),
+                "{command}"
+            );
+            assert_eq!(
+                Input.permits(&request),
+                matches!(required, Some(ReadOnly | Input)),
+                "{command}"
+            );
+            assert_eq!(Manage.permits(&request), required.is_some(), "{command}");
+        }
+    }
+    for access in [ReadOnly, Input, Manage] {
+        assert_eq!(
+            access.effective(&json!({"scopes":["read","admin"]})),
+            ReadOnly
+        );
+        assert_eq!(
+            access.effective(&json!({"scopes":["read","write"]})),
+            access
+        );
+        assert_eq!(access.effective(&Value::Null), ReadOnly);
+    }
+    let parse = |flags: &[&str]| parse_serve_args(PathBuf::from("/w"), &args(flags));
+    assert_eq!(parse(&[]).unwrap().access, ReadOnly);
+    assert_eq!(parse(&["--allow-management"]).unwrap().access, Manage);
+    assert!(parse(&["--allow-write", "--allow-management"]).is_err());
 }
 
 /// One HTTP exchange over a raw socket: status line, headers, body. For a
@@ -4000,7 +4527,7 @@ fn serve_answers_invokes_streams_events_and_stays_read_only_by_default() {
         .expect("bootstrap");
     let pane_id = initial.panes[0].id.clone();
 
-    let viewer = start_serve_with(daemon.client(), 0, false).expect("serve");
+    let viewer = start_serve_with(daemon.client(), 0, ServeAccess::ReadOnly).expect("serve");
     let key = viewer.key.clone();
     let port = viewer.addr.port();
     let post = |body: &str| {
@@ -4010,54 +4537,39 @@ fn serve_answers_invokes_streams_events_and_stays_read_only_by_default() {
             body
         )
     };
-    // No key: nothing reaches the daemon, page or API.
+    // Only static assets are public.
     let (status, _, body) = http(
         viewer.addr,
         &post(r#"{"command":"bootstrap_workspace","args":{}}"#),
         "",
     );
     assert_eq!(status, 401, "{body}");
-    let (status, _, body) = http(
-        viewer.addr,
-        &format!("GET / HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"),
-        "",
+    assert!(viewer.url().ends_with(&format!("/#key={key}")));
+    for path in ["/".to_string(), format!("/?key={key}")] {
+        let (status, head, _) = http(
+            viewer.addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
+            "",
+        );
+        assert_eq!(status, if assets_present() { 200 } else { 404 });
+        assert!(!head.contains("Set-Cookie:"));
+        assert!(!head.contains(&key));
+    }
+    for path in ["/api/events", "/api/invoke"] {
+        let (status, _, _) = http(viewer.addr,
+            &format!("GET {path}?key={key} HTTP/1.1\r\nHost: localhost:{port}\r\nCookie: sgian_serve={key}\r\n\r\n"), "");
+        assert_eq!(status, 401);
+    }
+    let bootstrap = post(r#"{"command":"bootstrap_workspace","args":{}}"#);
+    let other = start_serve_with(daemon.client(), 0, ServeAccess::Manage).expect("second server");
+    assert_eq!(http_keyed(viewer.addr, &bootstrap, "", &other.key).0, 401);
+    assert_eq!(http_keyed(other.addr, &bootstrap, "", &key).0, 401);
+    let different_host = bootstrap.replace(
+        "Host:",
+        &format!("Origin: http://127.0.0.1:{port}\r\nHost:"),
     );
-    assert_eq!(status, 401);
-    assert!(body.contains("sgian ctl serve"), "{body}");
-    let (status, _, _) = http_keyed(
-        viewer.addr,
-        &post(r#"{"command":"bootstrap_workspace","args":{}}"#),
-        "",
-        "not-the-key",
-    );
-    assert_eq!(status, 401);
-    // The printed URL sets the cookie and redirects; the cookie then works.
-    assert!(viewer.url().ends_with(&format!("/?key={key}")));
-    let (status, head, _) = http(
-        viewer.addr,
-        &format!("GET /?key={key} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"),
-        "",
-    );
-    assert_eq!(status, 303, "{head}");
-    assert!(
-        head.contains(&format!(
-            "Set-Cookie: {SERVE_COOKIE}={key}; HttpOnly; SameSite=Strict; Path=/"
-        )),
-        "{head}"
-    );
-    assert!(head.contains("Location: /"), "{head}");
-    let cookie_body = r#"{"command":"client_holder","args":{}}"#;
-    let (status, _, body) = http(
-        viewer.addr,
-        &format!(
-            "POST /api/invoke HTTP/1.1\r\nHost: localhost:{port}\r\nCookie: other=1; {SERVE_COOKIE}={key}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cookie_body}",
-            cookie_body.len()
-        ),
-        "",
-    );
-    assert_eq!(status, 200, "{body}");
-    let answer: Value = serde_json::from_str(&body).expect("json");
-    assert_eq!(answer["ok"], json!(true), "{body}");
+    assert_eq!(http_keyed(viewer.addr, &different_host, "", &key).0, 403);
+    other.stop();
 
     let (status, _, body) = http_keyed(
         viewer.addr,
@@ -4069,6 +4581,7 @@ fn serve_answers_invokes_streams_events_and_stays_read_only_by_default() {
     let answer: Value = serde_json::from_str(&body).expect("json");
     assert_eq!(answer["ok"], json!(true), "{body}");
     assert_eq!(answer["result"]["panes"][0]["id"], json!(pane_id));
+    assert_eq!(answer["result"]["served_access"], "read_only");
     let (_, _, body) = http_keyed(
         viewer.addr,
         &post(r#"{"command":"client_holder","args":{}}"#),
@@ -4132,7 +4645,7 @@ fn serve_answers_invokes_streams_events_and_stays_read_only_by_default() {
 
     // With writes allowed the same call lands (attributed to the holder),
     // but admin never does.
-    let writer = start_serve_with(daemon.client(), 0, true).expect("serve rw");
+    let writer = start_serve_with(daemon.client(), 0, ServeAccess::Input).expect("serve rw");
     let wkey = writer.key.clone();
     client
         .request::<CommandOk>(DaemonRequest::EnsurePaneTerminal {
@@ -4706,7 +5219,7 @@ fn security_audit_2026_10_18_ipc_and_serve_guards() {
         .contains("must not start with '-'"));
 
     // H-01 & H-04 on `ctl serve`: get_config is redacted and cross-port Origin is 403.
-    let srv = start_serve_with(daemon.client(), 0, true).expect("serve");
+    let srv = start_serve_with(daemon.client(), 0, ServeAccess::Input).expect("serve");
     let port = srv.addr.port();
     let key = srv.key.clone();
     let body = r#"{"command":"get_config","args":{}}"#;
@@ -4727,7 +5240,7 @@ fn security_audit_2026_10_18_ipc_and_serve_guards() {
     let (status, _, _) = http(
         srv.addr,
         &format!(
-            "POST /api/invoke HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:9999\r\nCookie: {SERVE_COOKIE}={key}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /api/invoke HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:9999\r\nX-Sgian-Key: {key}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         ),
         "",

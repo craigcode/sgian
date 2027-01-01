@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -52,6 +55,21 @@ public sealed record SavedMachine
 
     [JsonPropertyName("token_file")]
     public string? TokenFile { get; init; }
+
+    // Shared with Rust MachineEntry::destination_id and macOS SavedMachine.
+    [JsonIgnore]
+    public string DestinationId
+    {
+        get
+        {
+            var fields = string.Join("\0", Name, Transport, Host ?? "",
+                Port?.ToString(CultureInfo.InvariantCulture) ?? "", Workspace, Target ?? "");
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fields))).ToLowerInvariant();
+        }
+    }
+
+    [JsonIgnore]
+    public string CredentialAccount => $"machine:v2:{DestinationId}";
 
     [JsonIgnore]
     public string DisplaySubtitle

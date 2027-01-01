@@ -37,6 +37,7 @@ export function normalizeSavedMachine(entry) {
   if (!name) return null;
   return {
     name,
+    destination_id: typeof entry.destination_id === "string" ? entry.destination_id : null,
     transport: typeof entry.transport === "string" && entry.transport ? entry.transport : "ssh",
     host: typeof entry.host === "string" && entry.host ? entry.host : null,
     port: typeof entry.port === "number" && entry.port > 0 ? entry.port : null,
@@ -53,6 +54,7 @@ export function normalizeWorkspaceTargets(payload) {
     return {
       localWorkspace: null,
       activeMachine: null,
+      activeDestinationId: null,
       credentialFromEnv: false,
       machines: [],
     };
@@ -69,6 +71,8 @@ export function normalizeWorkspaceTargets(payload) {
       typeof payload.active_machine === "string" && payload.active_machine
         ? payload.active_machine
         : null,
+    activeDestinationId:
+      typeof payload.active_destination_id === "string" ? payload.active_destination_id : null,
     credentialFromEnv: payload.credential_from_env === true,
     machines,
   };

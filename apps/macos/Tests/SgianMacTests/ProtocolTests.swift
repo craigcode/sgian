@@ -247,11 +247,22 @@ func daemonRoundTrip() async throws {
     #expect(without.leases.isEmpty)
 }
 
+@Test func nativeAgentControlsUseOwnHolderAndCurrentLeaseGeneration() throws {
+    let lease = try JSONDecoder().decode(LeaseInfo.self, from: Data(#"{"holder":"peer","generation":15}"#.utf8))
+    for action in ["send_agent_message", "agent_approval", "interrupt_agent", "remove_queued_agent_message"] {
+        let request = LeaseInfo.agentRequest(action, paneID: "pane-1", holder: "operator", lease: lease)
+        #expect(request["holder"] == .string("operator"))
+        #expect(request["generation"] == .number(15))
+        let unheld = LeaseInfo.agentRequest(action, paneID: "pane-1", holder: "operator", lease: nil)
+        #expect(unheld["generation"] == nil)
+    }
+}
+
 @Test func leaseStateEventsFoldIntoTheHeldPaneMap() throws {
     var leases: [String: LeaseInfo] = [:]
-    let taken = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"event":"lease_state","pane_id":"pane-1","transition":"taken","holder":"amy","since_ms":7}"#.utf8))
+    let taken = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"event":"lease_state","pane_id":"pane-1","transition":"taken","holder":"amy","since_ms":7,"generation":11}"#.utf8))
     #expect(LeaseInfo.apply(event: taken, to: &leases))
-    #expect(leases["pane-1"] == LeaseInfo(holder: "amy", sinceMs: 7))
+    #expect(leases["pane-1"] == LeaseInfo(holder: "amy", sinceMs: 7, generation: 11))
     let released = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"event":"lease_state","pane_id":"pane-1","transition":"released","holder":null,"note":"done"}"#.utf8))
     #expect(LeaseInfo.apply(event: released, to: &leases))
     #expect(leases.isEmpty)
@@ -526,20 +537,57 @@ func daemonRoundTrip() async throws {
 
     let defaultLocator = WorkspaceLocator(machine: machines[0], appSupportURL: root)
     #expect(defaultLocator.workspaceKey == "machine:devbox")
-    #expect(defaultLocator.socketURL.path == root.appendingPathComponent("runtime/machines/devbox/daemon.sock").path)
-    #expect(defaultLocator.tokenURL.path == root.appendingPathComponent("machines/devbox.token").path)
-
+    let expectedID = "2ad0a95e4a5188b00c65084e9a5b5e2a65314a320179ea32260a3a8371654484"
+    #expect(machines[0].destinationID == expectedID)
+    #expect(defaultLocator.socketURL.path == root.appendingPathComponent("runtime/m-\(expectedID.prefix(24))/daemon.sock").path)
+    #expect(defaultLocator.tokenURL.path == root.appendingPathComponent("machines/\(expectedID).token").path)
+    let moved = SavedMachine(name: "devbox", host: "other", port: 2222, workspace: "/srv/repo")
+    let movedLocator = WorkspaceLocator(machine: moved, appSupportURL: root)
+    #expect(movedLocator.socketURL != defaultLocator.socketURL)
+    #expect(movedLocator.tokenURL != defaultLocator.tokenURL)
+    #expect(moved.credentialAccount != machines[0].credentialAccount)
     let customLocator = WorkspaceLocator(machine: machines[1], appSupportURL: root)
     #expect(customLocator.tokenURL.path == "/custom/winbox.token")
+}
 
-    // CredentialStore.loadMachine falls back to the 0600 token file when no Keychain entry overrides it.
-    let machinesDir = root.appendingPathComponent("machines", isDirectory: true)
-    try FileManager.default.createDirectory(at: machinesDir, withIntermediateDirectories: true)
-    let fallbackTokenURL = defaultLocator.tokenURL
-    try Data("sgc_file_fallback_token\n".utf8).write(to: fallbackTokenURL)
-    let uniqueMachineName = "test-fallback-\(UUID().uuidString)"
-    defer { CredentialStore.saveMachine(nil, for: uniqueMachineName) }
-    #expect(CredentialStore.loadMachine(uniqueMachineName, fallbackTokenURL: fallbackTokenURL) == "sgc_file_fallback_token")
+@Test func backgroundSummariesNeverForwardTheSelectedCredential() throws {
+    let root = FileManager.default.temporaryDirectory
+    let active = WorkspaceLocator(machine: SavedMachine(name: "a", host: "first", workspace: "/one"), appSupportURL: root)
+    let other = WorkspaceLocator(machine: SavedMachine(name: "b", host: "second", workspace: "/two"), appSupportURL: root)
+    let environment = ["SGIAN_CLIENT_TOKEN": "selected"]
+    let selected = try DaemonIPCClient.clientToken(for: active, environment: environment) { _, _ in nil }
+    #expect(selected == "selected")
+    let summary = try DaemonIPCClient.clientToken(for: other, backgroundProbe: true, environment: environment) { machine, _ in
+        machine.name == "b" ? "other" : nil
+    }
+    #expect(summary == "other")
+    let fileEnv = ["SGIAN_CLIENT_TOKEN_FILE": root.appendingPathComponent(UUID().uuidString).path]
+    let skipped = try DaemonIPCClient.clientToken(for: other, backgroundProbe: true, environment: fileEnv) { _, _ in nil }
+    #expect(skipped == nil)
+    #expect(throws: DaemonClientError.self) {
+        _ = try DaemonIPCClient.clientToken(for: active, environment: fileEnv) { _, _ in "fallback" }
+    }
+}
+
+@Test func tokenReadsRequireBoundedPrivateRegularFiles() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let file = root.appendingPathComponent("test.token")
+    let link = root.appendingPathComponent("link")
+    try Data("sample\n".utf8).write(to: file)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    #expect(try CredentialStore.readToken(at: file) == "sample")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+    #expect(throws: DaemonClientError.self) { try CredentialStore.readToken(at: link) }
+    #expect(throws: DaemonClientError.self) { try CredentialStore.readToken(at: root) }
+    try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+    #expect(throws: DaemonClientError.self) { try CredentialStore.readToken(at: file) }
+    for data in [Data(), Data(repeating: 65, count: 4099)] {
+        try data.write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        #expect(throws: DaemonClientError.self) { try CredentialStore.readToken(at: file) }
+    }
 }
 
 @Test func agentStateCarriesAProgramsOwnReport() throws {
@@ -676,4 +724,49 @@ func daemonRoundTrip() async throws {
         leaseSummary: lease.summary(mine: false)
     )
     #expect(label.contains("Keyboard held by the agent claude-code (over MCP): run the test suite"))
+}
+
+@Test func credentialBindingUsesHelloBeforeAgentActions() async throws {
+    let binding = ConnectionIdentity(credentialed: true, identity: .object(["holder": .string("remote")]))
+    let holder = try await binding.resolveHolder { throw DaemonClientError.invalidResponse }
+    let request = LeaseInfo.agentRequest("interrupt_agent", paneID: "pane-1", holder: try #require(holder), lease: nil)
+    #expect(request["holder"] == .string("remote"))
+
+    let local = ConnectionIdentity(credentialed: false, identity: nil)
+    let unbound = try await local.resolveHolder { throw DaemonClientError.invalidResponse }
+    #expect(unbound == nil)
+}
+
+@Test func credentialBindingWaitsForLegacyIdentityAndFailsClosed() async throws {
+    let legacy = ConnectionIdentity(credentialed: true, identity: nil)
+    let holder = try await legacy.resolveHolder {
+        await Task.yield()
+        return .object(["holder": .string("legacy")])
+    }
+    #expect(holder == "legacy")
+    await #expect(throws: DaemonClientError.self) {
+        try await legacy.resolveHolder { throw DaemonClientError.invalidResponse }
+    }
+    for identity in [JSONValue.object([:]), .object(["root": .bool(true)]),
+                     .object(["holder": .string("invalid holder")])] {
+        let invalid = ConnectionIdentity(credentialed: true, identity: identity)
+        await #expect(throws: DaemonClientError.self) {
+            try await invalid.resolveHolder { .object(["holder": .string("substitute")]) }
+        }
+    }
+}
+
+@Test @MainActor func delayedIdentityCannotReplaceCurrentSubscription() async {
+    let root = FileManager.default.temporaryDirectory
+    let old = DaemonIPCClient(locator: WorkspaceLocator(workspaceURL: root))
+    let current = DaemonIPCClient(locator: WorkspaceLocator(workspaceURL: root))
+    let oldGeneration = UUID()
+    let generation = UUID()
+    let delayedIdentity = Task { @MainActor in (old, oldGeneration) }
+    let installed = (client: current, generation: generation)
+    let (replyClient, replyGeneration) = await delayedIdentity.value
+    #expect(!WorkspaceModel.canSubscribe(replyClient, replyGeneration, currentClient: installed.client, currentGeneration: installed.generation))
+    #expect(!WorkspaceModel.canSubscribe(old, generation, currentClient: current, currentGeneration: generation))
+    #expect(!WorkspaceModel.canSubscribe(current, oldGeneration, currentClient: current, currentGeneration: generation))
+    #expect(WorkspaceModel.canSubscribe(current, generation, currentClient: current, currentGeneration: generation))
 }

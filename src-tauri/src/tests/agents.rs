@@ -1329,6 +1329,7 @@ exit 0
 pub(crate) fn assert_queued_while_busy(client: &DaemonClient, pane_id: &str, text: &str) {
     let reply: Value = client
         .request(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane_id.to_string(),
             text: text.to_string(),
@@ -1337,6 +1338,7 @@ pub(crate) fn assert_queued_while_busy(client: &DaemonClient, pane_id: &str, tex
     assert_eq!(reply["queued"], json!(true), "{reply}");
     client
         .request::<CommandOk>(DaemonRequest::RemoveQueuedAgentMessage {
+            lease: AgentLease::default(),
             pane_id: pane_id.to_string(),
             id: reply["queue_id"].as_str().expect("queue id").to_string(),
         })
@@ -1494,6 +1496,7 @@ fn agent_pane_create_send_streams_turn_events() {
     // A user message streams: message_start → deltas → complete → result.
     let ok: CommandOk = client
         .request(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "hello there".to_string(),
@@ -1565,6 +1568,7 @@ fn droid_agent_pane_streams_and_persists_provider_identity() {
     assert_eq!(session["model"], json!("custom:Fireworks-Qwen-0"));
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "review this".to_string(),
@@ -1653,6 +1657,7 @@ fn agent_permission_blocks_until_allow_and_deny() {
     // --- ALLOW path: the CLI blocks until the AgentApproval arrives. ---
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "ask-permission please".to_string(),
@@ -1672,6 +1677,7 @@ fn agent_permission_blocks_until_allow_and_deny() {
 
     client
         .request::<CommandOk>(DaemonRequest::AgentApproval {
+            lease: AgentLease::default(),
             pane_id: pane.id.clone(),
             request_id: "perm-req-1".to_string(),
             allow: true,
@@ -1691,6 +1697,7 @@ fn agent_permission_blocks_until_allow_and_deny() {
     // A stale request id (already answered) is a clean error.
     let stale = client
         .request::<CommandOk>(DaemonRequest::AgentApproval {
+            lease: AgentLease::default(),
             pane_id: pane.id.clone(),
             request_id: "perm-req-1".to_string(),
             allow: true,
@@ -1702,6 +1709,7 @@ fn agent_permission_blocks_until_allow_and_deny() {
     // --- DENY path: the feedback message reaches the CLI. ---
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "ask-permission again".to_string(),
@@ -1710,6 +1718,7 @@ fn agent_permission_blocks_until_allow_and_deny() {
     read_agent_event(&mut reader, &pane.id, "permission_request");
     client
         .request::<CommandOk>(DaemonRequest::AgentApproval {
+            lease: AgentLease::default(),
             pane_id: pane.id.clone(),
             request_id: "perm-req-1".to_string(),
             allow: false,
@@ -1741,6 +1750,7 @@ fn agent_interrupt_ends_turn_and_pane_stays_alive() {
     // A "hang" turn starts streaming but never completes on its own.
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "hang on".to_string(),
@@ -1753,6 +1763,7 @@ fn agent_interrupt_ends_turn_and_pane_stays_alive() {
     // (probe f); the process stays alive.
     client
         .request::<CommandOk>(DaemonRequest::InterruptAgent {
+            lease: AgentLease::default(),
             pane_id: pane.id.clone(),
         })
         .expect("interrupt agent");
@@ -1763,6 +1774,7 @@ fn agent_interrupt_ends_turn_and_pane_stays_alive() {
     // The pane takes a fresh message afterwards (turn flag cleared, CLI alive).
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "hello again".to_string(),
@@ -1789,6 +1801,7 @@ fn agent_process_exit_marks_pane_ended_and_send_respawns() {
     // (normalized) and PaneEnded (the shared ended flow), in that order.
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "die now".to_string(),
@@ -1820,6 +1833,7 @@ fn agent_process_exit_marks_pane_ended_and_send_respawns() {
     // session) instead of erroring like a dead PTY.
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "are you back".to_string(),
@@ -1847,6 +1861,7 @@ fn agent_conversation_replay_and_resume_survive_daemon_restart() {
     read_agent_event(&mut reader, &pane.id, "session");
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "remember this".to_string(),
@@ -1921,6 +1936,7 @@ fn agent_restart_respawns_with_resume() {
     read_agent_event(&mut reader, &pane.id, "session");
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "before restart".to_string(),
@@ -1943,6 +1959,7 @@ fn agent_restart_respawns_with_resume() {
     // appending across the restart — both turns are in the replay).
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "after restart".to_string(),
@@ -1988,11 +2005,13 @@ fn agent_requests_validate_pane_kind_and_payload() {
     // pane-1 is the default SHELL pane; agent requests reject it.
     for request in [
         DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: "pane-1".to_string(),
             text: "hi".to_string(),
         },
         DaemonRequest::InterruptAgent {
+            lease: AgentLease::default(),
             pane_id: "pane-1".to_string(),
         },
     ] {
@@ -2001,6 +2020,7 @@ fn agent_requests_validate_pane_kind_and_payload() {
     }
     let err = server
         .handle(DaemonRequest::AgentApproval {
+            lease: AgentLease::default(),
             pane_id: "pane-1".to_string(),
             request_id: "r".to_string(),
             allow: true,
@@ -2012,6 +2032,7 @@ fn agent_requests_validate_pane_kind_and_payload() {
     // Unknown panes are reported as such.
     let err = server
         .handle(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: "pane-99".to_string(),
             text: "hi".to_string(),
@@ -2026,6 +2047,7 @@ fn agent_requests_validate_pane_kind_and_payload() {
     let pane_id = pane["id"].as_str().expect("pane id").to_string();
     let err = server
         .handle(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane_id.clone(),
             text: "   ".to_string(),
@@ -2034,6 +2056,7 @@ fn agent_requests_validate_pane_kind_and_payload() {
     assert!(err.contains("cannot be empty"), "{err}");
     let err = server
         .handle(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane_id.clone(),
             text: "x".repeat(AGENT_MESSAGE_MAX_BYTES + 1),
@@ -2077,6 +2100,31 @@ fn agent_ctl_send_routes_by_pane_kind() {
     assert!(err.contains("not an agent pane"), "{err}");
     control_interrupt(&client, std::slice::from_ref(&pane.id)).expect("interrupt on agent pane");
     wait_for(|| driver_log_contents(&fake).contains(r#""subtype":"interrupt"#));
+    let lease: LeaseInfo = client
+        .request(DaemonRequest::TakeLease {
+            pane_id: pane.id.clone(),
+            holder: "operator".into(),
+            force: false,
+            why: None,
+        })
+        .unwrap();
+    let generation = lease.generation.unwrap();
+    let interrupt = |generation: u64| {
+        control_interrupt(
+            &client,
+            &[
+                pane.id.clone(),
+                "--as".into(),
+                "operator".into(),
+                "--generation".into(),
+                generation.to_string(),
+            ],
+        )
+    };
+    assert!(interrupt(generation + 1)
+        .unwrap_err()
+        .contains("stale lease"));
+    interrupt(generation).expect("named holder can interrupt");
     daemon.shutdown();
 }
 
@@ -2099,6 +2147,7 @@ fn agent_event_seq_is_monotonic_across_restart() {
     assert_eq!(session["seq"], json!(1));
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: Some("restart-prompt-1".to_string()),
             pane_id: pane.id.clone(),
             text: "hello there".to_string(),
@@ -2174,6 +2223,7 @@ fn agent_event_seq_is_monotonic_across_restart() {
         .expect("replay seqs");
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "after restart".to_string(),
@@ -2225,6 +2275,7 @@ fn daemon_death_mid_agent_turn_recovers_on_restart() {
     read_agent_event(&mut reader, &pane.id, "session");
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "hang please".to_string(),
@@ -2248,6 +2299,7 @@ fn daemon_death_mid_agent_turn_recovers_on_restart() {
     let mut reader = subscribe_events(&client);
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "after death".to_string(),
@@ -2276,6 +2328,7 @@ fn agent_cli_death_mid_permission_unwedges_pane() {
     // out the approval timeout as a zombie.
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "ask-then-die please".to_string(),
@@ -2293,6 +2346,7 @@ fn agent_cli_death_mid_permission_unwedges_pane() {
     // …and a fresh send auto-respawns it.
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "back again".to_string(),
@@ -2335,6 +2389,7 @@ fn agent_permission_timeout_denies_and_resolves() {
     // the reader auto-denies and reports it.
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "ask-permission please".to_string(),
@@ -2355,6 +2410,7 @@ fn agent_permission_timeout_denies_and_resolves() {
     // …and the pane takes a fresh message afterwards.
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "hello again".to_string(),
@@ -2378,6 +2434,7 @@ fn agent_permission_resolved_on_session_close() {
     read_agent_event(&mut reader, &pane.id, "session");
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "ask-permission please".to_string(),
@@ -2420,6 +2477,7 @@ fn agent_reinit_same_session_keeps_turn_state() {
     // session id; "reinit-hang" models that, then hangs the turn open.
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "reinit-hang please".to_string(),
@@ -2439,6 +2497,7 @@ fn agent_reinit_same_session_keeps_turn_state() {
     // Clean up: interrupt ends the hung turn.
     client
         .request::<CommandOk>(DaemonRequest::InterruptAgent {
+            lease: AgentLease::default(),
             pane_id: pane.id.clone(),
         })
         .expect("interrupt agent");
@@ -2465,6 +2524,7 @@ fn agent_interrupt_recovers_turn_when_result_lost() {
     // Only the send-path clear recovers the pane.
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "hang-noresult please".to_string(),
@@ -2476,6 +2536,7 @@ fn agent_interrupt_recovers_turn_when_result_lost() {
 
     client
         .request::<CommandOk>(DaemonRequest::InterruptAgent {
+            lease: AgentLease::default(),
             pane_id: pane.id.clone(),
         })
         .expect("interrupt agent");
@@ -2485,6 +2546,7 @@ fn agent_interrupt_recovers_turn_when_result_lost() {
     // rejected forever (no turn_complete ever arrives).
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "hello again".to_string(),
@@ -2511,6 +2573,7 @@ fn agent_allow_omits_updated_input_when_request_lacks_input() {
     // must OMIT updatedInput rather than echo `null`.
     client
         .request::<CommandOk>(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             message_id: None,
             pane_id: pane.id.clone(),
             text: "ask-noinput please".to_string(),
@@ -2520,6 +2583,7 @@ fn agent_allow_omits_updated_input_when_request_lacks_input() {
     assert_eq!(request["request_id"], json!("perm-req-1"));
     client
         .request::<CommandOk>(DaemonRequest::AgentApproval {
+            lease: AgentLease::default(),
             pane_id: pane.id.clone(),
             request_id: "perm-req-1".to_string(),
             allow: true,
@@ -3400,11 +3464,21 @@ fn probe_agent_path_order_and_precedence() {
     );
 }
 
-/// The spawn argv: Direct passes bin + args through untouched; ViaCmd
-/// wraps as `cmd.exe /c <script> <args...>` preserving arg order; NotFound
-/// yields no command (the caller maps it to the clean not-found error).
+/// Simple batch arguments use std's batch-specific Windows launcher.
 #[test]
-fn agent_command_argv_constructs_cmd_exe_wrapper() {
+fn agent_command_argv_limits_batch_shims_to_safe_arguments() {
+    for path in [
+        "aws.CMD",
+        "C:\\cli\\ssh.BaT",
+        "tool.cmd.",
+        "tool.bat ",
+        "cmd",
+        "C:\\Windows\\CMD.EXE",
+    ] {
+        assert!(!windows_native_cli(path));
+    }
+    assert!(windows_native_cli("aws"));
+    assert!(windows_native_cli("C:\\Program Files\\SSH\\ssh.exe"));
     let args = vec!["-p".to_string(), "--verbose".to_string()];
 
     let (program, argv) = agent_command_argv(&AgentBinPlan::Direct("claude".to_string()), &args)
@@ -3415,16 +3489,57 @@ fn agent_command_argv_constructs_cmd_exe_wrapper() {
     let script = PathBuf::from("C:\\Program Files\\nodejs\\claude.cmd");
     let (program, argv) = agent_command_argv(&AgentBinPlan::ViaCmd(script.clone()), &args)
         .expect("cmd plan has a command");
-    assert_eq!(program, "cmd.exe");
-    assert_eq!(argv[0], "/c");
-    assert_eq!(argv[1], script.to_string_lossy());
-    assert_eq!(
-        &argv[2..],
-        args.as_slice(),
-        "claude's own args follow the script path in order"
-    );
+    assert_eq!(program, script.to_string_lossy());
+    assert_eq!(argv, args);
+    assert!(agent_command_argv(&AgentBinPlan::NotFound, &args).is_err());
+    let shim = AgentBinPlan::ViaCmd(script);
+    for value in [
+        "a&b",
+        "a|b",
+        "%TEMP%",
+        "a^b",
+        "!x!",
+        "a>b",
+        "a<b",
+        "(x)",
+        "a\nb",
+        "a\"b",
+        "a b",
+        CONSULT_ANTIGRAVITY_SETTINGS,
+    ] {
+        assert!(agent_command_argv(&shim, &["--settings".into(), value.into()]).is_err());
+    }
+    for path in ["C:\\%TEMP%\\agent.cmd", "C:\\a&b\\agent.bat", "a\"b.cmd"] {
+        assert!(agent_command_argv(&AgentBinPlan::ViaCmd(path.into()), &args).is_err());
+    }
+}
 
-    assert_eq!(agent_command_argv(&AgentBinPlan::NotFound, &args), None);
+#[test]
+fn agent_command_argv_runs_codex_npm_entry_without_batch_parsing() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("npm & tools");
+    let entry = dir.join("node_modules/@openai/codex/bin/codex.js");
+    fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    let script = dir.join("codex.cmd");
+    let node = dir.join("node.exe");
+    fs::write(&node, "").unwrap();
+    fs::write(&entry, "").unwrap();
+    let shim = AgentBinPlan::ViaCmd(script.clone());
+    let args = vec![
+        "-c".into(),
+        r#"sandbox_workspace_write.writable_roots=["C:\\a & b\\%NAME%"]"#.into(),
+    ];
+    fs::write(&script, "@echo off\r\n").unwrap();
+    assert!(agent_command_argv(&shim, &args).is_err());
+    fs::write(
+        &script,
+        r#""%_prog%"  "%dp0%\node_modules\@openai\codex\bin\codex.js" %*"#,
+    )
+    .unwrap();
+    let (program, argv) = agent_command_argv(&shim, &args).unwrap();
+    assert_eq!(Path::new(&program), node);
+    assert_eq!(Path::new(&argv[0]), entry);
+    assert_eq!(&argv[1..], args.as_slice());
 }
 
 /// The liveness `command` string mirrors the actual spawn form.
@@ -3808,6 +3923,7 @@ printf '{"type":"result","status":"success","stats":{"duration_ms":15,"total_tok
     // 2. Turn 1 -> captures thread_id `codex-thread-99`, completes without emitting `PaneEnded`.
     let _: Value = client
         .request(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             pane_id: codex_pane.id.clone(),
             text: "first turn".to_string(),
             message_id: Some("m1".to_string()),
@@ -3818,6 +3934,7 @@ printf '{"type":"result","status":"success","stats":{"duration_ms":15,"total_tok
     // 3. Turn 2 -> automatically passes `exec resume ... codex-thread-99 -`.
     let _: Value = client
         .request(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             pane_id: codex_pane.id.clone(),
             text: "second turn".to_string(),
             message_id: Some("m2".to_string()),
@@ -3835,6 +3952,7 @@ printf '{"type":"result","status":"success","stats":{"duration_ms":15,"total_tok
     // 4. Interrupting a slow turn kills the turn child, emits `interrupted`, and keeps pane live.
     let _: Value = client
         .request(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             pane_id: codex_pane.id.clone(),
             text: "SLEEP".to_string(),
             message_id: Some("m3".to_string()),
@@ -3843,6 +3961,7 @@ printf '{"type":"result","status":"success","stats":{"duration_ms":15,"total_tok
     let _ = read_agent_event(&mut events, &codex_pane.id, "session");
     let _: Value = client
         .request(DaemonRequest::InterruptAgent {
+            lease: AgentLease::default(),
             pane_id: codex_pane.id.clone(),
         })
         .expect("interrupt codex turn");
@@ -3860,6 +3979,7 @@ printf '{"type":"result","status":"success","stats":{"duration_ms":15,"total_tok
         .expect("create gemini pane");
     let _: Value = client
         .request(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             pane_id: gemini_pane.id.clone(),
             text: "AUTH_FAIL".to_string(),
             message_id: Some("g1".to_string()),
@@ -3879,6 +3999,7 @@ printf '{"type":"result","status":"success","stats":{"duration_ms":15,"total_tok
     // Subsequent valid turn on the same Gemini pane succeeds without needing manual restart.
     let _: Value = client
         .request(DaemonRequest::SendAgentMessage {
+            lease: AgentLease::default(),
             pane_id: gemini_pane.id.clone(),
             text: "hello gemini".to_string(),
             message_id: Some("g2".to_string()),

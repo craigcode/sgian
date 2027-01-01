@@ -43,13 +43,23 @@ final class DaemonIPCClient: @unchecked Sendable {
         self.fileManager = fileManager
     }
 
-    func connectOrLaunch() async throws {
-        if (try? await ping()) == true { return }
+    /// Return the holder from the authenticated hello, before the model
+    /// exposes controls. A workspace token has no bound holder.
+    @discardableResult
+    func connectOrLaunch() async throws -> String? {
+        let binding = try await pingOrLaunch()
+        return try await binding.resolveHolder {
+            try await self.request(["command": .string("whoami")], as: JSONValue.self)
+        }
+    }
+
+    private func pingOrLaunch() async throws -> ConnectionIdentity {
+        if let binding = try? await ping() { return binding }
         try await launchBackend()
         var lastError: Error = DaemonClientError.invalidResponse
         for attempt in 0..<50 {
             do {
-                if try await ping() { return }
+                return try await ping()
             } catch {
                 lastError = error
             }
@@ -58,16 +68,29 @@ final class DaemonIPCClient: @unchecked Sendable {
         throw lastError
     }
 
-    func ping() async throws -> Bool {
-        let response: CommandOK = try await request(["command": .string("ping")], as: CommandOK.self)
-        return response.ok
+    private func ping() async throws -> ConnectionIdentity {
+        let (response, binding) = try await requestWithIdentity(
+            ["command": .string("ping")], as: CommandOK.self, backgroundProbe: false
+        )
+        guard response.ok else { throw DaemonClientError.invalidResponse }
+        return binding
     }
 
-    func request<T: Decodable & Sendable>(_ fields: [String: JSONValue], as type: T.Type) async throws -> T {
+    func request<T: Decodable & Sendable>(
+        _ fields: [String: JSONValue], as type: T.Type, backgroundProbe: Bool = false
+    ) async throws -> T {
+        try await requestWithIdentity(fields, as: type, backgroundProbe: backgroundProbe).0
+    }
+
+    private func requestWithIdentity<T: Decodable & Sendable>(
+        _ fields: [String: JSONValue], as type: T.Type, backgroundProbe: Bool
+    ) async throws -> (T, ConnectionIdentity) {
         try await withCheckedThrowingContinuation { continuation in
             requestQueue.async { [locator] in
                 do {
-                    let result = try Self.performRequest(locator: locator, fields: fields, as: type)
+                    let result = try Self.performRequest(
+                        locator: locator, fields: fields, as: type, backgroundProbe: backgroundProbe
+                    )
                     continuation.resume(returning: result)
                 } catch {
                     continuation.resume(throwing: error)
@@ -87,7 +110,7 @@ final class DaemonIPCClient: @unchecked Sendable {
             slowRequestQueue.async { [locator] in
                 do {
                     let result = try Self.performRequest(locator: locator, fields: fields, as: type, readTimeout: timeout)
-                    continuation.resume(returning: result)
+                    continuation.resume(returning: result.0)
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -134,9 +157,11 @@ final class DaemonIPCClient: @unchecked Sendable {
         locator: WorkspaceLocator,
         fields: [String: JSONValue],
         as type: T.Type,
-        readTimeout: Int? = nil
-    ) throws -> T {
-        let socket = try authenticatedSocket(locator: locator).socket
+        readTimeout: Int? = nil,
+        backgroundProbe: Bool = false
+    ) throws -> (T, ConnectionIdentity) {
+        let authenticated = try authenticatedSocket(locator: locator, backgroundProbe: backgroundProbe)
+        let socket = authenticated.socket
         defer { socket.close() }
         if let readTimeout { try socket.setReadTimeout(seconds: readTimeout) }
         try socket.writeLine(JSONEncoder.ipc.encode(JSONValue.object(fields)))
@@ -145,51 +170,45 @@ final class DaemonIPCClient: @unchecked Sendable {
             throw DaemonClientError.request(response.error ?? "Daemon request failed")
         }
         let resultData = try JSONEncoder.ipc.encode(response.result)
-        return try JSONDecoder.ipc.decode(type, from: resultData)
+        return (try JSONDecoder.ipc.decode(type, from: resultData), authenticated.identity)
     }
 
-    /// (M6) The per-client credential this process presents, if any:
-    /// `SGIAN_CLIENT_TOKEN`, else the first line of `SGIAN_CLIENT_TOKEN_FILE`.
-    static func clientTokenFromEnvironment() -> String? {
-        let environment = ProcessInfo.processInfo.environment
-        if let token = environment["SGIAN_CLIENT_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
-            return token
+    /// Never present the interactive credential to other destinations while
+    /// polling the sidebar. Explicit but unusable overrides must fail closed.
+    static func clientToken(
+        for locator: WorkspaceLocator,
+        backgroundProbe: Bool = false,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        machineCredential: (SavedMachine, URL) throws -> String? = CredentialStore.loadMachine
+    ) throws -> String? {
+        if !backgroundProbe {
+            if let raw = environment["SGIAN_CLIENT_TOKEN"] {
+                let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !token.isEmpty, token.utf8.count <= 4096,
+                      token.rangeOfCharacter(from: .controlCharacters) == nil
+                else { throw DaemonClientError.authentication("Invalid SGIAN_CLIENT_TOKEN") }
+                return token
+            }
+            if let path = environment["SGIAN_CLIENT_TOKEN_FILE"] {
+                let url = URL(fileURLWithPath: path)
+                guard let token = try CredentialStore.readToken(at: url)
+                else { throw DaemonClientError.tokenUnavailable(url) }
+                return token
+            }
         }
-        guard let path = environment["SGIAN_CLIENT_TOKEN_FILE"],
-              let contents = try? String(contentsOfFile: path, encoding: .utf8)
-        else { return nil }
-        let first = contents.split(whereSeparator: \.isNewline).first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-        return first.isEmpty ? nil : first
-    }
-
-    /// The credential this client presents for a workspace: the environment
-    /// first, then the login Keychain (`CredentialStore`).
-    static func clientToken(for workspace: URL) -> String? {
-        clientTokenFromEnvironment() ?? CredentialStore.load(for: workspace)
-    }
-
-    static func clientToken(for locator: WorkspaceLocator) -> String? {
         if let machine = locator.machine {
-            return clientTokenFromEnvironment()
-                ?? CredentialStore.loadMachine(machine.name, fallbackTokenURL: locator.tokenURL)
+            return try machineCredential(machine, locator.tokenURL)
         }
-        return clientToken(for: locator.workspaceURL)
+        return backgroundProbe ? nil : CredentialStore.load(for: locator.workspaceURL)
     }
 
-    private static func authenticatedSocket(locator: WorkspaceLocator) throws -> AuthenticatedSocket {
-        let clientToken = clientToken(for: locator)
-        // Saved remote machines store a per-client `sgc_...` token at
-        // `locator.tokenURL` (resolved via `clientToken(for:)` above), never a
-        // workspace root `daemon.token`.
-        let fileToken: String
-        if locator.machine != nil {
-            fileToken = ""
-        } else {
-            fileToken = (try? String(contentsOf: locator.tokenURL, encoding: .utf8))?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        }
-        // A remote client has no workspace token file; its credential rides
-        // the hello instead (docs/design/client-identity.md).
+    private static func authenticatedSocket(
+        locator: WorkspaceLocator, backgroundProbe: Bool = false
+    ) throws -> AuthenticatedSocket {
+        let clientToken = try clientToken(for: locator, backgroundProbe: backgroundProbe)
+        // Never send the root token beside a scoped credential.
+        let fileToken = clientToken == nil && locator.machine == nil
+            ? try CredentialStore.readToken(at: locator.tokenURL) ?? "" : ""
         guard !fileToken.isEmpty || clientToken != nil
         else { throw DaemonClientError.tokenUnavailable(locator.tokenURL) }
 
@@ -211,6 +230,7 @@ final class DaemonIPCClient: @unchecked Sendable {
         let capabilities = response.result["capabilities"]?.arrayValue?.compactMap(\.stringValue) ?? []
         return AuthenticatedSocket(
             socket: socket,
+            identity: ConnectionIdentity(credentialed: clientToken != nil, identity: response.result["identity"]),
             supportsSubscribeAck: capabilities.contains("subscribe-ack")
         )
     }
@@ -221,20 +241,22 @@ final class DaemonIPCClient: @unchecked Sendable {
             requestQueue.async { [locator] in
                 let process = Process()
                 process.executableURL = executable
-                if let machine = locator.machine {
-                    process.arguments = ["ctl", "--machine", machine.name, "--json", "ipc-endpoint"]
-                    if let token = Self.clientToken(for: locator) {
+                do {
+                    if let machine = locator.machine {
+                        process.arguments = ["ctl", "--machine", machine.name, "--json", "ipc-endpoint"]
+                        guard let token = try Self.clientToken(for: locator) else {
+                            throw DaemonClientError.tokenUnavailable(locator.tokenURL)
+                        }
                         var environment = ProcessInfo.processInfo.environment
+                        environment["SGIAN_MACHINE_DESTINATION"] = machine.destinationID
                         environment["SGIAN_CLIENT_TOKEN"] = token
                         process.environment = environment
+                    } else {
+                        process.arguments = ["ctl", "--workspace", locator.workspaceURL.path, "sync", "off"]
                     }
-                } else {
-                    process.arguments = ["ctl", "--workspace", locator.workspaceURL.path, "sync", "off"]
-                }
-                let diagnostics = Pipe()
-                process.standardOutput = diagnostics
-                process.standardError = diagnostics
-                do {
+                    let diagnostics = Pipe()
+                    process.standardOutput = diagnostics
+                    process.standardError = diagnostics
                     try process.run()
                     process.waitUntilExit()
                     if process.terminationStatus == 0 {
@@ -277,8 +299,30 @@ final class DaemonIPCClient: @unchecked Sendable {
     }
 }
 
+struct ConnectionIdentity: Sendable {
+    let credentialed: Bool
+    let identity: JSONValue?
+
+    /// Older daemons omit identity in hello. A failed lookup must never
+    /// substitute a local label for an authenticated credential.
+    func resolveHolder(whoami: () async throws -> JSONValue) async throws -> String? {
+        guard credentialed else { return nil }
+        let resolved: JSONValue
+        if let identity {
+            resolved = identity
+        } else {
+            resolved = try await whoami()
+        }
+        guard resolved["root"]?.boolValue != true,
+              let holder = resolved["holder"]?.stringValue, LeaseText.isValidHolder(holder)
+        else { throw DaemonClientError.authentication("The credential has no valid bound holder.") }
+        return holder
+    }
+}
+
 private struct AuthenticatedSocket {
     let socket: UnixSocket
+    let identity: ConnectionIdentity
     let supportsSubscribeAck: Bool
 }
 

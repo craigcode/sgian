@@ -395,6 +395,17 @@ private func branchStatus(_ json: String = branchJSON) -> BranchStatus {
 }
 
 @MainActor
+@Test func pullRequestLinksUseTheExternalWebPolicy() {
+    var pr = PullRequest(number: 12, url: "https://git.example/org/repo/pull/12", title: "Fix",
+                         state: "OPEN", draft: false, base: "main", head: "fix", checks: [])
+    #expect(pr.externalURL?.absoluteString == pr.url)
+    for link in ["file:///Applications/Test.app", "custom-app://open", "https://user:pass@example.org", "/relative"] {
+        pr.url = link
+        #expect(pr.externalURL == nil)
+    }
+}
+
+@MainActor
 @Test func commitAndPushAskTheDaemonAndReloadThePullRequest() async {
     let daemon = FakeDaemon()
     daemon.replies["git_branch_status"] = { _ in branchJSON }

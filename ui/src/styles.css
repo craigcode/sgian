@@ -32,6 +32,12 @@ body {
   overflow: hidden;
 }
 
+#root[role="alert"] {
+  max-width: 36em;
+  padding: 24px;
+  line-height: 1.5;
+}
+
 button {
   font: inherit;
 }
@@ -69,7 +75,12 @@ button {
   gap: 10px;
 }
 
+.brand > div:last-child {
+  min-width: 0;
+}
+
 .brand-mark {
+  flex-shrink: 0;
   width: 32px;
   height: 32px;
   display: grid;
@@ -125,7 +136,12 @@ h1 {
   white-space: nowrap;
 }
 
+#open-overview {
+  flex-shrink: 0;
+}
+
 .toolbar {
+  margin-left: auto;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -1313,8 +1329,22 @@ h1 {
     display: none;
   }
 
-  /* Every toolbar control stays reachable by scrolling sideways: on a phone
-     the overview button is the way back from a pane. */
+  /* Keep the way back to the board fixed while the tools scroll. */
+  .topbar {
+    gap: 8px;
+    padding-inline: 8px;
+  }
+
+  .brand {
+    flex: 0 1 34%;
+    min-width: 90px;
+    gap: 6px;
+  }
+
+  .toolbar > * {
+    flex-shrink: 0;
+  }
+
   .toolbar {
     gap: 4px;
     overflow-x: auto;
@@ -1324,6 +1354,20 @@ h1 {
   .icon-button {
     width: 30px;
     height: 30px;
+  }
+
+  .topbar .icon-button {
+    min-height: 38px;
+  }
+
+  .statusbar #active-pane {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  #boot-status {
+    flex-shrink: 0;
   }
 
   /* The overview as a stack of cards: nine columns do not fit a phone. Each

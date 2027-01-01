@@ -80,11 +80,15 @@ def prepare(source, output, config, sparkle_key, mac_verifier=verify_mac, linux_
     linux = one('.AppImage')
     deb = one('.deb')
     for asset in (linux, deb):
-        if not asset.name.startswith((f'Sgian_{version}_', f'sgian_{version}_')):
-            raise ValueError('Linux package version differs from release version')
-        if not any(arch in asset.name for arch in ('x86_64', 'amd64')):
-            raise ValueError('Expected x86_64 Linux artifacts')
+        if not re.fullmatch(rf'[Ss]gian_{re.escape(version)}_(amd64|x86_64){re.escape(asset.suffix)}', asset.name):
+            raise ValueError('Unexpected Linux package name, version or architecture')
     linux_signature = require(linux.name + '.sig')
+    # Compare the complete sha256sum output. Reject missing, duplicate and
+    # unexpected entries before writing any files to the staging directory.
+    manifest = require('SHA256SUMS-linux.txt').read_text(encoding='ascii').splitlines()
+    expected = [f'{digest(path)}  {path.name}' for path in (linux, deb, linux_signature)]
+    if sorted(manifest) != sorted(expected):
+        raise ValueError('Linux release files differ from the build checksum manifest')
     linux_verifier(linux, linux_signature.read_text().strip(), config['plugins']['updater']['pubkey'])
     if output.exists() and any(output.iterdir()): raise ValueError('Output directory must be empty')
     output.mkdir(parents=True, exist_ok=True)

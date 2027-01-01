@@ -51,10 +51,12 @@ describe("normalizeWorkspaceTargets", () => {
     const snapshot = normalizeWorkspaceTargets({
       local_workspace: "/work/local",
       active_machine: "gpu",
+      active_destination_id: "previous",
       credential_from_env: true,
       machines: [
         {
           name: "gpu",
+          destination_id: "replacement",
           transport: "ssh",
           host: "op@gpu.internal",
           port: 2222,
@@ -68,10 +70,12 @@ describe("normalizeWorkspaceTargets", () => {
     expect(snapshot).toEqual({
       localWorkspace: "/work/local",
       activeMachine: "gpu",
+      activeDestinationId: "previous",
       credentialFromEnv: true,
       machines: [
         {
           name: "gpu",
+          destination_id: "replacement",
           transport: "ssh",
           host: "op@gpu.internal",
           port: 2222,

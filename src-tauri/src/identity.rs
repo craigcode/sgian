@@ -103,11 +103,41 @@ impl ClientRecord {
 pub(crate) struct ClientsFile {
     #[serde(default)]
     pub(crate) clients: Vec<ClientRecord>,
+    /// A failed save must not undo a revocation or leave it unpersisted
+    /// forever. The expiry timer retries the current table, never a snapshot.
+    #[serde(skip)]
+    pub(crate) pending_save: bool,
 }
 
 pub(crate) const CLIENT_TOKEN_PREFIX: &str = "sgc_";
 pub(crate) const CLIENT_TOKEN_HASH_PREFIX: &str = "sgian.client.v1\n";
 pub(crate) const MAX_CLIENT_RECORDS: usize = 256;
+pub(crate) const MAX_INACTIVE_CLIENTS: usize = 256;
+
+impl ClientsFile {
+    /// Records are appended in issue order. Expired credentials are marked
+    /// revoked and their subscriptions closed before they become eligible.
+    pub(crate) fn prune_inactive(&mut self) -> bool {
+        let mut remove = self
+            .clients
+            .iter()
+            .filter(|c| c.revoked_at_ms.is_some())
+            .count()
+            .saturating_sub(MAX_INACTIVE_CLIENTS);
+        if remove == 0 {
+            return false;
+        }
+        self.clients.retain(|c| {
+            if remove > 0 && c.revoked_at_ms.is_some() {
+                remove -= 1;
+                false
+            } else {
+                true
+            }
+        });
+        true
+    }
+}
 
 pub(crate) fn client_token_hash(token: &str) -> String {
     use sha2::Digest;
@@ -195,6 +225,8 @@ pub(crate) fn request_scope(request: &DaemonRequest) -> ClientScope {
         | DaemonRequest::GetScrollback { .. }
         | DaemonRequest::SearchScrollback { .. }
         | DaemonRequest::ScrollbackLines { .. }
+        | DaemonRequest::AgentHistory { .. }
+        | DaemonRequest::McpPaneRead { .. }
         | DaemonRequest::GetConfig
         | DaemonRequest::StatusVerbose
         | DaemonRequest::Wait { .. }
@@ -224,7 +256,7 @@ pub(crate) fn request_name(request: &DaemonRequest) -> String {
 /// becomes attributed input, a declared holder must match, and broadcast (no
 /// holder) is refused. The root credential passes through unchanged.
 pub(crate) fn bind_holder(
-    request: DaemonRequest,
+    mut request: DaemonRequest,
     identity: &ClientIdentity,
 ) -> Result<DaemonRequest, String> {
     let Some(own) = identity.holder.as_deref() else {
@@ -233,6 +265,14 @@ pub(crate) fn bind_holder(
     let mismatch = |declared: &str| {
         format!("holder '{declared}' does not match this credential's holder '{own}'")
     };
+    if let Some((_, lease)) = request.agent_control() {
+        if let Some(declared) = &lease.holder {
+            if declared != own {
+                return Err(mismatch(declared));
+            }
+        }
+        lease.holder = Some(own.to_owned());
+    }
     Ok(match request {
         DaemonRequest::SendInput { pane_id, input }
         | DaemonRequest::WriteToPane {
@@ -263,15 +303,33 @@ pub(crate) fn bind_holder(
     })
 }
 
-/// The per-client token this process presents, if any: `SGIAN_CLIENT_TOKEN`,
-/// else the first line of the file named by `SGIAN_CLIENT_TOKEN_FILE`.
-pub(crate) fn client_token_from_env() -> Option<String> {
-    if let Ok(token) = std::env::var("SGIAN_CLIENT_TOKEN") {
-        let token = token.trim().to_string();
-        if !token.is_empty() {
-            return Some(token);
+/// Detection is separate from validation. An invalid override is never
+/// equivalent to leaving the credential unset.
+pub(crate) fn client_token_configured() -> bool {
+    std::env::var_os("SGIAN_CLIENT_TOKEN").is_some()
+        || std::env::var_os("SGIAN_CLIENT_TOKEN_FILE").is_some()
+}
+
+pub(crate) fn client_token_from_env() -> Result<Option<String>, String> {
+    resolve_client_token_override(
+        std::env::var_os("SGIAN_CLIENT_TOKEN"),
+        std::env::var_os("SGIAN_CLIENT_TOKEN_FILE"),
+    )
+}
+
+pub(crate) fn resolve_client_token_override(
+    direct: Option<std::ffi::OsString>,
+    file: Option<std::ffi::OsString>,
+) -> Result<Option<String>, String> {
+    if let Some(value) = direct {
+        let token = value.to_str().unwrap_or_default().trim();
+        if token.is_empty() || token.len() > 4096 || token.chars().any(char::is_control) {
+            return Err("invalid SGIAN_CLIENT_TOKEN".into());
         }
+        return Ok(Some(token.to_owned()));
     }
-    let path = std::env::var_os("SGIAN_CLIENT_TOKEN_FILE")?;
-    read_token(Path::new(&path)).ok().flatten()
+    let Some(path) = file else { return Ok(None) };
+    read_token(Path::new(&path))?
+        .map(Some)
+        .ok_or_else(|| "SGIAN_CLIENT_TOKEN_FILE is missing or empty".into())
 }

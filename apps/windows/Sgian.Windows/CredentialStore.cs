@@ -53,29 +53,8 @@ internal static class CredentialStore
     /// <summary>Store (replacing any previous entry) or, with null or blank, remove.</summary>
     public static void Save(string workspace, string? token) => SaveAccount(Path.GetFullPath(workspace), token);
 
-    public static string? LoadMachine(string machineName, string? fallbackTokenPath = null)
-    {
-        var vaultToken = LoadAccount($"machine:{machineName}");
-        if (!string.IsNullOrEmpty(vaultToken))
-        {
-            return vaultToken;
-        }
-        var path = fallbackTokenPath ?? EndpointDiscovery.DefaultMachineTokenPath(machineName);
-        if (!File.Exists(path))
-        {
-            return null;
-        }
-        try
-        {
-            var first = File.ReadLines(path).FirstOrDefault()?.Trim();
-            return string.IsNullOrEmpty(first) ? null : first;
-        }
-        catch (Exception)
-        {
-            return null;
-        }
-    }
+    public static string? LoadMachine(SavedMachine machine) => LoadAccount(machine.CredentialAccount);
 
-    public static void SaveMachine(string machineName, string? token) =>
-        SaveAccount($"machine:{machineName}", token);
+    public static void SaveMachine(SavedMachine machine, string? token) =>
+        SaveAccount(machine.CredentialAccount, token);
 }

@@ -151,19 +151,14 @@ fn pane_control_setting_defaults_to_read_and_is_validated() {
 
 #[test]
 fn tail_within_keeps_the_end_and_counts_what_it_dropped() {
-    let lines: Vec<String> = ["one", "two", "three"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    assert_eq!(
-        tail_within(&lines, 1024),
-        ("one\ntwo\nthree".to_string(), 0)
-    );
-    assert_eq!(tail_within(&lines, 10), ("two\nthree".to_string(), 1));
-    assert_eq!(tail_within(&lines, 6), ("three".to_string(), 2));
-    // One line longer than the limit is still returned, alone.
-    assert_eq!(tail_within(&lines, 2), ("three".to_string(), 2));
-    assert_eq!(tail_within(&[], 10), (String::new(), 0));
+    let lines = "one\ntwo\nthree";
+    assert_eq!(tail_within(lines, 1024, 400), (lines, 0));
+    assert_eq!(tail_within(lines, 10, 400), ("two\nthree", 1));
+    assert_eq!(tail_within(lines, 6, 400), ("three", 2));
+    assert_eq!(tail_within(lines, 2, 400), ("ee", 2));
+    assert_eq!(tail_within(lines, 1024, 2), ("two\nthree", 1));
+    assert_eq!(tail_within("ééé", 3, 400), ("é", 0));
+    assert_eq!(tail_within("", 10, 400), ("", 0));
 }
 
 #[test]
@@ -585,6 +580,7 @@ fn pane_tools_read_by_default_and_send_only_under_their_own_lease() {
 
     let ledger: Value = client
         .request(DaemonRequest::PaneLedger {
+            page: None,
             pane_id: pane_id.clone(),
             limit: 0,
             verify: false,
@@ -860,4 +856,100 @@ fn recognisable_secrets_are_replaced_and_ordinary_text_is_not() {
             "{plain}"
         );
     }
+}
+
+#[test]
+fn mcp_read_redacts_before_selection_and_limits_the_final_text() {
+    let cwd = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let server =
+        DaemonServer::with_config(cwd.path().into(), data.path().into(), Config::default())
+            .unwrap();
+    let path = scrollback_path(&server.scrollback_dir, "pane-1");
+    let read = |last| {
+        server
+            .handle(DaemonRequest::McpPaneRead {
+                pane_id: "pane-1".into(),
+                last: Some(last),
+            })
+            .unwrap()
+    };
+    let dashes = "-".repeat(5);
+    let start = format!("{dashes}BEGIN OPENSSH PRIVATE {}{dashes}", "KEY");
+    let end = format!("{dashes}END OPENSSH PRIVATE {}{dashes}", "KEY");
+    let private = "unlabelled-content";
+    for prefix in [&start[..], ""] {
+        fs::write(&path, format!("{prefix}\n{private}\n{end}\npublic\n")).unwrap();
+        let result = read(3);
+        assert!(!result["text"].as_str().unwrap().contains(private));
+        assert!(result["text"].as_str().unwrap().ends_with("public"));
+        assert_eq!(result["redacted_secrets"], 1);
+        assert_eq!(result["first_line"], 2);
+        assert_eq!(result["truncated"], true);
+    }
+    fs::write(&path, format!("{start}\n{private}\n{private}")).unwrap();
+    assert!(!read(1)["text"].as_str().unwrap().contains(private));
+    fs::write(&path, "🦀".repeat(15_000)).unwrap();
+    let result = read(1);
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["first_line"], 1);
+    assert_eq!(result["text"].as_str().unwrap().len(), 48 * 1024);
+
+    fs::write(&path, "line\n".repeat(500)).unwrap();
+    let result = read(500);
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["first_line"], 101);
+    assert_eq!(result["text"].as_str().unwrap().lines().count(), 400);
+}
+
+#[test]
+fn mcp_screen_and_conversation_redact_wrapped_or_partial_keys() {
+    let cwd = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let server =
+        DaemonServer::with_config(cwd.path().into(), data.path().into(), Config::default())
+            .unwrap();
+    let dashes = "-".repeat(5);
+    let start = format!("{dashes}BEGIN RSA PRIVATE {}{dashes}", "KEY");
+    let end = format!("{dashes}END RSA PRIVATE {}{dashes}", "KEY");
+    let key = format!("{start}\r\nfixture-body\r\n{end}\r\npublic");
+    let screen = || server.mcp_pane_read("pane-1", None).unwrap();
+    server.router.ensure_model("pane-1", 14, 15);
+    server.router.feed_model("pane-1", key.as_bytes());
+    let wrapped = screen();
+    assert!(!wrapped["text"].as_str().unwrap().contains("fixture-body"));
+    assert_eq!(wrapped["redacted_secrets"], 1);
+    assert!(wrapped["text"].as_str().unwrap().ends_with("public"));
+
+    server.router.ensure_model("pane-1", 15, 500);
+    server
+        .router
+        .feed_model("pane-1", "line\r\n".repeat(475).as_bytes());
+    let tall = screen();
+    assert_eq!(tall["text"].as_str().unwrap().lines().count(), 400);
+    assert_eq!(tall["truncated"], true);
+
+    let pane = server
+        .lock_registry()
+        .unwrap()
+        .create_pane_with_kind(None, PaneKind::Agent);
+    let events = [
+        json!({"kind":"message_start","seq":1}),
+        json!({"kind":"text_delta","text":&key[..11],"seq":2}),
+        json!({"kind":"text_delta","text":&key[11..],"seq":3}),
+        json!({"kind":"message_complete","seq":4}),
+    ];
+    fs::write(
+        agent_log_path(&server.agents_dir, &pane.id),
+        events
+            .iter()
+            .map(|event| format!("{event}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let result = server.mcp_pane_read(&pane.id, Some(3)).unwrap();
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["redacted_secrets"], 1);
+    assert!(!result["text"].as_str().unwrap().contains("fixture-body"));
+    assert!(result["text"].as_str().unwrap().ends_with("public"));
 }

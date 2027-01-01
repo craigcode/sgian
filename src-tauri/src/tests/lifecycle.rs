@@ -1309,6 +1309,86 @@ fn bootstrap_and_reattach_stay_within_perf_baseline() {
     daemon.shutdown();
 }
 
+#[test]
+fn bootstrap_keeps_queues_and_pages_history_when_agents_fill_the_frame() {
+    let cwd = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let server =
+        DaemonServer::with_config(cwd.path().into(), data.path().into(), Config::default())
+            .unwrap();
+    let mut snapshot = server.snapshot().unwrap();
+    for n in 2..=12 {
+        let id = format!("pane-{n}");
+        snapshot.panes.push(Pane {
+            id: id.clone(),
+            title: "Agent".into(),
+            kind: PaneKind::Agent,
+            created_at_ms: 0,
+        });
+        snapshot.agent_events.insert(
+            id.clone(),
+            (1..=10)
+                .map(|seq| json!({"kind":"text_delta", "seq":seq, "text":"x".repeat(95_000)}))
+                .collect(),
+        );
+        snapshot.agent_queues.insert(
+            id,
+            vec![
+                QueuedPrompt {
+                    lease: AgentLease::default(),
+                    id: "q1".into(),
+                    text: "\n🦀".repeat(40_000),
+                    message_id: None
+                };
+                2
+            ],
+        );
+    }
+    snapshot
+        .scrollback
+        .insert("pane-1".into(), "a".repeat(2 * 1024 * 1024));
+    let response = IpcResponse {
+        ok: true,
+        result: snapshot.into_frame_result().unwrap(),
+        error: None,
+    };
+    assert!(frame::encode(&response).unwrap().len() < MAX_FRAME_BYTES as usize);
+    let snapshot: WorkspaceSnapshot = serde_json::from_value(response.result).unwrap();
+    assert_eq!(snapshot.agent_queues.len(), 11);
+    for prompts in snapshot.agent_queues.values() {
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0].id, "q1");
+        assert!(prompts[0].text.ends_with("[truncated]"));
+    }
+    for n in 2..=12 {
+        let events = &snapshot.agent_events[&format!("pane-{n}")];
+        assert_eq!(events.last().unwrap()["seq"], 10);
+    }
+}
+
+#[test]
+fn agent_history_pages_use_an_exclusive_sequence_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = agent_log_path(dir.path(), "pane-1");
+    let body: String = (1..=501)
+        .map(|seq| {
+            format!(
+                "{}\n",
+                json!({"seq":seq, "kind":"text_delta", "text":"test"})
+            )
+        })
+        .collect();
+    fs::write(path, body).unwrap();
+    let latest = agent_history_page(dir.path(), "pane-1", None).unwrap();
+    assert_eq!(latest["has_more"], true);
+    assert_eq!(latest["events"][0]["seq"], 2);
+    assert_eq!(latest["events"][499]["seq"], 501);
+    let older = agent_history_page(dir.path(), "pane-1", Some(2)).unwrap();
+    assert_eq!(older["has_more"], false);
+    assert_eq!(older["events"].as_array().unwrap().len(), 1);
+    assert_eq!(older["events"][0]["seq"], 1);
+}
+
 /// H2: a v2 (framed) BootstrapWorkspace response must stay deliverable even
 /// when many panes have grown scrollback. Per-pane reads are capped at
 /// SCROLLBACK_REPLAY_LIMIT_BYTES and the aggregate is bounded by
