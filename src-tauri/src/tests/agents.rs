@@ -3515,6 +3515,20 @@ fn agent_command_argv_limits_batch_shims_to_safe_arguments() {
 }
 
 #[test]
+fn agent_command_argv_accepts_windows_short_paths_without_expansion() {
+    let path = r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmpABC\fixture.cmd";
+    let shim = AgentBinPlan::ViaCmd(path.into());
+    assert_eq!(
+        agent_command_argv(&shim, &[]).unwrap(),
+        (path.to_string(), Vec::new())
+    );
+    assert!(agent_command_argv(&shim, &["%~dp0".into()]).is_err());
+    for unsafe_path in [r"C:\%~dp0\fixture.cmd", r"C:\RUNNER~1&tool\fixture.cmd"] {
+        assert!(agent_command_argv(&AgentBinPlan::ViaCmd(unsafe_path.into()), &[]).is_err());
+    }
+}
+
+#[test]
 fn agent_command_argv_runs_codex_npm_entry_without_batch_parsing() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("npm & tools");

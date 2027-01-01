@@ -327,11 +327,13 @@ pub(crate) fn agent_command_argv(
                             || matches!(c, '-' | '_' | '.' | '/' | ':' | '@' | '+' | '=' | ',')
                     })
             };
+            // GetTempPath can return an 8.3 alias such as RUNNER~1. Tilde
+            // is literal here. Keep % and ! expansion out of both lists.
             let safe_path = script.to_str().filter(|path| {
                 !path.is_empty()
                     && path.chars().all(|c| {
                         c.is_alphanumeric()
-                            || matches!(c, '-' | '_' | '.' | '/' | '\\' | ':' | ' ' | '+')
+                            || matches!(c, '-' | '_' | '.' | '/' | '\\' | ':' | ' ' | '+' | '~')
                     })
             });
             if let Some(path) = safe_path.filter(|_| args.iter().all(simple_arg)) {
