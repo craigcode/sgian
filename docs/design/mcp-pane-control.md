@@ -125,9 +125,18 @@ JSON-RPC to `sgian ctl mcp` with client name "Claude Code":
 - An Antigravity pane (`agy` 1.6.4): take, prompt, wait for idle (returned
   after 10.6 s, when the turn ended), read the conversation, release.
 
-Not checked: a real MCP client (Claude Code, Codex or Antigravity) calling
-these tools; Windows, beyond what CI compiles and tests; a remote
-workspace.
+- A real client, 2026-12-27: Claude Code 2.1.281 run headless
+  (`claude -p`) with `sgian mcp` as its only MCP server and the five pane
+  tools allowed, in a scratch workspace set to `write`. Told only what to
+  do, it listed the panes, took a shell pane's keyboard with a note, sent
+  `echo REAL-$((20+3))`, waited for `REAL-23`, read it, and released with
+  a note. The ledger shows `lease.taken` and `lease.released` under
+  `mcp:claude-code`, 1 write, 20 bytes. The panes skill was not installed
+  for this run, so the client worked from the tool descriptions alone.
+
+Not checked: Codex or Antigravity as the MCP client; a client following
+the installed panes skill; an agent pane driven by a real client; Windows,
+beyond what CI compiles and tests; a remote workspace.
 
 ## Build order
 
@@ -146,8 +155,13 @@ workspace.
    event), for any holder. The web, macOS and Windows clients show it in
    the keyboard badge's tooltip and in the pane's accessibility label, and
    say "the agent claude-code (over MCP)" for an `mcp:` holder. It is a
-   tooltip, so it is not visible without pointing at the badge. Not looked
-   at in a running app.
+   tooltip, so it is not visible without pointing at the badge. Checked
+   2026-12-27 in the served web client against a scratch workspace: with
+   the page open, an MCP client named "Claude Code" took a shell pane's
+   keyboard, and the badge and the overview cell read "Keyboard held by
+   the agent claude-code (over MCP): run the test suite"; after a release
+   and a second take the text changed to the new reason without a reload.
+   The macOS and Windows apps were not looked at running.
 4. Decide, after real use, whether interrupt belongs here, and whether
    sending to one's own pane should be refused.
 

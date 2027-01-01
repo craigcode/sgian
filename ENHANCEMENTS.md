@@ -484,8 +484,10 @@ app drive Sgian panes, and so each other.
   `mcp_pane_control = "write"`. A skill for the pane tools, installed
   beside the consult skill. The clients show who holds a keyboard and the
   reason they gave, and name an agent holding one over MCP.
-- Open: a check with a real MCP client, and of the keyboard badge in a
-  running app.
+- Checked with Claude Code as a real MCP client on a shell pane, and the
+  keyboard badge in the web client.
+- Open: Codex and Antigravity as the client, and the keyboard badge in the
+  running macOS and Windows apps.
 
 **Phase 5: desktop app bridge.** App sessions shown in the sidebar through
 hooks, hand-off by deep link (`claude://code/new`, `codex://threads/<id>`;
