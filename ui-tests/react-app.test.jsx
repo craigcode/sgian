@@ -500,6 +500,76 @@ describe("React application instances", () => {
 describe("earlier agent messages", () => {
   const panes = [{ id: "a", title: "assistant", kind: "agent" }];
 
+  it("recovers a completed turn on reconnect without replacing drafts or duplicating the tail", async () => {
+    const agentEvents = { a: [{ seq: 1, kind: "user_message", text: "question" }] };
+    const { controller, listeners } = createHarness({ panes, agentEvents, access: "input" });
+    const view = render(<App controller={controller} />);
+    await view.findByText("question");
+    const chat = controller.state.chats.get("a");
+    expect(chat.busy).toBe(true);
+    controller.setChatDraft("a", "next question");
+    agentEvents.a.push(
+      { seq: 2, kind: "message_start" },
+      { seq: 3, kind: "text_delta", text: "recovered" },
+      { seq: 4, kind: "message_complete" },
+      { seq: 5, kind: "turn_complete" },
+    );
+    await controller.resyncWorkspace();
+    expect(chat.lastSeq).toBe(5);
+    expect(chat.busy).toBe(false);
+    await view.findByText("recovered");
+    expect(view.getByRole("textbox", { name: "Message the agent" }).value).toBe("next question");
+    listeners.get("agent-event")({ payload: { pane_id: "a", event: agentEvents.a[2] } });
+    await controller.resyncWorkspace();
+    expect(chat.messages.map(m => m.text)).toEqual(["question", "recovered"]);
+  });
+
+  it("repairs a gap even if a later live event arrived before the snapshot", async () => {
+    const agentEvents = { a: [{ seq: 1, kind: "user_message", text: "first" }] };
+    const { controller, listeners } = createHarness({ panes, agentEvents, access: "input" });
+    const view = render(<App controller={controller} />);
+    await view.findByText("first");
+    const live = { seq: 5, kind: "turn_complete" };
+    listeners.get("agent-event")({ payload: { pane_id: "a", event: live } });
+    const chat = controller.state.chats.get("a");
+    await controller.resyncWorkspace(); // The old snapshot must not win.
+    expect(chat.busy).toBe(false);
+    controller.sendAgentMessage("a", "next prompt");
+    agentEvents.a.push(
+      { seq: 2, kind: "permission_request", request_id: "expired" },
+      { seq: 3, kind: "permission_resolved", request_id: "expired" },
+      { seq: 4, kind: "text_delta", text: "missed" },
+      live,
+    );
+    await controller.resyncWorkspace();
+    expect(chat.messages.map(m => m.text)).toEqual(["first", "missed", "next prompt"]);
+    expect(chat.messages.at(-1).pending).toBe(true);
+    expect(chat.pendingPermission).toBeNull();
+    expect(chat.busy).toBe(true);
+  });
+
+  it("pages from the first retained live message when the cap advances", async () => {
+    const historyPage = vi.fn().mockResolvedValue({
+      events: [{ seq: 3, kind: "user_message", text: "previous" }], has_more: false,
+    });
+    const { controller, listeners } = createHarness({ panes, historyPage });
+    const view = render(<App controller={controller} />);
+    await view.findByText(/No messages yet/);
+    const emit = seq => listeners.get("agent-event")({ payload: {
+      pane_id: "a", event: { seq, kind: "user_message", text: "msg-" + seq },
+    } });
+    for (let i = 1; i <= 503; i++) emit(i);
+    const chat = controller.state.chats.get("a");
+    expect(chat.history?.before).toBe(4);
+    await controller.loadEarlierMessages("a");
+    expect(historyPage).toHaveBeenCalledWith({ paneId: "a", beforeSeq: 4 });
+    emit(504);
+    expect(chat.history.page.messages[0].text).toBe("previous");
+    controller.showLiveChat("a");
+    expect(chat.history.before).toBe(5);
+    expect(chat.messages.at(-1).text).toBe("msg-504");
+  });
+
   it("pages separately from live state and never restores historical actions", async () => {
     const user = userEvent.setup();
     const historyPage = vi.fn()

@@ -4,7 +4,7 @@
 //! GitHub work through the user's own `gh`, signed in as they signed it in.
 //! Nothing here reads a credential, and nothing pushes with force.
 
-use crate::git::{self, commit_id, current_branch, Git};
+use crate::git::{self, Git};
 use crate::gitdiff;
 use serde::Serialize;
 use serde_json::Value;
@@ -116,50 +116,96 @@ pub(crate) struct CheckLog {
     pub(crate) truncated: bool,
 }
 
-fn summaries(dir: &Path, range: &str) -> Vec<CommitSummary> {
-    Git::at(dir)
-        .run([
-            "log",
-            &format!("--max-count={COMMITS_LISTED}"),
-            "--format=%H%x09%s",
-            range,
-            "--",
-        ])
-        .map(|text| {
-            text.lines()
-                .filter_map(|line| line.split_once('\t'))
-                .map(|(commit, subject)| CommitSummary {
-                    commit: commit.to_string(),
-                    subject: subject.to_string(),
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+fn summaries(git: &Git, range: &str) -> Vec<CommitSummary> {
+    git.run([
+        "log",
+        &format!("--max-count={COMMITS_LISTED}"),
+        "--format=%H%x09%s",
+        range,
+        "--",
+    ])
+    .map(|text| {
+        text.lines()
+            .filter_map(|line| line.split_once('\t'))
+            .map(|(commit, subject)| CommitSummary {
+                commit: commit.to_string(),
+                subject: subject.to_string(),
+            })
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
-fn config(dir: &Path, key: &str) -> Option<String> {
-    Git::at(dir)
-        .run(["config", "--get", key])
-        .ok()
-        .filter(|value| !value.is_empty())
-}
-
-/// The remote a push from `branch` goes to.
-fn push_remote(dir: &Path, branch: Option<&str>) -> Option<String> {
-    if let Some(remote) = branch.and_then(|branch| config(dir, &format!("branch.{branch}.remote")))
-    {
-        if remote != "." {
-            return Some(remote);
+/// Only an explicitly unconfigured branch may fall back to another remote.
+fn push_remote(git: &Git, branch: Option<&str>) -> Result<Option<String>, String> {
+    if let Some(branch) = branch {
+        if let Some(remote) =
+            git.run_optional(["config", "--get", &format!("branch.{branch}.remote")])?
+        {
+            if remote.is_empty() {
+                return Err("the configured branch remote is empty".into());
+            }
+            if remote != "." {
+                return Ok(Some(remote));
+            }
         }
     }
-    let remotes = Git::at(dir).run(["remote"]).ok()?;
+    let remotes = git.run_utf8(["remote"])?;
     let remotes: Vec<&str> = remotes.lines().filter(|line| !line.is_empty()).collect();
-    if remotes.contains(&"origin") {
-        return Some("origin".to_string());
+    Ok(if remotes.contains(&"origin") {
+        Some("origin".to_string())
+    } else {
+        match remotes.as_slice() {
+            [only] => Some((*only).to_string()),
+            _ => None,
+        }
+    })
+}
+
+/// A failed rev-parse cannot distinguish a first push from a broken tracking
+/// ref. Check the branch configuration before deciding to set an upstream.
+fn upstream(git: &Git, branch: &str) -> Result<Option<String>, String> {
+    if git
+        .run_optional(["config", "--get", &format!("branch.{branch}.merge")])?
+        .is_none()
+    {
+        return Ok(None);
     }
-    match remotes.as_slice() {
-        [only] => Some((*only).to_string()),
-        _ => None,
+    let name = git
+        .run_utf8([
+            "rev-parse",
+            "--verify",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ])
+        .map_err(|error| format!("could not verify the upstream of {branch}: {error}"))?;
+    // Keep the namespace on local upstreams. A local branch named origin/x
+    // must never be mistaken for the remote-tracking ref of the same name.
+    Ok(Some(
+        name.strip_prefix("refs/remotes/")
+            .unwrap_or(&name)
+            .to_owned(),
+    ))
+}
+
+/// A missing symbolic ref is normal for a newly added remote. A direct ref
+/// or an unreadable target is not evidence that the default branch is absent.
+fn default_branch(git: &Git, remote: &str) -> Result<Option<String>, String> {
+    let prefix = format!("refs/remotes/{remote}/");
+    let head = format!("{prefix}HEAD");
+    match git.run_optional(["symbolic-ref", "--quiet", &head])? {
+        Some(name) => name
+            .strip_prefix(&prefix)
+            .filter(|branch| !branch.is_empty())
+            .map(|branch| Some(branch.to_owned()))
+            .ok_or_else(|| format!("cannot verify {remote}'s default branch")),
+        None if git
+            .run_optional(["show-ref", "--verify", "--quiet", &head])?
+            .is_none() =>
+        {
+            Ok(None)
+        }
+        None => Err(format!("cannot verify {remote}'s default branch")),
     }
 }
 
@@ -229,47 +275,41 @@ pub(crate) fn repo_from_url(url: &str) -> Option<String> {
 
 /// What a commit, push and pull request would act on, in `dir`'s working tree.
 pub(crate) fn status(dir: &Path) -> Result<BranchStatus, String> {
-    let root = git::toplevel(dir)?;
-    let git = Git::at(&root);
-    let branch = current_branch(&root);
-    let head = commit_id(&root, "HEAD").ok();
+    status_in(&Git::at(dir))
+}
+
+pub(crate) fn status_in(git: &Git) -> Result<BranchStatus, String> {
+    let root = git.toplevel()?;
+    let git = git.in_dir(&root);
+    let branch = git.branch()?;
+    let head = git.optional_commit_id("HEAD")?;
     let dirty = git.dirty()?;
-    let remote = push_remote(&root, branch.as_deref());
-    let remote_repo = remote
-        .as_deref()
-        .and_then(|remote| config(&root, &format!("remote.{remote}.url")))
-        .and_then(|url| repo_from_url(&url));
-    let upstream = git
-        .run([
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ])
-        .ok()
-        .filter(|upstream| !upstream.is_empty());
-    let (behind, ahead) = match upstream.as_deref() {
-        Some(_) => git
-            .run(["rev-list", "--left-right", "--count", "@{upstream}...HEAD"])
-            .ok()
-            .and_then(|counts| {
-                let mut counts = counts.split_whitespace().map(str::parse::<u64>);
-                Some((counts.next()?.ok()?, counts.next()?.ok()?))
-            })
-            .map_or((None, None), |(behind, ahead)| (Some(behind), Some(ahead))),
-        None => (None, None),
+    let remote = push_remote(&git, branch.as_deref())?;
+    let remote_repo = match remote.as_deref() {
+        Some(remote) => git
+            .run_optional(["config", "--get", &format!("remote.{remote}.url")])?
+            .and_then(|url| repo_from_url(&url)),
+        None => None,
     };
-    let default_branch = remote.as_deref().and_then(|remote| {
-        git.run([
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            &format!("refs/remotes/{remote}/HEAD"),
-        ])
-        .ok()
-        .and_then(|name| name.strip_prefix(&format!("{remote}/")).map(str::to_string))
-    });
-    let base = gitdiff::branch_base(&root, None).ok();
+    let upstream = match branch.as_deref() {
+        Some(branch) => upstream(&git, branch)?,
+        None => None,
+    };
+    let (behind, ahead) = if upstream.is_some() {
+        let counts = git.run(["rev-list", "--left-right", "--count", "@{upstream}...HEAD"])?;
+        let mut counts = counts.split_whitespace().map(str::parse::<u64>);
+        let (Some(Ok(behind)), Some(Ok(ahead))) = (counts.next(), counts.next()) else {
+            return Err("could not verify commits ahead of the upstream".into());
+        };
+        (Some(behind), Some(ahead))
+    } else {
+        (None, None)
+    };
+    let default_branch = match remote.as_deref() {
+        Some(remote) => default_branch(&git, remote)?,
+        None => None,
+    };
+    let base = gitdiff::branch_base(&git, None)?;
     let pr_base = base
         .as_deref()
         .map(|base| match remote.as_deref() {
@@ -287,11 +327,12 @@ pub(crate) fn status(dir: &Path) -> Result<BranchStatus, String> {
         });
     let commits = match (&head, &base) {
         (Some(_), Some(base)) => match git.run(["merge-base", base, "HEAD"]) {
-            Ok(fork) => summaries(&root, &format!("{fork}..HEAD")),
+            Ok(fork) => summaries(&git, &format!("{fork}..HEAD")),
             Err(_) => Vec::new(),
         },
         _ => Vec::new(),
     };
+    git.check_deadline()?;
     let push_blocked = push_refusal(
         branch.as_deref(),
         head.as_deref(),
@@ -364,7 +405,7 @@ pub(crate) fn message_file(git: &Git, content: &str) -> Result<tempfile::NamedTe
 /// Commit the working tree: every change, untracked files included and
 /// ignored ones not, when `all`; what is staged otherwise. The repository's
 /// own hooks run.
-pub(crate) fn commit(dir: &Path, message: &str, all: bool) -> Result<Committed, String> {
+pub(crate) fn commit(git: &Git, message: &str, all: bool) -> Result<Committed, String> {
     let message = message.trim();
     if message.is_empty() {
         return Err("a commit needs a message".to_string());
@@ -375,9 +416,8 @@ pub(crate) fn commit(dir: &Path, message: &str, all: bool) -> Result<Committed, 
             MESSAGE_MAX_BYTES / 1024
         ));
     }
-    let deadline = Some(Instant::now() + COMMIT_TIMEOUT);
-    let root = Git::at(dir).deadline(deadline).toplevel()?;
-    let git = Git::at(&root).deadline(deadline);
+    let root = git.toplevel()?;
+    let git = git.in_dir(&root);
     if all {
         git.run(["add", "--all"])?;
     }
@@ -433,8 +473,8 @@ pub(crate) fn commit(dir: &Path, message: &str, all: bool) -> Result<Committed, 
 /// Push the checked-out branch to the same name on its remote, setting the
 /// upstream on a first push. Refused for the reasons in [`push_refusal`];
 /// a rejected (non-fast-forward) push fails with git's message.
-pub(crate) fn push(dir: &Path) -> Result<Pushed, String> {
-    let status = status(dir)?;
+pub(crate) fn push(git: &Git, deadline: Instant) -> Result<Pushed, String> {
+    let status = status_in(git)?;
     if let Some(reason) = status.push_blocked {
         return Err(reason);
     }
@@ -450,9 +490,7 @@ pub(crate) fn push(dir: &Path) -> Result<Pushed, String> {
         args.push("--set-upstream");
     }
     args.extend(["--", remote.as_str(), refspec.as_str()]);
-    Git::at(root)
-        .deadline(Some(Instant::now() + PUSH_TIMEOUT))
-        .run(args)?;
+    git.in_dir(root).deadline(Some(deadline)).run(args)?;
     Ok(Pushed {
         root: status.root.clone(),
         branch,

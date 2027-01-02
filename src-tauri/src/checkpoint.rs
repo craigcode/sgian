@@ -17,13 +17,14 @@
 //! deletes files created since and restores the rest. The index is left as
 //! it was; ignored files are never touched.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::git::{commit_id, sha256_hex, toplevel, Git};
+use crate::git::{read_deadline, sha256_hex, toplevel, Git};
 use crate::gitdiff::ScratchIndex;
 
 /// Ref namespace for every checkpoint the daemon writes.
@@ -31,6 +32,8 @@ pub(crate) const CHECKPOINT_REF_ROOT: &str = "refs/sgian/checkpoints";
 /// The oldest checkpoints of a working tree are dropped past this many.
 pub(crate) const CHECKPOINT_MAX_PER_SCOPE: usize = 200;
 pub(crate) const CHECKPOINT_LABEL_MAX_BYTES: usize = 200;
+/// Leave time within the clients' one-minute wait for the undo ID to arrive.
+pub(crate) const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct Checkpoint {
@@ -58,8 +61,9 @@ pub(crate) struct CheckpointRestored {
     pub(crate) restored: Checkpoint,
     /// The state just before the restore; restore this to undo it.
     pub(crate) undo: Checkpoint,
-    /// Files created after the checkpoint and deleted by the restore.
+    /// Bounded prefix of the files deleted by the restore.
     pub(crate) removed: Vec<String>,
+    pub(crate) removed_count: usize,
 }
 
 /// The ref prefix for one working tree's series (with a trailing slash).
@@ -92,14 +96,23 @@ pub(crate) fn clean_label(label: &str) -> String {
 
 /// A working tree's checkpoints, oldest first.
 pub(crate) fn list(dir: &Path) -> Result<Vec<Checkpoint>, String> {
-    let root = toplevel(dir)?;
-    list_in(&root, &root)
+    list_before(dir, read_deadline())
+}
+
+fn list_before(dir: &Path, deadline: Instant) -> Result<Vec<Checkpoint>, String> {
+    let git = Git::at(dir).deadline(Some(deadline));
+    let root = git.toplevel()?;
+    read_refs(&git.in_dir(&root), &root)
 }
 
 /// The shared refs can be read from another checkout of the same repository.
 pub(crate) fn list_in(repo: &Path, root: &Path) -> Result<Vec<Checkpoint>, String> {
+    read_refs(&Git::at(repo), root)
+}
+
+fn read_refs(git: &Git, root: &Path) -> Result<Vec<Checkpoint>, String> {
     let prefix = scope_prefix(root);
-    let text = Git::at(repo).run([
+    let text = git.run([
         "for-each-ref",
         "--sort=refname",
         "--format=%(refname)%09%(objectname)%09%(committerdate:unix)%09%(contents:subject)",
@@ -115,16 +128,27 @@ pub(crate) fn list_in(repo: &Path, root: &Path) -> Result<Vec<Checkpoint>, Strin
             Some(Checkpoint {
                 id,
                 commit,
-                label: fields.next().unwrap_or("").to_string(),
+                label: clean_label(fields.next().unwrap_or("")),
                 created_at_ms: seconds.saturating_mul(1000),
             })
         })
         .collect())
 }
 
-/// Resolve `latest`, or a sequence number, to one of `dir`'s checkpoints.
+#[cfg(test)]
 pub(crate) fn resolve(dir: &Path, id: &str) -> Result<Checkpoint, String> {
-    let checkpoints = list(dir)?;
+    resolve_before(dir, id, read_deadline())
+}
+
+pub(crate) fn resolve_before(
+    dir: &Path,
+    id: &str,
+    deadline: Instant,
+) -> Result<Checkpoint, String> {
+    find_checkpoint(list_before(dir, deadline)?, id)
+}
+
+fn find_checkpoint(checkpoints: Vec<Checkpoint>, id: &str) -> Result<Checkpoint, String> {
     let id = id.trim();
     let found = if id == "latest" {
         checkpoints.into_iter().last()
@@ -141,8 +165,7 @@ pub(crate) fn resolve(dir: &Path, id: &str) -> Result<Checkpoint, String> {
 
 /// Write the working tree (tracked changes and untracked files; nothing
 /// ignored) as a tree object, without touching the user's index.
-fn snapshot_tree(root: &Path, deadline: Option<Instant>) -> Result<String, String> {
-    let git = Git::at(root).deadline(deadline);
+fn snapshot_tree(git: Git) -> Result<String, String> {
     let scratch = ScratchIndex::copy_of(&git, "checkpoint")?;
     let git = git.env("GIT_INDEX_FILE", scratch.path());
     git.run(["add", "--all", "--", "."])
@@ -150,37 +173,44 @@ fn snapshot_tree(root: &Path, deadline: Option<Instant>) -> Result<String, Strin
     git.run(["write-tree"])
 }
 
-fn tree_of(root: &Path, commit: &str) -> Option<String> {
-    Git::at(root)
-        .run([
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{commit}^{{tree}}"),
-        ])
-        .ok()
-}
-
 /// Capture the working tree `dir` is in as a new checkpoint.
 pub(crate) fn create(dir: &Path, label: &str) -> Result<CheckpointCreated, String> {
     create_within(dir, label, None)
 }
 
-/// [`create`], giving up if reading the working tree takes longer than
-/// `limit`. Reading the tree is the only step whose cost grows with the
-/// repository; a capture abandoned there has written nothing but unreferenced
-/// objects, which git collects on its own.
+/// Discovery, snapshot, ref lookup, commit and pruning share one budget.
 pub(crate) fn create_within(
     dir: &Path,
     label: &str,
     limit: Option<Duration>,
 ) -> Result<CheckpointCreated, String> {
-    let root = toplevel(dir)?;
+    let git = Git::at(dir).deadline(limit.map(|limit| Instant::now() + limit));
+    let root = git.toplevel()?;
+    create_in(&git.in_dir(&root), &root, label)
+}
+
+pub(crate) fn create_in(git: &Git, root: &Path, label: &str) -> Result<CheckpointCreated, String> {
+    capture(git, root, label, None)
+}
+
+fn capture(
+    git: &Git,
+    root: &Path,
+    label: &str,
+    restoring: Option<u64>,
+) -> Result<CheckpointCreated, String> {
     let label = clean_label(label);
-    let tree = snapshot_tree(&root, limit.map(|limit| Instant::now() + limit))?;
-    let existing = list_in(&root, &root)?;
+    let tree = snapshot_tree(git.in_dir(root))?;
+    let existing = read_refs(git, root)?;
     if let Some(latest) = existing.last() {
-        if tree_of(&root, &latest.commit).as_deref() == Some(tree.as_str()) {
+        // A missing old tree must not prevent creating a new undo point.
+        let previous = git.run_optional([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{}^{{tree}}", latest.commit),
+        ])?;
+        if previous.as_deref() == Some(tree.as_str()) {
             return Ok(CheckpointCreated {
                 checkpoint: latest.clone(),
                 unchanged: true,
@@ -190,14 +220,15 @@ pub(crate) fn create_within(
     }
 
     let mut args = vec!["commit-tree".to_string(), tree];
-    if let Ok(head) = commit_id(&root, "HEAD") {
+    if let Some(head) = git.optional_commit_id("HEAD")? {
         args.extend(["-p".to_string(), head]);
     }
     args.extend(["-m".to_string(), label.clone()]);
     // A fixed identity: the user may have none configured, and a checkpoint
     // is the daemon's record, not the user's commit. Signing is off for the
     // same reason (and would prompt).
-    let commit = Git::at(&root)
+    let commit = git
+        .in_dir(root)
         .env("GIT_AUTHOR_NAME", "Sgian")
         .env("GIT_AUTHOR_EMAIL", "checkpoint@sgian.invalid")
         .env("GIT_COMMITTER_NAME", "Sgian")
@@ -214,7 +245,7 @@ pub(crate) fn create_within(
     let mut id = existing.last().map(|latest| latest.id + 1).unwrap_or(1);
     let mut attempts = 0;
     loop {
-        let created = Git::at(&root).output(["update-ref", &ref_name(&root, id), &commit, ""])?;
+        let created = git.output(["update-ref", &ref_name(root, id), &commit, ""])?;
         if created.ok {
             break;
         }
@@ -230,11 +261,19 @@ pub(crate) fn create_within(
 
     if existing.len() + 1 > CHECKPOINT_MAX_PER_SCOPE {
         for old in &existing[..existing.len() + 1 - CHECKPOINT_MAX_PER_SCOPE] {
-            let _ = Git::at(&root).output(["update-ref", "-d", &ref_name(&root, old.id)]);
+            // Never prune the target while making its undo point. A refused
+            // restore must be retryable. The next capture catches up.
+            if restoring == Some(old.id) {
+                continue;
+            }
+            if git.check_deadline().is_err() {
+                break;
+            }
+            let _ = git.output(["update-ref", "-d", &ref_name(root, old.id), &old.commit]);
         }
     }
 
-    let created_at_ms = Git::at(&root)
+    let created_at_ms = git
         .run(["show", "-s", "--format=%ct", &commit])
         .ok()
         .and_then(|seconds| seconds.parse::<u64>().ok())
@@ -252,30 +291,132 @@ pub(crate) fn create_within(
     })
 }
 
-/// Put the working tree back to checkpoint `id`.
+#[cfg(test)]
 pub(crate) fn restore(dir: &Path, id: &str) -> Result<CheckpointRestored, String> {
-    let root = toplevel(dir)?;
-    let target = resolve(&root, id)?;
-    let undo = create(&root, &format!("before restoring checkpoint {}", target.id))?.checkpoint;
-    let removed = restore_files(&root, &target.commit, &undo.commit).map_err(|error| {
-        format!(
-            "could not restore checkpoint {}: {error}. Undo checkpoint: {}",
-            target.id, undo.id
-        )
-    })?;
+    restore_before(dir, id, Instant::now() + RESTORE_TIMEOUT)
+}
+
+/// Put the working tree back to checkpoint `id`.
+pub(crate) fn restore_before(
+    dir: &Path,
+    id: &str,
+    deadline: Instant,
+) -> Result<CheckpointRestored, String> {
+    let git = Git::at(dir).deadline(Some(deadline));
+    let root = git.toplevel()?;
+    let git = git.in_dir(&root);
+    let target = find_checkpoint(read_refs(&git, &root)?, id)?;
+    let undo = capture(
+        &git,
+        &root,
+        &format!("before restoring checkpoint {}", target.id),
+        Some(target.id),
+    )?
+    .checkpoint;
+    let (removed, removed_count) = restore_files(&git, &root, &target.commit, &undo.commit)
+        .map_err(|error| {
+            format!(
+                "could not restore checkpoint {}: {error}. Undo checkpoint: {}",
+                target.id, undo.id
+            )
+        })?;
     Ok(CheckpointRestored {
         root: root.to_string_lossy().to_string(),
         restored: target,
         undo,
         removed,
+        removed_count,
     })
 }
 
-fn restore_files(root: &Path, target: &str, undo: &str) -> Result<Vec<String>, String> {
+/// A target-only path may already exist outside the undo tree, for example
+/// if a draft has since been added to .gitignore. Git restore overwrites
+/// such files. Check each component without following a link. A file/dir
+/// swap is safe only if every displaced file is in the undo checkpoint.
+fn check_destination(
+    git: &Git,
+    root: &Path,
+    relative: &Path,
+    removals: &HashSet<&Path>,
+) -> Result<(), String> {
+    let mut prefix = std::path::PathBuf::new();
+    let collision = || {
+        format!(
+            "refusing to overwrite ignored or unsaved work at {}",
+            relative.display()
+        )
+    };
+    for part in relative {
+        prefix.push(part);
+        let path = root.join(&prefix);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("cannot inspect {}: {e}", prefix.display())),
+        };
+        if !metadata.is_dir() || crate::worktree::linked(&metadata) {
+            return if removals.contains(prefix.as_path()) {
+                Ok(())
+            } else {
+                Err(collision())
+            };
+        }
+    }
+
+    // A directory occupies the destination of a file. Do not let Git
+    // replace a directory containing even one unrecorded child.
+    let mut dirs = vec![prefix];
+    while let Some(dir) = dirs.pop() {
+        let mut entries = fs::read_dir(root.join(&dir))
+            .map_err(|e| e.to_string())?
+            .peekable();
+        // Git cannot keep even an empty directory in the undo tree.
+        if entries.peek().is_none() {
+            return Err(collision());
+        }
+        for entry in entries {
+            git.check_deadline()?;
+            let entry = entry.map_err(|e| e.to_string())?;
+            let child = dir.join(entry.file_name());
+            let metadata = entry.metadata().map_err(|e| e.to_string())?;
+            if metadata.is_dir() && !crate::worktree::linked(&metadata) {
+                dirs.push(child);
+            } else if !removals.contains(child.as_path()) {
+                return Err(collision());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Even with JSON escaping the preview stays well below the frame limit.
+/// Preserve the full count and undo ID regardless of how many paths fit.
+pub(crate) fn removal_summary<'a>(paths: impl Iterator<Item = &'a str>) -> (Vec<String>, usize) {
+    let mut remaining = 64 * 1024usize;
+    let mut preview = Vec::new();
+    let mut count = 0;
+    for path in paths {
+        count += 1;
+        let bytes = path.len() + 3;
+        if bytes > remaining {
+            remaining = 0;
+            continue;
+        }
+        remaining -= bytes;
+        preview.push(path.to_owned());
+    }
+    (preview, count)
+}
+
+fn restore_files(
+    git: &Git,
+    root: &Path,
+    target: &str,
+    undo: &str,
+) -> Result<(Vec<String>, usize), String> {
     // Finish all read-only checks before deleting a single file. An empty
     // tree is the only tree with zero bytes. Querying its size is bounded
     // even when listing its top-level entries would exceed the output cap.
-    let git = Git::at(root);
     let has_files = git
         .run(["cat-file", "-s", &format!("{target}^{{tree}}")])?
         .parse::<u64>()
@@ -283,7 +424,7 @@ fn restore_files(root: &Path, target: &str, undo: &str) -> Result<Vec<String>, S
         != 0;
     // Files that exist now and did not at the checkpoint: restoring content
     // alone would leave them behind.
-    let created_since = git.run([
+    let created_since = git.run_utf8([
         "diff",
         "--name-only",
         "-z",
@@ -292,19 +433,37 @@ fn restore_files(root: &Path, target: &str, undo: &str) -> Result<Vec<String>, S
         target,
         undo,
     ])?;
-    let created = created_since.split('\0').filter(|path| !path.is_empty());
-    if created.clone().any(|relative| {
-        !Path::new(relative)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
+    let target_only = git.run_utf8([
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--diff-filter=D",
+        target,
+        undo,
+    ])?;
+    let created = created_since.split_terminator('\0');
+    let destinations = target_only.split_terminator('\0');
+    if created.clone().chain(destinations.clone()).any(|relative| {
+        relative.is_empty()
+            || !Path::new(relative)
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
     }) {
         return Err("checkpoint diff contains a path outside the working tree".into());
     }
-    let mut removed = Vec::new();
+    if !target_only.is_empty() {
+        let removals = created.clone().map(Path::new).collect();
+        for relative in destinations {
+            git.check_deadline()?;
+            check_destination(git, root, Path::new(relative), &removals)?;
+        }
+    }
+    let summary = removal_summary(created.clone());
     for relative in created {
+        git.check_deadline()?;
         let path = root.join(relative);
         fs::remove_file(&path).map_err(|e| format!("could not remove {relative}: {e}"))?;
-        removed.push(relative.to_string());
         // Drop directories the removal emptied, up to the root.
         let mut parent = path.parent();
         while let Some(dir) = parent {
@@ -325,7 +484,7 @@ fn restore_files(root: &Path, target: &str, undo: &str) -> Result<Vec<String>, S
             ".",
         ])?;
     }
-    Ok(removed)
+    Ok(summary)
 }
 
 /// Delete every checkpoint of the working tree `dir` is in; returns how many.

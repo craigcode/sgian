@@ -121,41 +121,28 @@ fn canonical_json_sorts_keys_recursively() {
 #[test]
 fn ledger_chain_appends_verifies_and_detects_tampering() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut heads = HashMap::new();
-    let first = ledger_append(
-        dir.path(),
-        &mut heads,
-        "pane-1",
-        "lease.taken",
-        json!({"holder": "alice"}),
-        true,
-    )
-    .expect("append 1");
+    let mut sink = LedgerSink::new(dir.path().into());
+    let first = sink
+        .record("pane-1", "lease.taken", json!({"holder": "alice"}), true)
+        .expect("append 1");
     assert_eq!(first.seq, 1);
     assert_eq!(first.prev, "");
     assert_eq!(first.h.len(), 64);
-    let second = ledger_append(
-        dir.path(),
-        &mut heads,
-        "pane-1",
-        "lease.released",
-        json!({"holder": "alice", "note": "done"}),
-        true,
-    )
-    .expect("append 2");
+    let second = sink
+        .record(
+            "pane-1",
+            "lease.released",
+            json!({"holder": "alice", "note": "done"}),
+            true,
+        )
+        .expect("append 2");
     assert_eq!(second.seq, 2);
     assert_eq!(second.prev, first.h);
     // A fresh head cache re-seeds from disk and continues the chain.
-    let mut fresh_heads = HashMap::new();
-    let third = ledger_append(
-        dir.path(),
-        &mut fresh_heads,
-        "pane-1",
-        "lease.taken",
-        json!({"holder": "bob"}),
-        false,
-    )
-    .expect("append 3");
+    let mut sink = LedgerSink::new(dir.path().into());
+    let third = sink
+        .record("pane-1", "lease.taken", json!({"holder": "bob"}), false)
+        .expect("append 3");
     assert_eq!(third.seq, 3);
     assert_eq!(third.prev, second.h);
 
@@ -193,6 +180,50 @@ fn ledger_chain_appends_verifies_and_detects_tampering() {
 }
 
 #[test]
+fn ledger_sync_failure_rolls_back_the_record_before_the_next_append() {
+    let root = tempfile::tempdir().unwrap();
+    let mut sink = LedgerSink::new(root.path().into());
+    let pane = "pane-1";
+    let path = ledger_path(root.path(), pane);
+    let first = sink
+        .record(pane, "session.started", json!({}), true)
+        .unwrap();
+    let original = fs::read(&path).unwrap();
+    sink.fail_sync_kind = Some("session.resumed");
+    let failed = sink
+        .record(pane, "session.resumed", json!({}), true)
+        .unwrap_err();
+    assert!(failed.contains("sync failure"), "{failed}");
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let second = sink
+        .record(pane, "session.terminated", json!({}), true)
+        .unwrap();
+    assert_eq!(second.prev, first.h);
+    assert_eq!(second.seq, 2);
+    assert_eq!(ledger_verify(&path).unwrap().records, 2);
+}
+
+#[test]
+fn ledger_append_refuses_a_missing_chain_or_an_unterminated_tail() {
+    let root = tempfile::tempdir().unwrap();
+    let mut sink = LedgerSink::new(root.path().into());
+    let pane = "pane-1";
+    let path = ledger_path(root.path(), pane);
+    sink.record(pane, "first", json!({}), true).unwrap();
+    let saved = root.path().join("original");
+    fs::rename(&path, &saved).unwrap();
+    assert!(sink.record(pane, "later", json!({}), true).is_err());
+    assert!(!path.exists());
+    fs::rename(saved, &path).unwrap();
+    let mut torn = fs::read(&path).unwrap();
+    assert_eq!(torn.pop(), Some(b'\n'));
+    fs::write(&path, &torn).unwrap();
+    let mut reopened = LedgerSink::new(root.path().into());
+    assert!(reopened.record(pane, "later", json!({}), true).is_err());
+    assert_eq!(fs::read(path).unwrap(), torn);
+}
+
+#[test]
 fn ledger_tail_counts_valid_records_and_preserves_order_with_a_torn_end() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger");
@@ -216,36 +247,22 @@ fn ledger_paged_verification_pins_the_snapshot_and_checks_every_frame() {
     let pane = "pane-1";
     let ledger_dir = server.ledger.lock().unwrap().dir.clone();
     let path = ledger_path(&ledger_dir, pane);
-    let mut heads = HashMap::new();
+    let mut sink = LedgerSink::new(ledger_dir.clone());
     let payload = json!({"data": "x".repeat(LEDGER_PAGE_BYTES / 2)});
     for _ in 0..32 {
-        ledger_append(
-            &ledger_dir,
-            &mut heads,
-            pane,
-            "session.started",
-            payload.clone(),
-            false,
-        )
-        .unwrap();
+        sink.record(pane, "session.started", payload.clone(), false)
+            .unwrap();
     }
     assert!(fs::metadata(&path).unwrap().len() > MAX_FRAME_BYTES);
-    let expected = heads.get(pane).unwrap().clone();
+    let expected = sink.heads.get(pane).unwrap().clone();
     let mut count = 0;
     let fetch = |cursor| server.handle_pane_ledger(pane, 0, true, Some(cursor));
     let summary = verify_remote_ledger(pane, |cursor| {
         let page = fetch(cursor)?;
         assert!((serde_json::to_vec(&page).unwrap().len() as u64) < MAX_FRAME_BYTES);
         if count == 0 {
-            ledger_append(
-                &ledger_dir,
-                &mut heads,
-                pane,
-                "session.terminated",
-                json!({}),
-                false,
-            )
-            .unwrap();
+            sink.record(pane, "session.terminated", json!({}), false)
+                .unwrap();
         }
         count += 1;
         Ok(page)
@@ -295,19 +312,12 @@ fn ordinary_ledger_listing_streams_one_snapshot_across_the_frame_limit() {
     )
     .unwrap();
     let dir = server.ledger.lock().unwrap().dir.clone();
-    let mut heads = HashMap::new();
+    let mut sink = LedgerSink::new(dir.clone());
     let pane = "pane-1";
     let payload = json!({"data":"x".repeat(LEDGER_PAGE_BYTES / 2)});
     for _ in 0..32 {
-        ledger_append(
-            &dir,
-            &mut heads,
-            pane,
-            "session.started",
-            payload.clone(),
-            false,
-        )
-        .unwrap();
+        sink.record(pane, "session.started", payload.clone(), false)
+            .unwrap();
     }
     let mut count = 0;
     let mut output = Vec::new();
@@ -315,15 +325,8 @@ fn ordinary_ledger_listing_streams_one_snapshot_across_the_frame_limit() {
         let page = server.handle_pane_ledger(pane, 0, false, (count > 0).then_some(cursor))?;
         assert!(encoded_size(&page)? < MAX_FRAME_BYTES as usize);
         if count == 0 {
-            ledger_append(
-                &dir,
-                &mut heads,
-                pane,
-                "session.terminated",
-                json!({}),
-                false,
-            )
-            .unwrap();
+            sink.record(pane, "session.terminated", json!({}), false)
+                .unwrap();
         }
         count += 1;
         Ok(page)
@@ -361,12 +364,136 @@ fn ordinary_ledger_listing_streams_one_snapshot_across_the_frame_limit() {
 }
 
 #[test]
+fn project_ledger_pages_merge_only_the_selected_snapshot_and_fit_the_frame() {
+    let root = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        root.path().into(),
+        root.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    let name = "demo";
+    let pane = "pane-1";
+    server
+        .handle_project_create(name, None, None, false)
+        .unwrap();
+    server.handle_project_assign(name, pane).unwrap();
+    let argument = "x".repeat(84 * 1024);
+    for n in 0..50 {
+        server
+            .ledger
+            .lock()
+            .unwrap()
+            .record(
+                pane,
+                "grant.exec",
+                json!({"index": n, "argv": [argument, argument]}),
+                false,
+            )
+            .unwrap();
+    }
+
+    let mut pages = 0;
+    let mut out = Vec::new();
+    write_project_ledger_pages(name, 0, true, &mut out, |cursor| {
+        let response = server.handle_project_ledger(name, 0, cursor)?;
+        frame::encode(&response)?;
+        if pages == 0 {
+            assert_eq!(response["truncated"], true);
+            let mut invalid: ProjectLedgerCursor =
+                serde_json::from_value(response["next"].clone()).unwrap();
+            invalid.remaining[0].1 = 1;
+            assert!(server
+                .handle_project_ledger(name, 0, Some(invalid.clone()))
+                .is_err());
+            invalid.remaining[0] = ("../outside".into(), 0);
+            assert!(server
+                .handle_project_ledger(name, 0, Some(invalid))
+                .is_err());
+
+            // Neither a new member receipt nor a project note belongs to
+            // the original selected tail.
+            server.ledger_record(pane, "later", json!({}))?;
+            server.ledger_record(&project_ledger_key(name), "note.added", json!({}))?;
+        }
+        pages += 1;
+        Ok(response)
+    })
+    .unwrap();
+    assert!(pages > 1);
+    assert!(out.len() as u64 > MAX_FRAME_BYTES);
+    let merged: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(merged["project"], name);
+    assert_eq!(merged["total"], 51);
+    let rows = merged["records"].as_array().unwrap();
+    assert_eq!(rows.len(), 50);
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row["payload"]["index"], index);
+    }
+    let mut lines = Vec::new();
+    write_project_ledger_pages(name, 2, false, &mut lines, |cursor| {
+        server.handle_project_ledger(name, 2, cursor)
+    })
+    .unwrap();
+    let types: Vec<_> = String::from_utf8(lines)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["type"].clone())
+        .collect();
+    assert_eq!(types, ["later", "note.added"]);
+}
+
+#[test]
+fn project_ledger_merges_before_limiting_and_rejects_inconsistent_pages() {
+    let root = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        root.path().into(),
+        root.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    let name = "demo";
+    server
+        .handle_project_create(name, None, None, false)
+        .unwrap();
+    server.handle_project_assign(name, "pane-1").unwrap();
+    let dir = server.ledger.lock().unwrap().dir.clone();
+    // The clock went backwards after the first record. Count every
+    // readable line, ignore a torn suffix and keep only the newest tail.
+    let mut lines = String::from("{\"ts_ms\":1100}\n");
+    for ts in 0..1000 {
+        lines.push_str(&format!("{{\"ts_ms\":{ts}}}\n"));
+    }
+    lines.push_str("torn");
+    fs::write(ledger_path(&dir, "pane-1"), lines).unwrap();
+    fs::write(
+        ledger_path(&dir, &project_ledger_key(name)),
+        "{\"ts_ms\":1099}\n",
+    )
+    .unwrap();
+    let result = server
+        .handle_project_ledger(name, usize::MAX, None)
+        .unwrap();
+    assert_eq!(result["total"], 1002);
+    let rows = result["records"].as_array().unwrap();
+    assert_eq!(rows.len(), PROJECT_LEDGER_MAX_LIMIT);
+    assert_eq!(rows[0]["ts_ms"], 502);
+    assert_eq!(rows[498]["ts_ms"], 1099);
+    assert_eq!(rows[499]["ts_ms"], 1100);
+    assert!(
+        write_project_ledger_pages(name, 0, true, Vec::new(), |_| Ok(
+            json!({"project": name, "total": 2, "records": [1], "truncated": true})
+        ))
+        .is_err()
+    );
+}
+
+#[test]
 fn ledger_remote_verification_rejects_broken_or_incomplete_pages() {
     let dir = tempfile::tempdir().unwrap();
-    let mut heads = HashMap::new();
+    let mut sink = LedgerSink::new(dir.path().into());
     let pane = "pane-1";
-    let mut record =
-        || ledger_append(dir.path(), &mut heads, pane, "test", json!({}), false).unwrap();
+    let mut record = || sink.record(pane, "test", json!({}), false).unwrap();
     let first = record();
     let second = record();
     let start = json!({"pane_id": pane, "ok":true, "records":2, "head":second.h,
@@ -3750,6 +3877,7 @@ fn projects_round_trip_over_ipc_and_persist() {
     // The merged ledger carries both panes' records in time order.
     let ledger: Value = client
         .request(DaemonRequest::ProjectLedger {
+            page: None,
             name: "other".to_string(),
             limit: 0,
         })
@@ -4043,6 +4171,56 @@ fn lease_generation_refuses_stale_commands() {
         .expect_err("a generation named on an unheld pane is stale");
     assert!(after.contains("unheld"), "{after}");
     daemon.shutdown();
+}
+
+#[test]
+fn held_pane_close_keeps_pane_and_lease_until_the_receipt_is_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        dir.path().into(),
+        dir.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    let id = server.lock_registry().unwrap().create_pane(None).id;
+    server
+        .handle_take_lease(&id, "alice", false, None, None)
+        .unwrap();
+    let ledger_dir = server.ledger.lock().unwrap().dir.clone();
+    let path = ledger_path(&ledger_dir, &id);
+    let before = fs::read(&server.persist_path).unwrap();
+    let saved = fs::read(&path).unwrap();
+    let check_failed = || {
+        assert!(server.close_pane_now(&id).is_err());
+        assert!(server.lock_registry().unwrap().contains_pane(&id));
+        assert!(!server.router.is_closed(&id));
+        assert_eq!(server.lock_leases().unwrap()[&id].holder, "alice");
+        assert_eq!(fs::read(&server.persist_path).unwrap(), before);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+    };
+    server.ledger.lock().unwrap().dir = ledger_dir.join("unavailable");
+    check_failed();
+    server.ledger.lock().unwrap().dir = ledger_dir;
+    server.ledger.lock().unwrap().fail_sync_kind = Some("lease.revoked");
+    check_failed();
+    server.ledger.lock().unwrap().fail_sync_kind = None;
+    let blocker = server.persist_path.with_extension("json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    check_failed();
+    fs::remove_dir(blocker).unwrap();
+
+    server.close_pane_now(&id).unwrap();
+    assert!(server.router.is_closed(&id));
+    assert!(server.lock_leases().unwrap().is_empty());
+    let persisted: PersistedWorkspace =
+        serde_json::from_slice(&fs::read(&server.persist_path).unwrap()).unwrap();
+    assert!(persisted.leases.is_empty());
+    assert_eq!(persisted.panes.len(), 1);
+    assert_eq!(persisted.active_pane_id.as_deref(), Some("pane-1"));
+    assert_eq!(ledger_verify(&path).unwrap().records, 2);
+    let last = read_ledger_tail(&path, 1).remove(0);
+    assert_eq!(last["type"], "lease.revoked");
+    assert_eq!(last["payload"]["why"], "pane closed");
 }
 
 #[test]

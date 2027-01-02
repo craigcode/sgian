@@ -51,6 +51,7 @@ import {
 import {
   createAgentChat,
   replayAgentEvents,
+  reconcileAgentReplay,
   applyAgentEvent,
   appendUserMessage,
   removeUserMessage,
@@ -766,23 +767,23 @@ export function createAppController({
       changed = true;
     }
 
-    // (T2/H2) Seed missing chats from the snapshot replay tail, then clamp
-    // ANY chat (seeded or already-mounted) when pane_states says ended.
-    // Existing chats are ahead of the tail for live events, so resync never
-    // replaces them — but after daemon death catch-up can report ended
-    // without a live process_exit, so mounted mid-turn chats must un-wedge.
-    // Healthy mid-turn chats on LIVE panes are left alone.
+    // Catch up both new and mounted chats. Legacy unsequenced events can
+    // only be safely applied once, when a chat is first seeded.
     const snapshotAgentEvents = snapshot.agent_events || {};
     for (const paneId of snapshotIds) {
       if (state.panes.get(paneId)?.kind !== "agent") continue;
-      if (!state.chats.has(paneId)) {
-        const events = snapshotAgentEvents[paneId];
-        const before = snapshot.agent_history_before?.[paneId];
+      const events = snapshotAgentEvents[paneId];
+      const before = snapshot.agent_history_before?.[paneId];
+      const mounted = state.chats.get(paneId);
+      if (mounted) {
+        if (reconcileAgentReplay(mounted, events, before)) changed = true;
+      } else {
         const clipped = Number.isSafeInteger(before) && before >= 0;
         if (!clipped && (!Array.isArray(events) || events.length === 0)) continue;
         const chat = getOrCreateChat(paneId);
         replayAgentEvents(chat, events);
-        if (clipped) chat.history = { before };
+        if (clipped) chat.history ??= { before };
+        changed = true;
       }
       if (snapshot.pane_states?.[paneId] === "ended") {
         const chat = state.chats.get(paneId);
@@ -1220,7 +1221,7 @@ export function createAppController({
       state.targetError ||
       state.settingsModalOpen ||
       state.paletteOpen ||
-      state.overviewOpen ||
+      (state.overviewOpen && !served) ||
       state.review.open ||
       state.dragging ||
       state.renamingPaneId
@@ -1229,12 +1230,16 @@ export function createAppController({
     }
     resyncInFlight = true;
     try {
+      const target = targetSwitchSeq;
       const preRequestPaneIds = new Set(state.panes.keys());
       const snapshot = await invokeWithTimeout(
         "bootstrap_workspace",
         {},
         BOOTSTRAP_TIMEOUT_MS,
       );
+      // A late snapshot cannot contribute events to a different machine
+      // even when both workspaces use the same pane IDs.
+      if (stopped || target !== targetSwitchSeq) return;
       const { changed, addedPaneIds } = applyWorkspaceSnapshot(
         snapshot,
         preRequestPaneIds,
@@ -1974,6 +1979,11 @@ export function createAppController({
     async function listen(name, handler) {
       const unlisten = await bridgeListen(name, handler);
       if (typeof unlisten === "function") unlisteners.push(unlisten);
+    }
+    if (served) {
+      await listen("stream-reconnected", () => {
+        if (state.booted) void resyncWorkspace();
+      });
     }
     await listen("pty-output", (event) => {
       const payload = event.payload || {};

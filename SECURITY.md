@@ -37,8 +37,13 @@ ledger events require write scope. A read-only connection stays read-only
 and logs a warning when the daemon declines an event. On a normal stop the
 helper gives the final event a short window for acknowledgement before
 requesting AWS termination. A broken channel, timeout or forced exit can
-leave a missing receipt. Check the tunnel log for warnings and confirm the
-session's status in AWS if cleanup fails.
+leave a missing receipt. The helper records the termination result and
+shutdown audit acknowledgement separately, without identifiers or raw
+provider messages. Removing or retargeting a saved machine reports
+incomplete cleanup before discarding runtime files. In JSON output,
+`ok` describes the configuration change and `ssm_cleanup` describes the
+retired tunnel. A missing or invalid result is reported as unknown.
+Confirm the session's status in AWS when termination fails or is unknown.
 
 Two opt-in `127.0.0.1`-only loopback listeners exist for SSH port forwarding:
 1. `remote_loopback_port` (`--listen-loopback <PORT>`, #116), primarily so a

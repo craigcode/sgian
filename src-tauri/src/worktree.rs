@@ -25,6 +25,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 
 use serde::Serialize;
 
@@ -124,6 +125,10 @@ pub(crate) fn validate_worktree_name(name: &str) -> Result<&str, String> {
 pub(crate) fn managed_root(worktree_root: &Path, repo: &Path) -> Result<PathBuf, String> {
     let common = common_dir(repo)?;
     let main = main_checkout(repo)?;
+    Ok(managed_path(worktree_root, &common, &main))
+}
+
+fn managed_path(worktree_root: &Path, common: &Path, main: &Path) -> PathBuf {
     let label: String = main
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -139,7 +144,7 @@ pub(crate) fn managed_root(worktree_root: &Path, repo: &Path) -> Result<PathBuf,
         .take(48)
         .collect();
     let id = &sha256_hex(common.to_string_lossy().as_bytes())[..8];
-    Ok(worktree_root.join(format!("{label}-{id}")))
+    worktree_root.join(format!("{label}-{id}"))
 }
 
 /// The repository's main checkout: the first entry `git worktree list` gives.
@@ -209,34 +214,50 @@ fn is_dirty(path: &Path) -> bool {
     Git::at(path).dirty().unwrap_or(true)
 }
 
-fn recorded_base(repo: &Path, branch: &str) -> Option<String> {
-    Git::at(repo)
-        .run([
-            "config",
-            "--local",
-            "--get",
-            &format!("branch.{branch}.{BASE_CONFIG_KEY}"),
-        ])
-        .ok()
-        .filter(|base| !base.is_empty())
+fn recorded_base(git: &Git, branch: &str) -> Option<String> {
+    git.run([
+        "config",
+        "--local",
+        "--get",
+        &format!("branch.{branch}.{BASE_CONFIG_KEY}"),
+    ])
+    .ok()
+    .filter(|base| !base.is_empty())
 }
 
 /// Every worktree of the repository `repo` is in, main checkout first.
 pub(crate) fn list(worktree_root: &Path, repo: &Path) -> Result<Vec<WorktreeInfo>, String> {
-    let repo = toplevel(repo)?;
-    let managed = managed_root(worktree_root, &repo)?;
+    list_in(worktree_root, &Git::at(repo))
+}
+
+/// Worktree detection reads each checkout. Giving each status or config a
+/// new deadline would multiply the wait by the number of worktrees.
+pub(crate) fn list_in(worktree_root: &Path, git: &Git) -> Result<Vec<WorktreeInfo>, String> {
+    let repo = git.toplevel()?;
+    let git = git.in_dir(&repo);
+    let listed = parse_worktree_list(&git.run_utf8(["worktree", "list", "--porcelain"])?);
+    let main = listed
+        .first()
+        .ok_or_else(|| format!("{} has no worktrees", repo.display()))?;
+    let managed = managed_path(worktree_root, &git.common_dir()?, Path::new(&main.path));
     let managed = plain_canonical(&managed).unwrap_or(managed);
-    let listed = parse_worktree_list(&Git::at(&repo).run(["worktree", "list", "--porcelain"])?);
-    Ok(listed
+    listed
         .into_iter()
         .filter(|entry| !entry.bare)
         .enumerate()
         .map(|(index, entry)| {
+            git.check_deadline()?;
             let path = PathBuf::from(&entry.path);
             let resolved = plain_canonical(&path).unwrap_or_else(|_| path.clone());
             let is_managed = resolved.parent() == Some(managed.as_path());
             let exists = resolved.is_dir();
-            WorktreeInfo {
+            let base = entry
+                .branch
+                .as_deref()
+                .and_then(|branch| recorded_base(&git, branch));
+            let dirty = exists && git.in_dir(&resolved).dirty().unwrap_or(true);
+            git.check_deadline()?;
+            Ok(WorktreeInfo {
                 name: is_managed
                     .then(|| {
                         resolved
@@ -244,11 +265,8 @@ pub(crate) fn list(worktree_root: &Path, repo: &Path) -> Result<Vec<WorktreeInfo
                             .map(|n| n.to_string_lossy().to_string())
                     })
                     .flatten(),
-                base: entry
-                    .branch
-                    .as_deref()
-                    .and_then(|branch| recorded_base(&repo, branch)),
-                dirty: exists && is_dirty(&resolved),
+                base,
+                dirty,
                 path: resolved.to_string_lossy().to_string(),
                 branch: entry.branch,
                 head: entry.head,
@@ -256,9 +274,9 @@ pub(crate) fn list(worktree_root: &Path, repo: &Path) -> Result<Vec<WorktreeInfo
                 managed: is_managed,
                 locked: entry.locked,
                 prunable: entry.prunable,
-            }
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// The base a new branch is cut from when none is named: the remote's default
@@ -384,7 +402,7 @@ pub(crate) fn create(
             path: path_text,
             branch: Some(branch.to_string()),
             head,
-            base: base_name.clone().or_else(|| recorded_base(&repo, branch)),
+            base: base_name.clone().or_else(|| recorded_base(&git, branch)),
             main: false,
             managed: true,
             dirty: is_dirty(&path),
@@ -399,8 +417,17 @@ pub(crate) fn create(
 
 /// Find a managed worktree of `repo` by name.
 pub(crate) fn find(worktree_root: &Path, repo: &Path, name: &str) -> Result<WorktreeInfo, String> {
+    find_before(worktree_root, repo, name, crate::git::read_deadline())
+}
+
+pub(crate) fn find_before(
+    worktree_root: &Path,
+    repo: &Path,
+    name: &str,
+    deadline: Instant,
+) -> Result<WorktreeInfo, String> {
     let name = validate_worktree_name(name)?;
-    list(worktree_root, repo)?
+    list_in(worktree_root, &Git::at(repo).deadline(Some(deadline)))?
         .into_iter()
         .find(|worktree| worktree.managed && worktree.name.as_deref() == Some(name))
         .ok_or_else(|| format!("no worktree named '{name}' in this repository"))
@@ -535,6 +562,7 @@ pub(crate) fn copy_included(repo: &Path, target: &Path) -> (Vec<String>, Vec<Inc
         skip(INCLUDE_FILE, "could not be read as UTF-8; nothing copied");
         return (copied, skipped);
     };
+    let git = Git::at(repo);
     for (index, line) in text.lines().enumerate() {
         let Some(parsed) = parse_include_line(line) else {
             continue;
@@ -559,7 +587,8 @@ pub(crate) fn copy_included(repo: &Path, target: &Path) -> (Vec<String>, Vec<Inc
             if linked(&metadata) {
                 return Err("is a symbolic link".to_string());
             }
-            if !Git::at(repo).succeeds(["check-ignore", "--quiet", "--", &label]) {
+            if !git.succeeds(["check-ignore", "--quiet", "--", &label]) {
+                git.check_deadline()?;
                 return Err("is not ignored by git".to_string());
             }
             let dst = destination.walk(parent, true)?;
@@ -585,7 +614,7 @@ fn safe_include_name(name: &OsStr) -> bool {
         || (cfg!(windows) && text.contains(':')))
 }
 
-fn linked(metadata: &fs::Metadata) -> bool {
+pub(crate) fn linked(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

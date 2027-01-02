@@ -224,6 +224,17 @@ replace, do not diff. The Tauri client groups its session overview by project wi
 project roll-up; the macOS sidebar groups its sections by project with the
 roll-up in each header, and the Windows sidebar shows one roll-up line per
 project above the list and names each pane's project in its subtitle.
+
+`project_ledger` returns the most recent `limit` records in chronological
+order across a project and its member panes. The default is 50 and the
+maximum is 500. The response includes `project`, the full snapshot's
+`total`, and `records`. If the selected tail exceeds one frame, the daemon
+returns `truncated: true` and `next`. Pass `next` unchanged as `page` with
+the same name and limit until `next` is absent. Offsets pin the original
+records across later appends. A continuation referencing a pane that has
+left the project fails. The CLI streams one JSON document or one line per
+record.
+
 `project_note_add {name, title, body, holder, pane_id?}`, `project_notes
 {name}` and `project_note_remove {name, file, holder}` manage a project's
 shared context notes (`docs/design/shared-context-notes.md`): Markdown files
@@ -553,7 +564,7 @@ is persisted with the workspace, and the pane's environment gains
 | `git_diff` | read | optional `target`, `scope`, `base`, `path`, `stat_only`, `from_checkpoint`, `to_checkpoint` | `root`, `scope`, `branch`, `base`, `from`, `to`, `files`, `additions`, `deletions`, `patch`, `truncated` |
 | `checkpoint_create` | write | optional `target`, `label` | `id`, `commit`, `label`, `created_at_ms`, `unchanged`, `root` |
 | `checkpoint_list` | read | optional `target` | `root` and `checkpoints`, oldest first |
-| `checkpoint_restore` | write | `id` (a number, or `latest`), optional `target` | `restored`, `undo` (the checkpoint taken just before), and the `removed` paths |
+| `checkpoint_restore` | write | `id` (a number, or `latest`), optional `target` | `restored`, `undo` (the checkpoint taken just before), `removed_count` and a bounded preview of `removed` paths. Compare the count with the preview length to detect omitted paths. Older daemons return the entire array without a count. |
 | `checkpoint_clear` | write | optional `target` | `cleared`: how many were deleted |
 | `git_branch_status` | read | optional `target` | `root`, `branch` (null when detached), `head`, `dirty`, `remote`, `remote_repo`, `upstream`, `ahead`, `behind`, `default_branch`, `pr_base`, `commits` (`commit`, `subject`; newest first, at most 50) and `push_blocked` (why a push would be refused, or null) |
 | `git_commit` | write | `message`, optional `target`, `staged_only` | `root`, `commit`, `branch`, `subject`, `files` |

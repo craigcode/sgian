@@ -939,6 +939,7 @@ pub(crate) fn ensure_machine_destination(
         }
     }
 
+    let previous_ssm = has_ssm_runtime(&runtime_dir, &entry);
     #[cfg(unix)]
     let (local_bind, tcp_endpoint): (String, Option<std::net::SocketAddr>) = {
         terminate_previous_tunnel(&runtime_dir, &local_sock, entry.transport == "ssm");
@@ -960,6 +961,18 @@ pub(crate) fn ensure_machine_destination(
         (addr.to_string(), Some(addr), reservation)
     };
 
+    if previous_ssm {
+        if let Some(warning) = SsmShutdown::read(&runtime_dir).warning() {
+            eprintln!("warning: {warning}");
+        }
+        // Never associate an old success with a helper that is subsequently
+        // killed or cannot write its receipt.
+        match fs::remove_file(runtime_dir.join(SSM_SHUTDOWN_FILE)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("failed to reset SSM shutdown status: {error}")),
+        }
+    }
     let log_path = runtime_dir.join(TUNNEL_LOG_FILE);
     let log_file = OpenOptions::new()
         .create(true)
@@ -1105,9 +1118,19 @@ pub(crate) fn ensure_machine_destination(
         SpawnedTunnelChild::Process(proc)
     };
 
+    let startup_error = |message: String, ssh_log: Option<&Path>| {
+        if entry.transport == "ssm" {
+            if let Some(warning) = SsmShutdown::read(&runtime_dir).warning() {
+                return format!("{message}. {warning}");
+            }
+        } else if let Some(text) = ssh_log.and_then(daemon_startup_log_excerpt) {
+            return format!("{message}: {text}");
+        }
+        message
+    };
     if let Err(error) = child.record(&runtime_dir, tcp_endpoint) {
         child.stop_and_wait(&runtime_dir, entry.transport == "ssm");
-        return Err(error);
+        return Err(startup_error(error, None));
     }
 
     let (candidate, endpoint) = build_machine_client_and_endpoint(
@@ -1130,17 +1153,18 @@ pub(crate) fn ensure_machine_destination(
     while Instant::now() < deadline {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let excerpt = daemon_startup_log_excerpt(&log_path)
-                    .map(|text| format!(": {text}"))
-                    .unwrap_or_default();
-                return Err(format!(
-                    "{transport_label} tunnel for machine '{name}' exited prematurely ({status}){excerpt}"
-                ));
+                let error = format!(
+                    "{transport_label} tunnel for machine '{name}' exited prematurely ({status})"
+                );
+                return Err(startup_error(error, Some(&log_path)));
             }
             Ok(None) => {}
             Err(error) => {
                 child.stop_and_wait(&runtime_dir, entry.transport == "ssm");
-                return Err(format!("could not verify tunnel child: {error}"));
+                return Err(startup_error(
+                    format!("could not verify tunnel child: {error}"),
+                    None,
+                ));
             }
         }
         match probe_machine_client(&candidate, &name) {
@@ -1158,18 +1182,18 @@ pub(crate) fn ensure_machine_destination(
                 child.stop_and_wait(&runtime_dir, entry.transport == "ssm");
                 #[cfg(unix)]
                 let _ = remove_stale_socket(&local_sock);
-                return Err(auth_error);
+                return Err(startup_error(auth_error, None));
             }
         }
         thread::sleep(TUNNEL_READY_POLL);
     }
 
     child.stop_and_wait(&runtime_dir, entry.transport == "ssm");
-    let excerpt = daemon_startup_log_excerpt(&log_path)
-        .map(|text| format!("; tunnel stderr: {text}"))
-        .unwrap_or_default();
-    Err(format!(
-        "{transport_label} tunnel for machine '{name}' did not become ready ({last_error}{excerpt})"
+    Err(startup_error(
+        format!(
+            "{transport_label} tunnel for machine '{name}' did not become ready ({last_error})"
+        ),
+        Some(&log_path),
     ))
 }
 
@@ -1267,8 +1291,25 @@ fn terminate_previous_tunnel(runtime_dir: &Path, expected_sock: &Path, ssm: bool
     let _ = fs::remove_file(&pid_path);
 }
 
-fn cleanup_machine_state_in(app_dir: &Path, entry: &MachineEntry) -> Result<(), String> {
+fn has_ssm_runtime(runtime: &Path, entry: &MachineEntry) -> bool {
+    entry.transport == "ssm"
+        && [
+            TUNNEL_LOG_FILE,
+            TUNNEL_PID_FILE,
+            SSM_SHUTDOWN_FILE,
+            SOCKET_FILE,
+        ]
+        .iter()
+        .any(|file| runtime.join(file).try_exists().unwrap_or(true))
+}
+
+fn cleanup_machine_state_in(
+    app_dir: &Path,
+    entry: &MachineEntry,
+    response: &mut Value,
+) -> Result<(), String> {
     let runtime_dir = machine_runtime_dir_in(app_dir, entry);
+    let report_ssm = has_ssm_runtime(&runtime_dir, entry);
     #[cfg(unix)]
     {
         let sock = runtime_dir.join(SOCKET_FILE);
@@ -1279,6 +1320,15 @@ fn cleanup_machine_state_in(app_dir: &Path, entry: &MachineEntry) -> Result<(), 
     windows_tunnel::stop(&runtime_dir, entry.transport == "ssm").map_err(|error| {
         format!("machine configuration saved but the old tunnel could not be stopped: {error}")
     })?;
+    // Capture the helper's final status before deleting its private files.
+    // Missing or invalid receipts (including older helpers) are unconfirmed.
+    if report_ssm {
+        let shutdown = SsmShutdown::read(&runtime_dir);
+        if let Some(warning) = shutdown.warning() {
+            response["warning"] = json!(warning);
+        }
+        response["ssm_cleanup"] = json!(shutdown);
+    }
     // The closing session event needs the scoped token until the helper exits.
     let _ = fs::remove_file(machine_default_token_path_in(app_dir, entry));
     let _ = fs::remove_dir_all(&runtime_dir);
@@ -1491,13 +1541,14 @@ pub(crate) fn control_machine_in<R: Read>(
                 write_destination_token(app_dir, &entry, buf.lines().next().unwrap_or(""))?;
             }
             save_global_machines_in(app_dir, machines)?;
-            if let Some(old) = retired {
-                cleanup_machine_state_in(app_dir, &old)?;
-            }
-            Ok(json!({
+            let mut response = json!({
                 "ok": true,
                 "machine": entry,
-            }))
+            });
+            if let Some(old) = retired {
+                cleanup_machine_state_in(app_dir, &old, &mut response)?;
+            }
+            Ok(response)
         }
         MachineCommand::Remove { name } => {
             let _tunnel = lock_machine(app_dir, &name)?;
@@ -1509,11 +1560,12 @@ pub(crate) fn control_machine_in<R: Read>(
                 .ok_or_else(|| format!("unknown machine '{name}'"))?;
             let removed = machines.remove(index);
             save_global_machines_in(app_dir, machines)?;
-            cleanup_machine_state_in(app_dir, &removed)?;
-            Ok(json!({
+            let mut response = json!({
                 "ok": true,
                 "removed": name,
-            }))
+            });
+            cleanup_machine_state_in(app_dir, &removed, &mut response)?;
+            Ok(response)
         }
     }
 }
@@ -1567,6 +1619,9 @@ pub(crate) fn control_machine(args: &[String], json_output: bool) -> Result<(), 
             .map_err(|error| format!("failed to write stdout: {error}"))?;
         }
         return Ok(());
+    }
+    if let Some(warning) = value["warning"].as_str() {
+        eprintln!("warning: {warning}");
     }
     if let Some(removed) = value["removed"].as_str() {
         writeln!(stdout, "removed\t{removed}")

@@ -338,6 +338,9 @@ export function handleAgentEvent(state, payload, callbacks) {
     chat = createAgentChat();
     state.chats.set(paneId, chat);
   }
+  if (Number.isSafeInteger(event.seq) && event.seq > chat.lastSeq + 1) {
+    chat.replayGap = true;
+  }
   applyAgentEvent(chat, event);
   callbacks.scheduleChatRender?.(paneId);
 }

@@ -67,6 +67,11 @@ export function createWebBridge({
     try {
       const response = await request("/api/events", { signal: connection.signal });
       const reader = response.body.getReader();
+      // Subscribe first so the recovery snapshot overlaps the live stream.
+      if (retry !== null && source === connection) {
+        retry = null;
+        for (const handler of handlers.get("stream-reconnected") ?? []) handler();
+      }
       const decoder = new TextDecoder();
       let pending = "";
       while (!connection.signal.aborted) {

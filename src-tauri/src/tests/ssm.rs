@@ -1499,6 +1499,12 @@ fn ssm_stop_during_start_or_failed_resume_terminates_without_replacement() {
         mgs.shutdown();
         worker.join().unwrap();
         result.expect("tunnel did not stop").unwrap();
+        let shutdown = SsmShutdown::read(runtime);
+        assert!(shutdown.warning().unwrap().contains("not acknowledged"));
+        assert_eq!(
+            json!(shutdown),
+            json!({"termination": "confirmed", "audit_acknowledged": false})
+        );
         let calls = fs::read_to_string(&log).unwrap();
         assert_eq!(calls.matches("start-session").count(), 1);
         assert_eq!(calls.contains("resume-session"), !stop_during_start);
@@ -1668,14 +1674,37 @@ fn ssm_mock_mgs_end_to_end_multiplexing_auth_and_tunnel_reuse() {
     );
 
     sub_handle.cancel();
-    let _ = control_machine_in(
+    // Refuse just the final AWS termination. The audit already uses a
+    // separate path, so it should still be acknowledged by the remote.
+    let script = fs::read_to_string(&fake_aws).unwrap();
+    fs::write(
+        &fake_aws,
+        script.replace(
+            "*terminate-session*)",
+            "*terminate-session*) echo private-provider-error >&2; exit 1;",
+        ),
+    )
+    .unwrap();
+    let removal = control_machine_in(
         &app_dir,
         MachineCommand::Remove {
             name: "ec2box".to_string(),
         },
         std::io::empty(),
         true,
+    )
+    .unwrap();
+    assert_eq!(
+        removal["ssm_cleanup"],
+        json!({"termination": "failed", "audit_acknowledged": true})
     );
+    assert!(removal["warning"]
+        .as_str()
+        .unwrap()
+        .contains("termination failed"));
+    for private in ["private-provider-error", "i-0123456789abcdef0", &cred_value] {
+        assert!(!removal.to_string().contains(private));
+    }
     mgs.shutdown();
     daemon.shutdown();
 }
@@ -1859,7 +1888,7 @@ fn ssm_mock_mgs_websocket_blip_resumes_session_and_verifies_remote_ledger() {
     assert!(aws_invocations.contains("resume-session"));
     assert!(aws_invocations.contains("AWS-StartPortForwardingSession"));
 
-    control_machine_in(
+    let removal = control_machine_in(
         &app_dir,
         MachineCommand::Remove {
             name: "wsbox".to_string(),
@@ -1868,6 +1897,11 @@ fn ssm_mock_mgs_websocket_blip_resumes_session_and_verifies_remote_ledger() {
         true,
     )
     .unwrap();
+    assert_eq!(
+        removal["ssm_cleanup"],
+        json!({"termination": "confirmed", "audit_acknowledged": true})
+    );
+    assert!(removal.get("warning").is_none());
     let ledger: Value = local_admin
         .request(DaemonRequest::PaneLedger {
             pane_id: initial_pane_id,

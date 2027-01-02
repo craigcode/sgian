@@ -46,12 +46,17 @@ pub(crate) struct Git<'a> {
     deadline: Instant,
 }
 
+/// A single absolute budget for discovery and all the reads that follow.
+pub(crate) fn read_deadline() -> Instant {
+    Instant::now() + crate::daemon_client::CLIENT_READ_TIMEOUT
+}
+
 impl<'a> Git<'a> {
     pub(crate) fn at(dir: &'a Path) -> Self {
         Self {
             dir,
             envs: Vec::new(),
-            deadline: Instant::now() + crate::daemon_client::CLIENT_READ_TIMEOUT,
+            deadline: read_deadline(),
         }
     }
 
@@ -63,6 +68,25 @@ impl<'a> Git<'a> {
             self.deadline = at;
         }
         self
+    }
+
+    /// Change working tree without restarting the operation's clock.
+    pub(crate) fn in_dir<'b>(&self, dir: &'b Path) -> Git<'b>
+    where
+        'a: 'b,
+    {
+        Git {
+            dir,
+            envs: self.envs.clone(),
+            deadline: self.deadline,
+        }
+    }
+
+    pub(crate) fn check_deadline(&self) -> Result<(), String> {
+        if Instant::now() >= self.deadline {
+            return Err(GIT_TIMED_OUT.into());
+        }
+        Ok(())
     }
 
     /// Set a variable for this call (a scratch `GIT_INDEX_FILE`, an author).
@@ -146,11 +170,30 @@ impl<'a> Git<'a> {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let output = self.output(args)?;
-        if output.ok {
-            return Ok(output.stdout.trim_end_matches(['\n', '\r']).to_string());
+        self.output(args)?.into_text()
+    }
+
+    /// Paths and refs that will be used for a write must round-trip exactly.
+    pub(crate) fn run_utf8<I, S>(&self, args: I) -> Result<String, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.output_with_limit(args, Capture::Utf8)?.into_text()
+    }
+
+    /// Only for quiet queries that document status 1 as "not found".
+    /// In particular, a timeout or failed lookup is never proof of absence.
+    pub(crate) fn run_optional<I, S>(&self, args: I) -> Result<Option<String>, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let output = self.output_with_limit(args, Capture::Utf8)?;
+        if output.code == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
+            return Ok(None);
         }
-        Err(git_failure(&output))
+        output.into_text().map(Some)
     }
 
     /// Run git for its exit status alone (`show-ref --verify --quiet`).
@@ -163,6 +206,15 @@ impl<'a> Git<'a> {
     }
 }
 
+impl GitOutput {
+    fn into_text(self) -> Result<String, String> {
+        if !self.ok {
+            return Err(git_failure(&self));
+        }
+        Ok(self.stdout.trim_end_matches(['\n', '\r']).to_string())
+    }
+}
+
 /// The error a call that ran out of time fails with.
 pub(crate) const GIT_TIMED_OUT: &str = "git did not finish in time";
 
@@ -172,6 +224,7 @@ const STDERR_MAX_BYTES: usize = 64 * 1024;
 #[derive(Clone, Copy)]
 pub(crate) enum Capture {
     Complete,
+    Utf8,
     Prefix(usize),
     Tail(usize),
 }
@@ -220,7 +273,7 @@ impl<R: Read + PipeHandle> Pipe<R> {
             Err(e) => return Err(e),
         };
         let cap = match self.limit {
-            Capture::Complete => STRUCTURED_MAX_BYTES,
+            Capture::Complete | Capture::Utf8 => STRUCTURED_MAX_BYTES,
             Capture::Prefix(n) | Capture::Tail(n) => n,
         };
         let overflow = (self.bytes.len() + n).saturating_sub(cap);
@@ -334,16 +387,23 @@ pub(crate) fn output_before(
             format!("could not collect {program} output: {error}")
         }
     })?;
-    if status.success() && out.truncated && matches!(limit, Capture::Complete) {
+    if status.success() && out.truncated && matches!(limit, Capture::Complete | Capture::Utf8) {
         return Err(format!(
             "{program} output exceeds the {STRUCTURED_MAX_BYTES}-byte limit"
         ));
     }
+    let truncated = out.truncated;
+    let stdout = if status.success() && matches!(limit, Capture::Utf8) {
+        String::from_utf8(Vec::from(out.bytes))
+            .map_err(|_| format!("{program} output contains invalid UTF-8"))?
+    } else {
+        out.text()
+    };
     Ok(GitOutput {
         ok: status.success(),
         code: status.code(),
-        truncated: out.truncated,
-        stdout: out.text(),
+        truncated,
+        stdout,
         stderr: err.text(),
     })
 }
@@ -409,8 +469,7 @@ pub(crate) fn toplevel(dir: &Path) -> Result<PathBuf, String> {
 /// The repository's shared `.git` directory: the same for the main checkout
 /// and every worktree of it, so it identifies the repository.
 pub(crate) fn common_dir(dir: &Path) -> Result<PathBuf, String> {
-    let common = Git::at(dir).run(["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-    plain_canonical(Path::new(&common))
+    Git::at(dir).common_dir()
 }
 
 /// Resolve a ref or revision to a full commit id.
@@ -424,9 +483,14 @@ pub(crate) fn current_branch(dir: &Path) -> Option<String> {
 }
 
 impl Git<'_> {
+    pub(crate) fn common_dir(&self) -> Result<PathBuf, String> {
+        let common = self.run_utf8(["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        plain_canonical(Path::new(&common))
+    }
+
     pub(crate) fn toplevel(&self) -> Result<PathBuf, String> {
         let top = self
-            .run(["rev-parse", "--show-toplevel"])
+            .run_utf8(["rev-parse", "--show-toplevel"])
             .map_err(|error| {
                 format!(
                     "{} is not in a git working tree: {error}",
@@ -438,31 +502,43 @@ impl Git<'_> {
 
     /// This working tree's own git directory (`.git`, or `.git/worktrees/<n>`).
     pub(crate) fn git_dir(&self) -> Result<PathBuf, String> {
-        let git_dir = self.run(["rev-parse", "--path-format=absolute", "--git-dir"])?;
+        let git_dir = self.run_utf8(["rev-parse", "--path-format=absolute", "--git-dir"])?;
         plain_canonical(Path::new(&git_dir))
     }
 
     pub(crate) fn commit_id(&self, revision: &str) -> Result<String, String> {
+        self.optional_commit_id(revision)?
+            .ok_or_else(|| format!("'{revision}' does not name a commit"))
+    }
+
+    pub(crate) fn optional_commit_id(&self, revision: &str) -> Result<Option<String>, String> {
         if revision.starts_with('-') {
             return Err(format!("'{revision}' is not a revision"));
         }
-        let result = self.output([
+        self.run_optional([
             "rev-parse",
             "--verify",
             "--quiet",
             "--end-of-options",
             &format!("{revision}^{{commit}}"),
-        ])?;
-        if !result.ok {
-            return Err(format!("'{revision}' does not name a commit"));
-        }
-        Ok(result.stdout.trim().to_string())
+        ])
+    }
+
+    /// Read the full ref before stripping its namespace. Git's --short can
+    /// include a prefix when the same name exists as a tag.
+    pub(crate) fn branch(&self) -> Result<Option<String>, String> {
+        self.run_optional(["symbolic-ref", "--quiet", "HEAD"])?
+            .map(|name| {
+                name.strip_prefix("refs/heads/")
+                    .filter(|branch| !branch.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| "HEAD does not point to a local branch".to_string())
+            })
+            .transpose()
     }
 
     pub(crate) fn current_branch(&self) -> Option<String> {
-        self.run(["symbolic-ref", "--quiet", "--short", "HEAD"])
-            .ok()
-            .filter(|branch| !branch.is_empty())
+        self.branch().ok().flatten()
     }
 }
 

@@ -2439,13 +2439,13 @@ pub(crate) fn run_aws_ssm_session_command(
     Ok(creds)
 }
 
-fn terminate_ssm_session_best_effort(aws_bin: &str, session_id: &str) {
+fn terminate_ssm_session(aws_bin: &str, session_id: &str) -> bool {
     #[cfg(windows)]
     if !windows_native_cli(aws_bin) {
-        return;
+        return false;
     }
     if session_id.trim().is_empty() {
-        return;
+        return false;
     }
     let mut cmd = Command::new(aws_bin);
     cmd.args([
@@ -2459,11 +2459,8 @@ fn terminate_ssm_session_best_effort(aws_bin: &str, session_id: &str) {
     .env("AWS_PAGER", "")
     .stdin(Stdio::null());
     configure_daemon_process(&mut cmd);
-    if !run_subprocess_bounded(&mut cmd, SSM_TERMINATE_TIMEOUT)
+    run_subprocess_bounded(&mut cmd, SSM_TERMINATE_TIMEOUT)
         .is_ok_and(|output| output.status.success())
-    {
-        eprintln!("SSM session cleanup failed: confirm termination with the session manager");
-    }
 }
 
 #[derive(Deserialize)]
@@ -2660,10 +2657,13 @@ pub(crate) fn discover_ssm_remote_loopback_port(
         "--parameters".to_string(),
         params,
     ];
-    let creds = run_aws_ssm_session_command(aws_bin, &aws_args, runtime_dir)?;
     let client_id = SsmUuid::new_v4()?.to_string();
+    let creds = run_aws_ssm_session_command(aws_bin, &aws_args, runtime_dir)?;
     let result = collect_ssm_discovery_output(&creds, &client_id, aws_bin, target);
-    terminate_ssm_session_best_effort(aws_bin, &creds.session_id);
+    if !terminate_ssm_session(aws_bin, &creds.session_id) {
+        // Discovery runs in the caller, outside the long-lived helper.
+        eprintln!("SSM discovery session termination failed. Check the session in AWS.");
+    }
     let raw_stdout = result?;
     let cleaned = strip_terminal_controls(&raw_stdout);
     let json_text = extract_first_json_object(&cleaned).ok_or_else(|| {
@@ -3126,7 +3126,7 @@ fn spawn_audit_session_event(
     event_name: &str,
     session_id: &str,
     reason: Option<&str>,
-) -> Option<thread::JoinHandle<()>> {
+) -> Option<thread::JoinHandle<bool>> {
     let token =
         client_token_from_env().and_then(|environment| match (environment, &cfg.token_file) {
             (Some(value), _) => Ok(Some(value)),
@@ -3174,12 +3174,86 @@ fn spawn_audit_session_event(
             });
             if let Some(warning) = audit_delivery_warning(&result) {
                 eprintln!("{warning}");
+                return false;
             }
+            true
         });
     if spawned.is_err() {
         eprintln!("SSM session event omitted: audit worker unavailable");
     }
     spawned.ok()
+}
+
+pub(crate) const SSM_SHUTDOWN_FILE: &str = "tunnel.shutdown.json";
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SsmTermination {
+    #[default]
+    Unknown,
+    NotStarted,
+    Confirmed,
+    Failed,
+}
+
+/// A bounded, typed receipt. Never put a session ID, destination,
+/// credentials or provider error in this file.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SsmShutdown {
+    termination: SsmTermination,
+    audit_acknowledged: bool,
+}
+
+impl SsmShutdown {
+    fn terminate(&mut self, cfg: &SsmTunnelConfig, id: &str) {
+        if id.is_empty() {
+            return; // A failed resume already terminated the old session.
+        }
+        if !terminate_ssm_session(&cfg.aws_bin, id) {
+            self.termination = SsmTermination::Failed;
+        } else if self.termination != SsmTermination::Failed {
+            // A successful final stop must not hide an earlier failed rotation.
+            self.termination = SsmTermination::Confirmed;
+        }
+    }
+
+    fn save(&self, runtime: &Path) -> std::io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(runtime)?;
+        serde_json::to_writer(&mut file, self)?;
+        file.as_file().sync_all()?;
+        file.persist(runtime.join(SSM_SHUTDOWN_FILE))?;
+        Ok(())
+    }
+
+    pub(crate) fn read(runtime: &Path) -> Self {
+        let path = runtime.join(SSM_SHUTDOWN_FILE);
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 256) {
+            return Self::default();
+        }
+        File::open(path)
+            .ok()
+            .and_then(|file| serde_json::from_reader(file.take(257)).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn warning(&self) -> Option<&'static str> {
+        match (&self.termination, self.audit_acknowledged) {
+            (SsmTermination::Unknown, _) => Some(
+                "SSM termination and shutdown audit status unknown. Check the session in AWS.",
+            ),
+            (SsmTermination::Failed, false) => Some(
+                "SSM termination failed and the shutdown audit was not acknowledged. Check the session in AWS.",
+            ),
+            (SsmTermination::Failed, true) => Some(
+                "SSM termination failed. Check the session in AWS.",
+            ),
+            (SsmTermination::Confirmed, false) => Some(
+                "SSM termination confirmed but the shutdown audit was not acknowledged.",
+            ),
+            _ => None,
+        }
+    }
 }
 
 fn audit_delivery_warning(result: &Result<IpcResponse, String>) -> Option<&'static str> {
@@ -3197,8 +3271,10 @@ pub(crate) fn run_ssm_tunnel_from_args(args: &[String]) -> Result<(), String> {
     // The launcher removes stale markers *before* spawning. A marker
     // observed here is a cancellation, even while startup is in progress.
     let stop = cfg.runtime_dir.join("tunnel.stop");
+    let mut shutdown = SsmShutdown::default();
     let result = (|| {
         if stop.exists() {
+            shutdown.termination = SsmTermination::NotStarted;
             return Ok(());
         }
         let client_id = SsmUuid::new_v4()?.to_string();
@@ -3207,16 +3283,24 @@ pub(crate) fn run_ssm_tunnel_from_args(args: &[String]) -> Result<(), String> {
             eprintln!("session.terminated: SSM stopped before audit channel opened");
             Ok(())
         } else {
-            forward_session(&cfg, &client_id, &mut creds)
+            forward_session(&cfg, &client_id, &mut creds, &mut shutdown)
         };
         if result.is_err() {
             // A failed data channel cannot deliver its own final event.
             // Never reconnect just to audit a broken or rejected session.
             eprintln!("session.terminated: SSM forwarding failed, remote audit unavailable");
         }
-        terminate_ssm_session_best_effort(&cfg.aws_bin, &creds.session_id);
+        shutdown.terminate(&cfg, &creds.session_id);
         result
     })();
+    // Publish before clearing the sentinel. The launcher may remove the
+    // entire runtime directory as soon as it observes the stop completion.
+    if let Some(warning) = shutdown.warning() {
+        eprintln!("{warning}");
+    }
+    if shutdown.save(&cfg.runtime_dir).is_err() {
+        eprintln!("SSM shutdown status could not be saved");
+    }
     let _ = fs::remove_file(stop);
     result
 }
@@ -3225,6 +3309,7 @@ fn forward_session(
     cfg: &SsmTunnelConfig,
     client_id: &str,
     creds: &mut SsmSessionCredentials,
+    shutdown: &mut SsmShutdown,
 ) -> Result<(), String> {
     let mut ws = open_mgs_data_channel(creds, client_id)?;
     let mut state = SsmStreamState::new();
@@ -3265,12 +3350,17 @@ fn forward_session(
     let stop_sentinel = cfg.runtime_dir.join("tunnel.stop");
     let mut tick_counter: u32 = 0;
     let mut stop_deadline = None;
-    let mut audit: Option<thread::JoinHandle<()>> = None;
+    let mut audit: Option<(bool, thread::JoinHandle<bool>)> = None;
+    let mut closures_acknowledged = true;
 
     loop {
-        if let Some(task) = audit.take_if(|task| task.is_finished()) {
-            if task.join().is_err() {
+        if let Some((closing, task)) = audit.take_if(|(_, task)| task.is_finished()) {
+            let delivered = task.join().unwrap_or_else(|_| {
                 eprintln!("SSM session event delivery failed");
+                false
+            });
+            if closing {
+                closures_acknowledged &= delivered;
             }
         }
         if stop_deadline.is_none() && (tick_counter & 31) == 0 && stop_sentinel.exists() {
@@ -3286,6 +3376,7 @@ fn forward_session(
         tick_counter = tick_counter.wrapping_add(1);
         if let Some(deadline) = stop_deadline {
             if audit.is_none() && pending_audit_events.is_empty() {
+                shutdown.audit_acknowledged = closures_acknowledged;
                 break;
             }
             if Instant::now() >= deadline {
@@ -3299,7 +3390,12 @@ fn forward_session(
         // Preserve lifecycle ordering, including a stop during startup.
         if audit.is_none() && state.handshake_complete() && state.can_send_outbound() {
             if let Some((ev, sid_str, reason)) = pending_audit_events.pop_front() {
-                audit = spawn_audit_session_event(cfg, &ev, &sid_str, reason.as_deref());
+                let closing = ev == "session.terminated";
+                audit = spawn_audit_session_event(cfg, &ev, &sid_str, reason.as_deref())
+                    .map(|task| (closing, task));
+                if closing && audit.is_none() {
+                    closures_acknowledged = false;
+                }
                 did_work = true;
             }
         }
@@ -3575,7 +3671,7 @@ fn forward_session(
                     // The outer cleanup must not terminate this session twice
                     // if cancellation or a failed start interrupts replacement.
                     let old_sid = std::mem::take(&mut creds.session_id);
-                    terminate_ssm_session_best_effort(&cfg.aws_bin, &old_sid);
+                    shutdown.terminate(cfg, &old_sid);
                     if stop_sentinel.exists() {
                         eprintln!("session.terminated: SSM stopped before reconnect, remote audit unavailable");
                         break;

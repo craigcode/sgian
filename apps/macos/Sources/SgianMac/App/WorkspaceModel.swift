@@ -8,6 +8,25 @@ struct MachineSummary: Equatable, Sendable {
     var needsInputCount = 0
     var workingCount = 0
 
+    /// Publish a fresh disconnected row even if an idle tunnel vanishes
+    /// before polling or while its last response is in flight.
+    static func probe(socket: URL, request: () async throws -> WorkspaceSnapshot) async -> MachineSummary {
+        guard FileManager.default.fileExists(atPath: socket.path),
+              let snapshot = try? await request(),
+              FileManager.default.fileExists(atPath: socket.path) else {
+            return MachineSummary(connected: false)
+        }
+        var summary = MachineSummary(connected: true, paneCount: snapshot.panes.count)
+        for pane in snapshot.panes where snapshot.paneStates[pane.id] != .ended {
+            switch snapshot.agentStates[pane.id]?.attention {
+            case .needsInput: summary.needsInputCount += 1
+            case .working: summary.workingCount += 1
+            default: break
+            }
+        }
+        return summary
+    }
+
     var badgeText: String? {
         guard connected else { return nil }
         var parts: [String] = []
@@ -798,37 +817,17 @@ final class WorkspaceModel: ObservableObject {
                     let locator = WorkspaceLocator(machine: machine)
                     // Probe existing local tunnel sockets without spawning unsolicited
                     // SSH connections for idle saved machines.
-                    guard FileManager.default.fileExists(atPath: locator.socketURL.path) else {
-                        continue
+                    let summary = await MachineSummary.probe(socket: locator.socketURL) {
+                        try await DaemonIPCClient(locator: locator).request(
+                            ["command": .string("bootstrap_workspace")],
+                            as: WorkspaceSnapshot.self,
+                            backgroundProbe: true
+                        )
                     }
-                    let probeClient = DaemonIPCClient(locator: locator)
-                    let snapshot = try? await probeClient.request(
-                        ["command": .string("bootstrap_workspace")],
-                        as: WorkspaceSnapshot.self,
-                        backgroundProbe: true
-                    )
                     guard !Task.isCancelled, Self.canApplyMachineProbe(
                         machine, saved: self.savedMachines, active: self.activeMachine
                     ) else { continue }
-                    if let snapshot {
-                        var needsInput = 0
-                        var working = 0
-                        for pane in snapshot.panes where snapshot.paneStates[pane.id] != .ended {
-                            switch snapshot.agentStates[pane.id]?.attention {
-                            case .needsInput: needsInput += 1
-                            case .working: working += 1
-                            default: break
-                            }
-                        }
-                        self.machineSummaries[machine.destinationID] = MachineSummary(
-                            connected: true,
-                            paneCount: snapshot.panes.count,
-                            needsInputCount: needsInput,
-                            workingCount: working
-                        )
-                    } else {
-                        self.machineSummaries[machine.destinationID] = MachineSummary(connected: false)
-                    }
+                    self.machineSummaries[machine.destinationID] = summary
                 }
                 try? await Task.sleep(for: .seconds(15))
             }

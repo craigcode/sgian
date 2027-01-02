@@ -311,6 +311,11 @@ pub(crate) fn ledger_head(path: &Path) -> Result<(u64, String), String> {
         }
         Err(error) => return Err(format!("failed to read ledger {}: {error}", path.display())),
     };
+    // A failed write can leave valid JSON without its final delimiter.
+    // Appending a new line to that prefix would concatenate two records.
+    if !data.is_empty() && !data.ends_with('\n') {
+        return Err(format!("ledger {} has an incomplete tail", path.display()));
+    }
     match data.lines().rev().find(|line| !line.trim().is_empty()) {
         None => Ok((0, String::new())),
         Some(line) => {
@@ -351,7 +356,7 @@ impl LedgerSink {
         payload: Value,
         durable: bool,
     ) -> Result<LedgerRecord, String> {
-        ledger_append(&self.dir, &mut self.heads, pane_id, kind, payload, durable)
+        self.commit_records(pane_id, [(kind, payload)], durable, || Ok(()))
     }
 
     /// Force-take appends two lines. Keep them in one transaction so neither
@@ -363,38 +368,63 @@ impl LedgerSink {
         records: Vec<(&str, Value)>,
         save_workspace: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
+        self.commit_records(pane_id, records, true, save_workspace)
+            .map(|_| ())
+    }
+
+    /// Even a failed write or sync may leave bytes in the file. Every
+    /// producer must roll those bytes back before reusing the cached head.
+    fn commit_records<'a>(
+        &mut self,
+        pane_id: &str,
+        records: impl IntoIterator<Item = (&'a str, Value)>,
+        durable: bool,
+        save_workspace: impl FnOnce() -> Result<(), String>,
+    ) -> Result<LedgerRecord, String> {
         let path = ledger_path(&self.dir, pane_id);
         let mut head = match self.heads.get(pane_id) {
             Some(head) => head.clone(),
             None => ledger_head(&path)?,
         };
+        let new_chain = head.0 == 0;
         #[cfg(test)]
-        let fail_sync = self
-            .fail_sync_kind
-            .is_some_and(|fail| records.iter().any(|(kind, _)| *kind == fail));
+        let mut fail_sync = false;
         let mut bytes = Vec::new();
+        let mut last = None;
         for (kind, payload) in records {
+            #[cfg(test)]
+            {
+                fail_sync |= self.fail_sync_kind == Some(kind);
+            }
             let record = next_record(pane_id, kind, payload, head);
             serde_json::to_writer(&mut bytes, &record)
                 .map_err(|error| format!("failed to encode ledger record: {error}"))?;
             bytes.push(b'\n');
-            head = (record.seq, record.h);
+            head = (record.seq, record.h.clone());
+            last = Some(record);
         }
+        let last = last.ok_or("empty ledger transaction")?;
         // The ledger lock excludes concurrent appends. Use a writable
         // handle so Windows can truncate an uncommitted suffix on error.
         let mut file = OpenOptions::new()
             .write(true)
             .truncate(false)
-            .create(true)
+            .create(new_chain)
             .private_mode()
             .open(&path)
             .map_err(|error| format!("failed to open ledger {}: {error}", path.display()))?;
         let offset = file
             .seek(SeekFrom::End(0))
             .map_err(|error| format!("failed to read ledger length: {error}"))?;
+        if offset == 0 && !new_chain {
+            return Err("ledger was truncated before append".into());
+        }
         let result = file
             .write_all(&bytes)
             .and_then(|_| {
+                if !durable {
+                    return Ok(());
+                }
                 #[cfg(test)]
                 if fail_sync {
                     return Err(std::io::Error::other("test sync failure"));
@@ -411,7 +441,7 @@ impl LedgerSink {
             return Err(error);
         }
         self.heads.insert(pane_id.to_string(), head);
-        Ok(())
+        Ok(last)
     }
 }
 
@@ -432,42 +462,6 @@ fn next_record(
     };
     record.h = ledger_hash(&record.prev, &ledger_body(&record));
     record
-}
-
-/// Append one record, chaining from the cached head (seeded from disk on
-/// first use). One `write_all` of line+'\n'; `durable` adds an fsync (lease
-/// events are rare and are the product; attention flaps are frequent and
-/// are not).
-pub(crate) fn ledger_append(
-    dir: &Path,
-    heads: &mut HashMap<String, (u64, String)>,
-    pane_id: &str,
-    kind: &str,
-    payload: Value,
-    durable: bool,
-) -> Result<LedgerRecord, String> {
-    let path = ledger_path(dir, pane_id);
-    let (seq, prev) = match heads.get(pane_id) {
-        Some(head) => head.clone(),
-        None => ledger_head(&path)?,
-    };
-    let record = next_record(pane_id, kind, payload, (seq, prev));
-    let line = serde_json::to_string(&record)
-        .map_err(|error| format!("failed to encode ledger record: {error}"))?;
-    let mut bytes = Vec::with_capacity(line.len() + 1);
-    bytes.extend_from_slice(line.as_bytes());
-    bytes.push(b'\n');
-    let mut file = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .private_mode()
-        .open(&path)
-        .map_err(|error| format!("failed to open ledger {}: {error}", path.display()))?;
-    file.write_all(&bytes)
-        .and_then(|_| if durable { file.sync_all() } else { Ok(()) })
-        .map_err(|error| format!("failed to append ledger {}: {error}", path.display()))?;
-    heads.insert(pane_id.to_string(), (record.seq, record.h.clone()));
-    Ok(record)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -591,7 +585,7 @@ pub(crate) fn scan_ledger(
             .map_err(io_error)?;
         let mut boundary = [0u8; 1];
         file.read_exact(&mut boundary).map_err(io_error)?;
-        if boundary != [b'\n'] {
+        if boundary[0] != b'\n' {
             return Err(invalid("ledger cursor is not at a record boundary"));
         }
     }
@@ -666,6 +660,21 @@ pub(crate) fn ledger_verify_records(items: &[Value]) -> Result<LedgerSummary, Le
     Ok(summary)
 }
 
+fn read_ledger_row(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+) -> Result<(u64, Option<Value>), String> {
+    line.clear();
+    let n = reader
+        .take(MAX_FRAME_BYTES + 1)
+        .read_until(b'\n', line)
+        .map_err(|e| format!("cannot read ledger: {e}"))?;
+    if n == 0 || n as u64 > MAX_FRAME_BYTES {
+        return Err("truncated or oversized ledger line".into());
+    }
+    Ok((n as u64, serde_json::from_slice(line).ok()))
+}
+
 /// Ordinary listing tolerates torn records, unlike verification. Pin the
 /// first call's byte range and keep at most one response page in memory.
 /// A tail limit is applied once. Cache offsets for small tails and count
@@ -696,22 +705,11 @@ pub(crate) fn list_ledger_page(
         file.seek(SeekFrom::Start(start - 1)).map_err(io_error)?;
         let mut boundary = [0u8; 1];
         file.read_exact(&mut boundary).map_err(io_error)?;
-        if boundary != [b'\n'] {
+        if boundary[0] != b'\n' {
             return Err("ledger cursor is not at a record boundary".into());
         }
     }
     let mut line = Vec::new();
-    let mut read_line = |reader: &mut BufReader<std::io::Take<File>>| {
-        line.clear();
-        let n = reader
-            .take(MAX_FRAME_BYTES + 1)
-            .read_until(b'\n', &mut line)
-            .map_err(io_error)?;
-        if n == 0 || n as u64 > MAX_FRAME_BYTES {
-            return Err("truncated or oversized ledger line".to_string());
-        }
-        Ok((n as u64, serde_json::from_slice::<Value>(&line).ok()))
-    };
     let mut skip = 0;
     if first && limit > 0 {
         const MAX_OFFSETS: usize = 1024;
@@ -720,7 +718,7 @@ pub(crate) fn list_ledger_page(
         let mut reader = BufReader::new(file.take(end));
         let mut at = 0;
         while at < end {
-            let (n, record) = read_line(&mut reader)?;
+            let (n, record) = read_ledger_row(&mut reader, &mut line)?;
             if record.is_some() && limit <= MAX_OFFSETS {
                 if starts.len() == limit {
                     starts.pop_front();
@@ -745,7 +743,7 @@ pub(crate) fn list_ledger_page(
     let mut used = 0;
     let mut response = json!({"pane_id":pane_id});
     while start < end {
-        let (n, record) = read_line(&mut reader)?;
+        let (n, record) = read_ledger_row(&mut reader, &mut line)?;
         if let Some(record) = record {
             if skip > 0 {
                 skip -= 1;
@@ -768,6 +766,138 @@ pub(crate) fn list_ledger_page(
     }
     response["records"] = Value::Array(records);
     Ok(response)
+}
+
+/// The unsent part of a project's chronological tail. Offsets point to
+/// lines in append-only files. No payloads or client-selected paths are
+/// stored by the daemon between requests.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ProjectLedgerCursor {
+    pub(crate) total: usize,
+    pub(crate) remaining: Vec<(String, u64)>,
+}
+
+pub(crate) fn project_ledger_limit(limit: usize) -> usize {
+    match limit {
+        0 => PROJECT_LEDGER_DEFAULT_LIMIT,
+        n => n.min(PROJECT_LEDGER_MAX_LIMIT),
+    }
+}
+
+/// Capture all lengths under the writer lock, then scan without blocking
+/// appends. Keep the newest `limit` positions, never whole member ledgers.
+/// Timestamps can move backwards, so a per-file tail is insufficient.
+fn project_ledger_tail(
+    sink: &Mutex<LedgerSink>,
+    keys: &[String],
+    limit: usize,
+) -> Result<ProjectLedgerCursor, String> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let io_error = |e| format!("cannot read project ledger: {e}");
+    let mut files = Vec::new();
+    {
+        let writer = sink.lock().map_err(|_| "ledger lock poisoned")?;
+        for key in keys {
+            let path = ledger_path(&writer.dir, key);
+            match fs::metadata(&path) {
+                Ok(info) => files.push((key, path, info.len())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io_error(e)),
+            }
+        }
+    }
+    let mut total = 0;
+    let mut tail = BinaryHeap::new();
+    let mut line = Vec::new();
+    for (key, path, end) in files {
+        let mut input = BufReader::new(File::open(path).map_err(io_error)?.take(end));
+        let mut offset = 0;
+        while offset < end {
+            let (size, row) = read_ledger_row(&mut input, &mut line)?;
+            if let Some(row) = row {
+                total += 1;
+                tail.push(Reverse((
+                    row["ts_ms"].as_u64().unwrap_or_default(),
+                    key,
+                    row["seq"].as_u64().unwrap_or_default(),
+                    offset,
+                )));
+                if tail.len() > limit {
+                    tail.pop();
+                }
+            }
+            offset += size;
+        }
+    }
+    let remaining = tail
+        .into_sorted_vec()
+        .into_iter()
+        .rev()
+        .map(|Reverse((_, key, _, offset))| (key.clone(), offset))
+        .collect();
+    Ok(ProjectLedgerCursor { total, remaining })
+}
+
+pub(crate) fn project_ledger_page(
+    sink: &Mutex<LedgerSink>,
+    name: &str,
+    keys: &[String],
+    limit: usize,
+    page: Option<ProjectLedgerCursor>,
+) -> Result<Value, String> {
+    let limit = project_ledger_limit(limit);
+    let mut cursor = match page {
+        None => project_ledger_tail(sink, keys, limit)?,
+        Some(cursor) => {
+            // Untrusted cursors cannot select another project's files.
+            if cursor.remaining.is_empty()
+                || cursor.remaining.len() >= cursor.total.min(limit)
+                || cursor.remaining.iter().any(|(key, _)| !keys.contains(key))
+            {
+                return Err("invalid project ledger cursor or changed membership".into());
+            }
+            cursor
+        }
+    };
+
+    let dir = sink.lock().map_err(|_| "ledger lock poisoned")?.dir.clone();
+    let io_error = |e| format!("cannot read project ledger: {e}");
+    let mut records = Vec::new();
+    let mut line = Vec::new();
+    // Reserve room for the entire cursor. It only shrinks as we read.
+    let mut available = LEDGER_FRAME_BUDGET.saturating_sub(encoded_size(&cursor)?);
+    for (key, offset) in &cursor.remaining {
+        let mut file = File::open(ledger_path(&dir, key)).map_err(io_error)?;
+        if *offset > 0 {
+            file.seek(SeekFrom::Start(offset - 1)).map_err(io_error)?;
+            let mut boundary = [0u8; 1];
+            file.read_exact(&mut boundary).map_err(io_error)?;
+            if boundary[0] != b'\n' {
+                return Err("project ledger cursor is not at a record boundary".into());
+            }
+        }
+        let (_, row) = read_ledger_row(&mut BufReader::new(file), &mut line)?;
+        let row = row.ok_or("invalid record in project ledger snapshot")?;
+        let size = encoded_size(&row)? + 1;
+        if size > available {
+            if records.is_empty() {
+                return Err("single project ledger record exceeds the IPC frame budget".into());
+            }
+            break;
+        }
+        available -= size;
+        records.push(row);
+    }
+    let mut result = json!({"project": name, "total": cursor.total});
+    if records.len() < cursor.remaining.len() {
+        cursor.remaining.drain(..records.len());
+        result["next"] = json!(cursor);
+        result["truncated"] = json!(true);
+    }
+    result["records"] = Value::Array(records);
+    Ok(result)
 }
 
 /// The last `limit` records (0 = all) as raw JSON values; unparseable lines

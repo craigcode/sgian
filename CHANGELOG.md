@@ -206,6 +206,16 @@ Windows client does not show worktrees, diffs or checkpoints yet.
 
 ### Fixes
 
+- Stop checkpoint restores before they overwrite ignored work. Keep the
+  undo checkpoint and the full removal count in large restore replies.
+- Stop a push if Git cannot check the default branch or upstream. Apply
+  one timeout across the Git commands in each operation.
+- Keep a pane open if its keyboard lease cannot be released safely. Roll
+  back incomplete ledger writes and page large project ledger listings.
+- Recover missed agent messages after a browser reconnect without losing
+  drafts. Clear stale tunnel addresses on macOS.
+- Report SSM termination and audit acknowledgement separately when a
+  saved machine is removed or retargeted.
 - Keep checkpoints when worktree removal fails. Check the target before
   restoring files and report the undo checkpoint if a restore fails.
 - Redact private browser links and wrapped credentials in MCP pane reads.
