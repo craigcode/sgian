@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::git::{commit_id, current_branch, Git};
+use crate::git::Git;
 use crate::worktree::BASE_CONFIG_KEY;
 
 /// The patch text returned in one response is cut at this size.
@@ -122,54 +122,56 @@ pub(crate) struct DiffOptions<'a> {
 
 /// The id of the empty tree in this repository's hash format: what "from"
 /// is before the first commit.
-pub(crate) fn empty_tree(dir: &Path) -> Result<String, String> {
+fn empty_tree(git: &Git) -> Result<String, String> {
     // `mktree` with no input writes (idempotently) and prints the empty tree.
-    Git::at(dir).run(["mktree"])
+    git.run(["mktree"])
 }
 
 /// `HEAD` as a commit id, or the empty tree in a repository with no commits.
-pub(crate) fn head_or_empty(dir: &Path) -> Result<String, String> {
-    commit_id(dir, "HEAD").or_else(|_| empty_tree(dir))
+fn head_or_empty(git: &Git) -> Result<String, String> {
+    match git.optional_commit_id("HEAD")? {
+        Some(head) => Ok(head),
+        None => empty_tree(git),
+    }
 }
 
 /// The base a branch diff is measured against: the one named, else the one
 /// recorded when the worktree was created, else the remote's default branch.
-pub(crate) fn branch_base(dir: &Path, explicit: Option<&str>) -> Result<String, String> {
+pub(crate) fn branch_base(git: &Git, explicit: Option<&str>) -> Result<Option<String>, String> {
     if let Some(base) = explicit.map(str::trim).filter(|base| !base.is_empty()) {
-        commit_id(dir, base)?;
-        return Ok(base.to_string());
+        git.commit_id(base)?;
+        return Ok(Some(base.to_string()));
     }
-    let git = Git::at(dir);
-    if let Some(branch) = current_branch(dir) {
-        if let Ok(base) = git.run([
+    if let Some(branch) = git.branch()? {
+        if let Some(base) = git.run_optional([
             "config",
             "--get",
             &format!("branch.{branch}.{BASE_CONFIG_KEY}"),
-        ]) {
-            if !base.is_empty() && commit_id(dir, &base).is_ok() {
-                return Ok(base);
+        ])? {
+            if !base.is_empty() && git.optional_commit_id(&base)?.is_some() {
+                return Ok(Some(base));
             }
         }
     }
     for candidate in ["refs/remotes/origin/HEAD", "main", "master"] {
         let name = if candidate.starts_with("refs/") {
-            match git.run(["symbolic-ref", "--quiet", "--short", candidate]) {
-                Ok(name) if !name.is_empty() => name,
+            match git.run_optional(["symbolic-ref", "--quiet", "--short", candidate])? {
+                Some(name) if !name.is_empty() => name,
                 _ => continue,
             }
         } else {
             candidate.to_string()
         };
-        if commit_id(dir, &name).is_ok() {
-            return Ok(name);
+        if git.optional_commit_id(&name)?.is_some() {
+            return Ok(Some(name));
         }
     }
-    Err("no base branch found; name one with --base".to_string())
+    Ok(None)
 }
 
 /// Resolve a scope to the commits it compares.
 pub(crate) fn plan_scope(
-    dir: &Path,
+    git: &Git,
     scope: DiffScope,
     base: Option<&str>,
 ) -> Result<DiffPlan, String> {
@@ -177,13 +179,13 @@ pub(crate) fn plan_scope(
         DiffScope::Uncommitted => DiffPlan {
             scope: "uncommitted".to_string(),
             base: None,
-            from: Some(head_or_empty(dir)?),
+            from: Some(head_or_empty(git)?),
             to: DiffEnd::WorkingTree,
         },
         DiffScope::Staged => DiffPlan {
             scope: "staged".to_string(),
             base: None,
-            from: Some(head_or_empty(dir)?),
+            from: Some(head_or_empty(git)?),
             to: DiffEnd::Index,
         },
         DiffScope::Unstaged => DiffPlan {
@@ -193,10 +195,11 @@ pub(crate) fn plan_scope(
             to: DiffEnd::WorkingTree,
         },
         DiffScope::Branch => {
-            let base = branch_base(dir, base)?;
-            let merge_base = Git::at(dir)
-                .run(["merge-base", "--end-of-options", &base, "HEAD"])
-                .map_err(|_| format!("'{base}' and HEAD share no history"))?;
+            let base =
+                branch_base(git, base)?.ok_or("no base branch found; name one with --base")?;
+            let merge_base = git
+                .run_optional(["merge-base", "--end-of-options", &base, "HEAD"])?
+                .ok_or_else(|| format!("'{base}' and HEAD share no history"))?;
             DiffPlan {
                 scope: "branch".to_string(),
                 base: Some(base),
@@ -361,18 +364,13 @@ pub(crate) fn truncate_at_char(text: &mut String, limit: usize) -> bool {
     true
 }
 
-/// Run a planned diff in the working tree `dir` is in.
-pub(crate) fn run(
-    dir: &Path,
-    plan: &DiffPlan,
-    options: &DiffOptions,
-) -> Result<DiffResult, String> {
-    let deadline = Some(std::time::Instant::now() + crate::daemon_client::CLIENT_READ_TIMEOUT);
-    let root = Git::at(dir).deadline(deadline).toplevel()?;
+/// Run a planned diff with the same budget used for scope discovery.
+pub(crate) fn run(git: &Git, plan: &DiffPlan, options: &DiffOptions) -> Result<DiffResult, String> {
+    let root = git.toplevel()?;
     let path = options.path.map(validate_diff_path).transpose()?;
 
     // A diff ending at the working tree needs untracked files visible.
-    let mut git = Git::at(&root).deadline(deadline);
+    let mut git = git.in_dir(&root);
     let _scratch = if plan.to == DiffEnd::WorkingTree {
         let scratch = ScratchIndex::copy_of(&git, "diff")?;
         git = git.env("GIT_INDEX_FILE", scratch.path());
@@ -420,7 +418,7 @@ pub(crate) fn run(
     truncated |= truncate_at_char(&mut patch, PATCH_MAX_BYTES);
 
     Ok(DiffResult {
-        branch: git.current_branch(),
+        branch: git.branch()?,
         root: root.to_string_lossy().to_string(),
         scope: plan.scope.clone(),
         base: plan.base.clone(),

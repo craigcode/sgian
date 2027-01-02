@@ -116,7 +116,11 @@ characters. Notes: trimmed, 1 to 4,096 bytes.
 
 The lease is per pane, not per process: a pane whose shell exits keeps its
 lease until released, revoked, or the pane is closed. Closing a held pane
-ledgers `lease.revoked { why: "pane closed" }`. A lease held by an MCP
+ledgers `lease.revoked { why: "pane closed" }`. The daemon commits the
+revocation and the updated workspace before tearing down the pane. A
+failed write leaves the pane and its lease intact for a retry. A failed
+ledger write or sync rolls back the new suffix before another record can
+reuse its sequence number. A lease held by an MCP
 client (holder `mcp:…`) that has had no input for `mcp_lease_idle_secs`
 (unset 1800, 0 never) is taken back the same way: `lease.revoked { by:
 "daemon", why: "no input for N min" }`. A person's lease has no clock.

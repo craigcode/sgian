@@ -501,6 +501,37 @@ fn refused_removal_preserves_checkpoints_on_large_or_failed_status() {
 
 #[cfg(unix)]
 #[test]
+fn checkpoint_deadline_includes_ref_listing_after_snapshot() {
+    use std::os::unix::fs::PermissionsExt;
+    let test = TestRepo::new();
+    let bin = tempfile::tempdir().unwrap();
+    let wrapper = bin.path().join("git");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+export PATH="$ORIGINAL_PATH"
+case " $* " in
+    *" for-each-ref "*) touch "$MARKER"; sleep 15 ;;
+esac
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let marker = bin.path().join("listed");
+    let git = Git::at(&test.repo)
+        .env("ORIGINAL_PATH", std::env::var_os("PATH").unwrap())
+        .env("PATH", bin.path())
+        .env("MARKER", &marker)
+        .deadline(Some(Instant::now() + Duration::from_secs(2)));
+    let error = checkpoint::create_in(&git, &test.repo, "late").unwrap_err();
+    assert!(marker.exists(), "{error}");
+    assert!(error.contains(crate::git::GIT_TIMED_OUT), "{error}");
+    assert!(checkpoint::list(&test.repo).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
 fn checkpoint_restore_handles_trees_larger_than_the_output_limit() {
     let test = TestRepo::new();
     checkpoint::create(&test.repo, "target").unwrap();
@@ -557,6 +588,168 @@ fn git_removal_refusal_after_clean_status_keeps_the_checkpoint_series() {
 }
 
 #[test]
+fn restore_refuses_newly_ignored_work_before_removing_anything() {
+    let test = TestRepo::new();
+    test.write("draft", "old");
+    checkpoint::create(&test.repo, "before ignore").unwrap();
+    test.write(".gitignore", ".env\ndraft\n");
+    test.write("draft", "private newer work");
+    test.write("later", "keep this too");
+    assert_eq!(test.git(&["check-ignore", "draft"]), "draft");
+    let index = test.git(&["write-tree"]);
+    let err = checkpoint::restore(&test.repo, "1").unwrap_err();
+    assert!(err.contains("ignored") && err.contains("draft"), "{err}");
+    assert_eq!(test.read("draft"), "private newer work");
+    assert_eq!(test.read("later"), "keep this too");
+    assert_eq!(test.read(".gitignore"), ".env\ndraft\n");
+    assert_eq!(test.git(&["write-tree"]), index);
+    let undo = checkpoint::resolve(&test.repo, "latest").unwrap();
+    assert_eq!(undo.id, 2);
+    assert!(test
+        .git(&["ls-tree", &undo.commit, "--", "draft"])
+        .is_empty());
+}
+
+#[test]
+fn refused_restore_keeps_the_oldest_target_at_the_retention_limit() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let test = TestRepo::new();
+    test.write("draft", "original");
+    let target = checkpoint::create(&test.repo, "oldest").unwrap().checkpoint;
+    let prefix = checkpoint::scope_prefix(&test.repo);
+    let mut command = Command::new("git");
+    for key in crate::git::REDIRECTING_ENV {
+        command.env_remove(key);
+    }
+    let mut update = command
+        .current_dir(&test.repo)
+        .args(["update-ref", "--stdin"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = update.stdin.take().unwrap();
+    for id in 2..=checkpoint::CHECKPOINT_MAX_PER_SCOPE {
+        writeln!(input, "create {prefix}{id:08} {}", target.commit).unwrap();
+    }
+    drop(input);
+    assert!(update.wait().unwrap().success());
+    test.write(".gitignore", ".env\ndraft\n");
+    test.write("draft", "keep");
+    let request = DaemonRequest::CheckpointRestore {
+        target: GitTarget::default(),
+        id: "1".into(),
+    };
+    assert!(client_timeout(&request) > checkpoint::RESTORE_TIMEOUT);
+    assert!(checkpoint::restore_before(&test.repo, "1", Instant::now())
+        .unwrap_err()
+        .contains(crate::git::GIT_TIMED_OUT));
+    assert_eq!(
+        checkpoint::list(&test.repo).unwrap().len(),
+        checkpoint::CHECKPOINT_MAX_PER_SCOPE
+    );
+    assert!(checkpoint::restore(&test.repo, "1")
+        .unwrap_err()
+        .contains("ignored"));
+    assert_eq!(test.read("draft"), "keep");
+    assert_eq!(checkpoint::resolve(&test.repo, "1").unwrap(), target);
+    fs::remove_file(test.repo.join("draft")).unwrap();
+    checkpoint::restore(&test.repo, "1").unwrap();
+    assert_eq!(test.read("draft"), "original");
+}
+
+#[test]
+fn restore_protects_ignored_ancestors_and_descendants_in_file_directory_swaps() {
+    let test = TestRepo::new();
+    test.write("draft/note", "nested");
+    checkpoint::create(&test.repo, "directory").unwrap();
+    fs::remove_file(test.repo.join("draft/note")).unwrap();
+    fs::remove_dir(test.repo.join("draft")).unwrap();
+    test.write("draft", "flat");
+    test.write(".gitignore", ".env\ndraft\n");
+    test.write("later", "keep");
+    assert!(checkpoint::restore(&test.repo, "1")
+        .unwrap_err()
+        .contains("ignored"));
+    assert_eq!(test.read("draft"), "flat");
+    assert_eq!(test.read("later"), "keep");
+
+    // The same type change is safe when every displaced file has an undo copy.
+    test.write(".gitignore", ".env\n");
+    let flat = checkpoint::restore(&test.repo, "1").unwrap().undo;
+    assert_eq!(test.read("draft/note"), "nested");
+    test.write("draft/.env", "private");
+    assert!(checkpoint::restore(&test.repo, &flat.id.to_string())
+        .unwrap_err()
+        .contains("ignored"));
+    assert_eq!(test.read("draft/.env"), "private");
+    assert_eq!(test.read("draft/note"), "nested");
+    fs::remove_file(test.repo.join("draft/.env")).unwrap();
+    fs::create_dir(test.repo.join("draft/build")).unwrap();
+    assert!(checkpoint::restore(&test.repo, &flat.id.to_string())
+        .unwrap_err()
+        .contains("ignored"));
+    assert!(test.repo.join("draft/build").is_dir());
+    fs::remove_dir(test.repo.join("draft/build")).unwrap();
+    checkpoint::restore(&test.repo, &flat.id.to_string()).unwrap();
+    assert_eq!(test.read("draft"), "flat");
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_never_follows_an_ignored_symlink() {
+    let test = TestRepo::new();
+    test.write("d/note", "old");
+    checkpoint::create(&test.repo, "before link").unwrap();
+    let outside = test.worktrees.join("outside");
+    fs::rename(test.repo.join("d"), &outside).unwrap();
+    fs::write(outside.join("note"), "keep").unwrap();
+    std::os::unix::fs::symlink(&outside, test.repo.join("d")).unwrap();
+    test.write(".gitignore", ".env\nd\n");
+    assert!(checkpoint::restore(&test.repo, "1")
+        .unwrap_err()
+        .contains("ignored"));
+    assert!(test.repo.join("d").is_symlink());
+    assert_eq!(test.read("d/note"), "keep");
+}
+
+#[test]
+fn checkpoint_restore_keeps_undo_and_count_when_removed_paths_exceed_a_frame() {
+    let test = TestRepo::new();
+    checkpoint::create(&test.repo, "target").unwrap();
+    test.write("later", "new");
+    let mut restored = checkpoint::restore(&test.repo, "1").unwrap();
+    assert_eq!(restored.removed, ["later"]);
+    assert_eq!(restored.removed_count, 1);
+    let paths: Vec<_> = (0..41_500).map(|n| format!("{n:0200}")).collect();
+    assert!(crate::frame::encode(&paths).is_err());
+    (restored.removed, restored.removed_count) =
+        checkpoint::removal_summary(paths.iter().map(String::as_str));
+    assert_eq!(restored.removed_count, paths.len());
+    assert!(!restored.removed.is_empty() && restored.removed.len() < paths.len());
+    assert_eq!(&paths[..restored.removed.len()], restored.removed);
+    let reply = json!({"ok": true, "result": restored});
+    assert_eq!(reply["result"]["undo"]["id"], 2);
+    assert_eq!(reply["result"]["removed_count"], 41_500);
+    crate::frame::encode(&reply).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn restore_refuses_lossy_paths_before_deleting_files() {
+    use std::os::unix::ffi::OsStrExt;
+    let test = TestRepo::new();
+    checkpoint::create(&test.repo, "target").unwrap();
+    let invalid = test.repo.join(std::ffi::OsStr::from_bytes(b"bad-\xff"));
+    fs::write(&invalid, "keep").unwrap();
+    test.write("bad-\u{fffd}", "distinct");
+    let err = checkpoint::restore(&test.repo, "1").unwrap_err();
+    assert!(err.contains("invalid UTF-8"), "{err}");
+    assert_eq!(test.read("bad-\u{fffd}"), "distinct");
+    assert_eq!(fs::read_to_string(invalid).unwrap(), "keep");
+}
+
+#[test]
 fn failed_checkpoint_preflight_preserves_new_files_and_identifies_undo() {
     let test = TestRepo::new();
     test.write("README.md", "target");
@@ -578,8 +771,9 @@ fn failed_checkpoint_preflight_preserves_new_files_and_identifies_undo() {
 
 fn diff(test: &TestRepo, dir: &Path, scope: DiffScope) -> gitdiff::DiffResult {
     let _ = test;
-    let plan = gitdiff::plan_scope(dir, scope, None).expect("plan");
-    gitdiff::run(dir, &plan, &DiffOptions::default()).expect("diff")
+    let git = Git::at(dir);
+    let plan = gitdiff::plan_scope(&git, scope, None).expect("plan");
+    gitdiff::run(&git, &plan, &DiffOptions::default()).expect("diff")
 }
 
 #[test]
@@ -641,9 +835,10 @@ fn diff_scopes_include_untracked_files_without_touching_the_index() {
     assert!(leftovers.is_empty(), "{leftovers:?}");
 
     // One path, and the summary alone.
-    let plan = gitdiff::plan_scope(&test.repo, DiffScope::Uncommitted, None).unwrap();
+    let git = Git::at(&test.repo);
+    let plan = gitdiff::plan_scope(&git, DiffScope::Uncommitted, None).unwrap();
     let one = gitdiff::run(
-        &test.repo,
+        &git,
         &plan,
         &DiffOptions {
             path: Some("README.md"),
@@ -659,7 +854,7 @@ fn diff_scopes_include_untracked_files_without_touching_the_index() {
             stat_only: true,
         };
         assert!(
-            gitdiff::run(&test.repo, &plan, &options).is_err(),
+            gitdiff::run(&git, &plan, &options).is_err(),
             "accepted {bad:?}"
         );
     }
@@ -706,9 +901,10 @@ fn branch_diff_measures_a_worktree_against_its_recorded_base() {
     let uncommitted = diff(&test, &path, DiffScope::Uncommitted);
     assert!(uncommitted.files.iter().all(|f| f.path != "src/lib.txt"));
 
-    let explicit = gitdiff::plan_scope(&path, DiffScope::Branch, Some("feature")).unwrap();
+    let git = Git::at(&path);
+    let explicit = gitdiff::plan_scope(&git, DiffScope::Branch, Some("feature")).unwrap();
     assert_eq!(explicit.from, Some(commit_id(&path, "HEAD").unwrap()));
-    assert!(gitdiff::plan_scope(&path, DiffScope::Branch, Some("nope")).is_err());
+    assert!(gitdiff::plan_scope(&git, DiffScope::Branch, Some("nope")).is_err());
 }
 
 #[test]
@@ -717,14 +913,15 @@ fn diff_works_before_the_first_commit() {
     let repo = crate::git::plain_canonical(dir.path()).unwrap();
     Git::at(&repo).run(["init", "--quiet"]).unwrap();
     fs::write(repo.join("first.txt"), "a\nb\n").unwrap();
-    let plan = gitdiff::plan_scope(&repo, DiffScope::Uncommitted, None).unwrap();
-    let result = gitdiff::run(&repo, &plan, &DiffOptions::default()).unwrap();
+    let git = Git::at(&repo);
+    let plan = gitdiff::plan_scope(&git, DiffScope::Uncommitted, None).unwrap();
+    let result = gitdiff::run(&git, &plan, &DiffOptions::default()).unwrap();
     assert_eq!(result.files.len(), 1);
     assert_eq!(result.files[0].status, "added");
     assert_eq!(result.additions, 2);
 
     let outside = tempfile::tempdir().unwrap();
-    assert!(gitdiff::plan_scope(outside.path(), DiffScope::Uncommitted, None).is_err());
+    assert!(gitdiff::plan_scope(&Git::at(outside.path()), DiffScope::Uncommitted, None).is_err());
 }
 
 #[test]
@@ -770,7 +967,7 @@ fn checkpoints_capture_restore_and_undo_without_touching_branch_or_index() {
         from: Some(first.checkpoint.commit.clone()),
         to: DiffEnd::Commit(second.checkpoint.commit.clone()),
     };
-    let turn = gitdiff::run(&test.repo, &plan, &DiffOptions::default()).unwrap();
+    let turn = gitdiff::run(&Git::at(&test.repo), &plan, &DiffOptions::default()).unwrap();
     let mut changed: Vec<_> = turn
         .files
         .iter()

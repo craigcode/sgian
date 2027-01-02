@@ -82,6 +82,21 @@ describe("web bridge", () => {
     expect(init.signal.aborted).toBe(true);
   });
 
+  it("requests snapshot recovery only after a successful resubscription", async () => {
+    const recovered = vi.fn();
+    let stream;
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce({ ok: true, body: new ReadableStream({ start(c) { c.close(); } }) })
+      .mockResolvedValueOnce({ ok: false, status: 503 })
+      .mockResolvedValueOnce({ ok: true, body: new ReadableStream({ start(c) { stream = c; } }) });
+    const bridge = createWebBridge({ fetchImpl, page: pageFor(), retryMs: 1 });
+    await bridge.nativeListen("stream-reconnected", recovered);
+    await vi.waitFor(() => expect(recovered).toHaveBeenCalledTimes(1));
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    bridge.close();
+    stream.close();
+  });
+
   it("reconnects on EOF, stops after rejection and never retries a closed page", async () => {
     const fetchImpl = vi.fn()
       .mockResolvedValueOnce({ ok: true, body: new ReadableStream({ start(c) { c.close(); } }) })

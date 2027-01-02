@@ -878,6 +878,67 @@ fn machine_token_gui_helper_writes_clears_and_refuses_external_token_file() {
 }
 
 #[test]
+fn retiring_an_ssm_machine_warns_when_no_reliable_shutdown_receipt_survives() {
+    for retarget in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path();
+        let entry = MachineEntry {
+            name: "box".into(),
+            transport: "ssm".into(),
+            host: None,
+            port: None,
+            workspace: "/srv/repo".into(),
+            target: Some("i-retired".into()),
+            token_file: None,
+        };
+        let add = |entry| MachineCommand::Add {
+            entry,
+            token_stdin: true,
+        };
+        control_machine_in(app, add(entry.clone()), &b"old-fixture"[..], true).unwrap();
+        let runtime = machine_runtime_dir_in(app, &entry);
+        ensure_private_dir(&runtime).unwrap();
+        fs::write(
+            runtime.join(TUNNEL_LOG_FILE),
+            "SSM session cleanup failed: private-log",
+        )
+        .unwrap();
+        let command = if retarget {
+            // A malformed result cannot turn an uncertain stop into success
+            // or inject arbitrary content into the caller's JSON.
+            fs::write(
+                runtime.join(SSM_SHUTDOWN_FILE),
+                r#"{"termination":"confirmed","audit_acknowledged":true,"private":"private-info"}"#,
+            )
+            .unwrap();
+            add(MachineEntry {
+                target: Some("i-new".into()),
+                ..entry.clone()
+            })
+        } else {
+            MachineCommand::Remove {
+                name: entry.name.clone(),
+            }
+        };
+        let response = control_machine_in(app, command, &b"new-fixture"[..], true).unwrap();
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["ssm_cleanup"]["termination"], "unknown");
+        assert!(response["warning"].as_str().unwrap().contains("unknown"));
+        for private in [
+            "private-log",
+            "private-info",
+            "i-retired",
+            "old-fixture",
+            "new-fixture",
+        ] {
+            assert!(!response.to_string().contains(private));
+        }
+        assert!(!runtime.exists());
+        assert!(!machine_default_token_path_in(app, &entry).exists());
+    }
+}
+
+#[test]
 fn machine_gui_rejects_stale_save_clear_and_connect_after_alias_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let app = dir.path();

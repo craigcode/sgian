@@ -252,6 +252,125 @@ impl Remote {
 }
 
 #[test]
+fn a_missing_default_or_upstream_must_be_confirmed() {
+    let remote = Remote::new();
+    let wt = &remote.worktree;
+    let git = Git::at(wt);
+    // An added remote may not have a HEAD yet. A first push can still use it.
+    git.run(["remote", "set-head", "origin", "--delete"])
+        .unwrap();
+    let status = ship::status(wt).unwrap();
+    assert!(status.default_branch.is_none());
+    assert!(status.upstream.is_none());
+    assert!(status.push_blocked.is_none());
+
+    // A direct ref exists but has no symbolic target. A quiet exit from
+    // symbolic-ref must not be mistaken for absence in this case.
+    git.run(["update-ref", "refs/remotes/origin/HEAD", "HEAD"])
+        .unwrap();
+    assert!(ship::status(wt).unwrap_err().contains("default branch"));
+    git.run(["remote", "set-head", "origin", "main"]).unwrap();
+
+    // Missing remote-tracking data must not turn a configured upstream
+    // into an implicit request to replace it on the next push.
+    git.run(["config", "branch.fix.remote", "origin"]).unwrap();
+    git.run(["config", "branch.fix.merge", "refs/heads/missing"])
+        .unwrap();
+    let err = ship::push(&git, Instant::now() + ship::PUSH_TIMEOUT).unwrap_err();
+    assert!(err.contains("upstream"), "{err}");
+    assert_eq!(remote.remote_commit("fix"), None);
+    assert_eq!(
+        git.run(["config", "branch.fix.merge"]).unwrap(),
+        "refs/heads/missing"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn slow_default_branch_and_failed_upstream_lookups_cannot_start_a_push() {
+    use std::os::unix::fs::PermissionsExt;
+    let remote = Remote::new();
+    let bin = tempfile::tempdir().unwrap();
+    let script = bin.path().join("git");
+    // Only this Git instance sees the wrapper. Every other query goes to
+    // the real git against this test's private local repository.
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+export PATH="$ORIGINAL_PATH"
+case " $* " in
+  *" push "*) touch "$MARKERS/push"; exit 100 ;;
+  *" $QUERY "*)
+    touch "$MARKERS/$MODE"
+    if [ "$MODE" = slow ]; then sleep 15; fi
+    echo "injected metadata error" >&2
+    exit 128 ;;
+esac
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let git = Git::at(&remote.test.repo)
+        .env("PATH", bin.path())
+        .env("ORIGINAL_PATH", path)
+        .env("MARKERS", bin.path());
+    let slow = git
+        .in_dir(&remote.test.repo)
+        .env("QUERY", "symbolic-ref --quiet refs/remotes/origin/HEAD")
+        .env("MODE", "slow")
+        .deadline(Some(Instant::now() + Duration::from_secs(2)));
+    let error = ship::push(&slow, Instant::now() + ship::PUSH_TIMEOUT).unwrap_err();
+    assert!(bin.path().join("slow").exists(), "{error}");
+    assert!(error.contains(crate::git::GIT_TIMED_OUT), "{error}");
+
+    // Give the feature branch a mismatched upstream. If discovery silently
+    // forgot it the push would be allowed and set a new upstream.
+    let wt = &remote.worktree;
+    Git::at(wt)
+        .run(["branch", "--set-upstream-to=origin/main", "fix"])
+        .unwrap();
+    let failed = git
+        .in_dir(wt)
+        .env("QUERY", "@{upstream}")
+        .env("MODE", "failed");
+    let error = ship::push(&failed, Instant::now() + ship::PUSH_TIMEOUT).unwrap_err();
+    assert!(bin.path().join("failed").exists(), "{error}");
+    assert!(error.contains("injected metadata error"), "{error}");
+    assert!(!bin.path().join("push").exists());
+    assert_eq!(remote.remote_commit("fix"), None);
+}
+
+#[test]
+fn discovery_and_execution_respect_an_expired_git_budget() {
+    use crate::gitdiff::{self, DiffOptions, DiffScope};
+    let remote = Remote::new();
+    let wt = &remote.worktree;
+    let git = Git::at(wt);
+    let plan = gitdiff::plan_scope(&git, DiffScope::Branch, None).unwrap();
+    let expired = Git::at(wt).deadline(Some(Instant::now()));
+    let timeout = crate::git::GIT_TIMED_OUT;
+    for scope in [DiffScope::Branch, DiffScope::Uncommitted, DiffScope::Staged] {
+        assert_eq!(
+            gitdiff::plan_scope(&expired, scope, None).unwrap_err(),
+            timeout
+        );
+    }
+    assert!(gitdiff::run(&expired, &plan, &DiffOptions::default())
+        .unwrap_err()
+        .ends_with(timeout));
+    assert!(worktree::list_in(&remote.test.worktrees, &expired)
+        .unwrap_err()
+        .ends_with(timeout));
+    assert!(ship::commit(&expired, "unused", true)
+        .unwrap_err()
+        .ends_with(timeout));
+    assert_eq!(ship::push(&git, Instant::now()).unwrap_err(), timeout);
+    assert_eq!(remote.remote_commit("fix"), None);
+}
+
+#[test]
 fn commit_takes_every_change_or_only_the_staged_ones() {
     let remote = Remote::new();
     let wt = &remote.worktree;
@@ -271,12 +390,13 @@ fn commit_takes_every_change_or_only_the_staged_ones() {
     // A local path is not a GitHub repository; gh is left to work it out.
     assert_eq!(status.remote_repo, None);
 
-    let error = ship::commit(wt, "  ", true).unwrap_err();
+    let error = ship::commit(&Git::at(wt), "  ", true).unwrap_err();
     assert!(error.contains("needs a message"), "{error}");
-    let error = ship::commit(wt, "only staged", false).unwrap_err();
+    let error = ship::commit(&Git::at(wt), "only staged", false).unwrap_err();
     assert!(error.contains("nothing is staged"), "{error}");
 
-    let committed = ship::commit(wt, "Change the readme\n\nAnd add a file.", true).unwrap();
+    let committed =
+        ship::commit(&Git::at(wt), "Change the readme\n\nAnd add a file.", true).unwrap();
     assert_eq!(committed.subject, "Change the readme");
     assert_eq!(committed.files, 2, "ignored .env stays out");
     assert_eq!(committed.branch.as_deref(), Some("fix"));
@@ -289,13 +409,13 @@ fn commit_takes_every_change_or_only_the_staged_ones() {
         .join("SGIAN_COMMIT_MSG")
         .exists());
 
-    let error = ship::commit(wt, "again", true).unwrap_err();
+    let error = ship::commit(&Git::at(wt), "again", true).unwrap_err();
     assert!(error.contains("nothing to commit"), "{error}");
 
     fs::write(wt.join("a.txt"), "a\n").unwrap();
     fs::write(wt.join("b.txt"), "b\n").unwrap();
     Git::at(wt).run(["add", "a.txt"]).unwrap();
-    let committed = ship::commit(wt, "Only a", false).unwrap();
+    let committed = ship::commit(&Git::at(wt), "Only a", false).unwrap();
     assert_eq!(committed.files, 1);
     assert!(Git::at(wt)
         .run(["status", "--porcelain"])
@@ -321,7 +441,7 @@ fn commit_hooks_run_and_their_refusal_is_reported() {
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(remote.worktree.join("x.txt"), "x\n").unwrap();
     let head = commit_id(&remote.worktree, "HEAD").unwrap();
-    let error = ship::commit(&remote.worktree, "Add x", true).unwrap_err();
+    let error = ship::commit(&Git::at(&remote.worktree), "Add x", true).unwrap_err();
     assert!(error.contains("lint failed: tabs"), "{error}");
     assert_eq!(commit_id(&remote.worktree, "HEAD").unwrap(), head);
 }
@@ -331,9 +451,9 @@ fn push_sets_the_upstream_once_and_never_forces() {
     let remote = Remote::new();
     let wt = &remote.worktree;
     fs::write(wt.join("x.txt"), "x\n").unwrap();
-    let first = ship::commit(wt, "Add x", true).unwrap();
+    let first = ship::commit(&Git::at(wt), "Add x", true).unwrap();
 
-    let pushed = ship::push(wt).unwrap();
+    let pushed = ship::push(&Git::at(wt), Instant::now() + ship::PUSH_TIMEOUT).unwrap();
     assert!(pushed.set_upstream);
     assert_eq!(
         (pushed.branch.as_str(), pushed.remote.as_str()),
@@ -345,9 +465,9 @@ fn push_sets_the_upstream_once_and_never_forces() {
     assert_eq!((status.ahead, status.behind), (Some(0), Some(0)));
 
     fs::write(wt.join("y.txt"), "y\n").unwrap();
-    let second = ship::commit(wt, "Add y", true).unwrap();
+    let second = ship::commit(&Git::at(wt), "Add y", true).unwrap();
     assert_eq!(ship::status(wt).unwrap().ahead, Some(1));
-    let pushed = ship::push(wt).unwrap();
+    let pushed = ship::push(&Git::at(wt), Instant::now() + ship::PUSH_TIMEOUT).unwrap();
     assert!(!pushed.set_upstream);
     assert_eq!(remote.remote_commit("fix"), Some(second.commit.clone()));
 
@@ -371,8 +491,8 @@ fn push_sets_the_upstream_once_and_never_forces() {
     }
     let theirs = remote.remote_commit("fix").unwrap();
     fs::write(wt.join("z.txt"), "z\n").unwrap();
-    ship::commit(wt, "Add z", true).unwrap();
-    assert!(ship::push(wt).is_err());
+    ship::commit(&Git::at(wt), "Add z", true).unwrap();
+    assert!(ship::push(&Git::at(wt), Instant::now() + ship::PUSH_TIMEOUT).is_err());
     assert_eq!(remote.remote_commit("fix"), Some(theirs));
 }
 
@@ -382,13 +502,21 @@ fn push_refuses_the_default_branch_and_a_detached_head() {
     let main_status = ship::status(&remote.test.repo).unwrap();
     assert_eq!(main_status.branch.as_deref(), Some("main"));
     assert_eq!(main_status.pr_base, None, "main has no base of its own");
-    let error = ship::push(&remote.test.repo).unwrap_err();
+    let error = ship::push(
+        &Git::at(&remote.test.repo),
+        Instant::now() + ship::PUSH_TIMEOUT,
+    )
+    .unwrap_err();
     assert!(error.contains("default branch"), "{error}");
 
     Git::at(&remote.worktree)
         .run(["checkout", "--quiet", "--detach"])
         .unwrap();
-    let error = ship::push(&remote.worktree).unwrap_err();
+    let error = ship::push(
+        &Git::at(&remote.worktree),
+        Instant::now() + ship::PUSH_TIMEOUT,
+    )
+    .unwrap_err();
     assert!(error.contains("detached"), "{error}");
     assert_eq!(remote.remote_commit("fix"), None);
 }

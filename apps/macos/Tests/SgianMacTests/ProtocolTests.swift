@@ -587,6 +587,26 @@ func daemonRoundTrip() async throws {
     #expect(customLocator.tokenURL.path == "/custom/winbox.token")
 }
 
+@Test func backgroundSummaryClearsWhenTheTunnelSocketDisappears() async throws {
+    let socket = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try Data().write(to: socket)
+    defer { try? FileManager.default.removeItem(at: socket) }
+    let payload = Data(#"{"panes":[{"id":"pane-1","title":"term","kind":"shell","created_at_ms":1}],"cwd":"/tmp"}"#.utf8)
+    let snapshot = try JSONDecoder.ipc.decode(WorkspaceSnapshot.self, from: payload)
+    var row = await MachineSummary.probe(socket: socket) { snapshot }
+    #expect(row.connected && row.paneCount == 1)
+    row = await MachineSummary.probe(socket: socket) {
+        try FileManager.default.removeItem(at: socket)
+        return snapshot
+    }
+    #expect(row == MachineSummary(connected: false))
+    let idle = await MachineSummary.probe(socket: socket) {
+        Issue.record("A missing socket should never initiate a connection")
+        return snapshot
+    }
+    #expect(idle == MachineSummary(connected: false))
+}
+
 @Test func backgroundSummariesNeverForwardTheSelectedCredential() throws {
     let root = FileManager.default.temporaryDirectory
     let active = WorkspaceLocator(machine: SavedMachine(name: "a", host: "first", workspace: "/one"), appSupportURL: root)

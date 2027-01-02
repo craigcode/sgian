@@ -9,6 +9,7 @@ import {
   createAgentChat,
   applyAgentEvent,
   replayAgentEvents,
+  reconcileAgentReplay,
   appendUserMessage,
   removeUserMessage,
   clearAgentPermission,
@@ -431,6 +432,42 @@ describe("applyAgentEvent — seq dedupe + lastSeq (M1)", () => {
 });
 
 describe("message cap (M3)", () => {
+  it("keeps history available after an unsequenced local error ages out", () => {
+    const chat = createAgentChat();
+    applyAgentEvent(chat, { kind: "error", message: "local error" });
+    for (let seq = 1; seq <= 503; seq++) {
+      applyAgentEvent(chat, { seq, kind: "user_message", text: String(seq) });
+    }
+    expect(chat.history.before).toBe(4);
+    expect(chat.messages[0].text).toBe("4");
+  });
+
+  it("keeps a historical page open when a pending prompt pushes replay over the cap", () => {
+    const chat = createAgentChat();
+    chat.history = { before: 10, page: { messages: [] } };
+    const history = chat.history;
+    appendUserMessage(chat, "new", "send");
+    const tail = Array.from({ length: 500 }, (_, i) => ({
+      seq: 50 + i, kind: "user_message", text: String(i),
+    }));
+    reconcileAgentReplay(chat, tail, 50);
+    expect(chat.history).toBe(history);
+    expect(chat.history.before).toBe(51);
+    expect(chat.messages.at(-1).pending).toBe(true);
+    reconcileAgentReplay(chat, [], 0);
+    expect(chat.history).toBe(history);
+    expect(chat.history.before).toBe(0);
+  });
+
+  it("does not revive a pending prompt when a clipped replay includes its completion", () => {
+    const chat = createAgentChat();
+    appendUserMessage(chat, "sent before the gap", "send");
+    reconcileAgentReplay(chat, [{ seq: 510, kind: "turn_complete" }], 510);
+    expect(chat.busy).toBe(false);
+    expect(chat.messages).toHaveLength(0);
+    expect(chat.history.before).toBe(510);
+  });
+
   /** Push n error lines (one message per event) into a fresh chat. */
   function chatWithMessages(n) {
     const chat = createAgentChat();

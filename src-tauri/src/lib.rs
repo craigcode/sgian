@@ -1558,6 +1558,7 @@ pub struct GitTarget {
 pub(crate) fn client_timeout(request: &DaemonRequest) -> Duration {
     const MARGIN: Duration = Duration::from_secs(30);
     match request {
+        DaemonRequest::CheckpointRestore { .. } => checkpoint::RESTORE_TIMEOUT + MARGIN,
         DaemonRequest::GitCommit { .. } => ship::COMMIT_TIMEOUT + MARGIN,
         DaemonRequest::GitPush { .. } => ship::PUSH_TIMEOUT + MARGIN,
         DaemonRequest::PrStatus { .. }
@@ -1712,6 +1713,8 @@ enum DaemonRequest {
     },
     ProjectLedger {
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<ProjectLedgerCursor>,
         #[serde(default)]
         limit: usize,
     },
@@ -2480,7 +2483,7 @@ struct IpcResponse {
     error: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PaneRegistry {
     panes: Vec<Pane>,
     active_pane_id: Option<String>,
@@ -3703,40 +3706,20 @@ impl DaemonServer {
 
     /// The project's members' ledgers merged in time order: the project-level
     /// "who did what" a single pane's ledger cannot show.
-    fn handle_project_ledger(&self, name: &str, limit: usize) -> Result<Value, String> {
-        let project = self
-            .projects_snapshot()
-            .get(name)
-            .cloned()
+    fn handle_project_ledger(
+        &self,
+        name: &str,
+        limit: usize,
+        page: Option<ProjectLedgerCursor>,
+    ) -> Result<Value, String> {
+        let name = validate_project_name(name)?;
+        let mut keys = self
+            .lock_projects()?
+            .get(&name)
+            .map(|project| project.panes.clone())
             .ok_or_else(|| format!("unknown project '{name}'"))?;
-        let dir = self
-            .ledger
-            .lock()
-            .map_err(|_| "ledger lock poisoned".to_string())?
-            .dir
-            .clone();
-        let mut keys = project.panes.clone();
-        keys.push(project_ledger_key(name));
-        let mut records: Vec<Value> = keys
-            .iter()
-            .flat_map(|key| read_ledger_tail(&ledger_path(&dir, key), 0))
-            .collect();
-        records.sort_by_key(|record| {
-            (
-                record["ts_ms"].as_u64().unwrap_or(0),
-                record["pane_id"].as_str().unwrap_or("").to_string(),
-                record["seq"].as_u64().unwrap_or(0),
-            )
-        });
-        let limit = match limit {
-            0 => PROJECT_LEDGER_DEFAULT_LIMIT,
-            n => n.min(PROJECT_LEDGER_MAX_LIMIT),
-        };
-        let total = records.len();
-        if total > limit {
-            records = records.split_off(total - limit);
-        }
-        Ok(json!({ "project": name, "total": total, "records": records }))
+        keys.push(project_ledger_key(&name));
+        project_ledger_page(&self.ledger, &name, &keys, limit, page)
     }
 
     fn validate_ledger_pane_key(pane_id: &str) -> Result<(), String> {
@@ -4281,13 +4264,21 @@ impl DaemonServer {
     }
 
     fn resolve_git_target(&self, target: &GitTarget) -> Result<PathBuf, String> {
+        self.resolve_git_target_before(target, git::read_deadline())
+    }
+
+    fn resolve_git_target_before(
+        &self,
+        target: &GitTarget,
+        deadline: Instant,
+    ) -> Result<PathBuf, String> {
         if let Some(pane_id) = target.pane_id.as_deref() {
             return self.pane_git_dir(pane_id);
         }
         let repo = self.resolve_repo_dir(target.repo.as_deref())?;
         match target.worktree.as_deref() {
             Some(name) => Ok(PathBuf::from(
-                worktree::find(&self.worktree_root()?, &repo, name)?.path,
+                worktree::find_before(&self.worktree_root()?, &repo, name, deadline)?.path,
             )),
             None => Ok(repo),
         }
@@ -4481,6 +4472,7 @@ impl DaemonServer {
     fn handle_worktree_list(&self, repo: Option<&str>) -> Result<Value, String> {
         let repo = self.resolve_repo_dir(repo)?;
         let root = self.worktree_root()?;
+        let deadline = git::read_deadline();
         let mut listed = json!(worktree::list(&root, &repo)?);
         // Which panes were started in each worktree, so a client can show
         // them together and warn before removing one in use.
@@ -4502,44 +4494,81 @@ impl DaemonServer {
                 entry["panes"] = json!(panes);
             }
         }
-        Ok(json!({ "worktrees": listed, "ledger": Self::git_ledger_key(&repo) }))
+        Ok(json!({ "worktrees": listed, "ledger": Self::git_ledger_key_before(&repo, deadline) }))
     }
 
     /// Close a pane and everything that dies with it, and tell subscribers.
     fn close_pane_now(&self, pane_id: &str) -> Result<(), String> {
-        {
+        // Stage the closed registry under the same lock order as persist.
+        // Keep the original pane, terminal and lease intact until both the
+        // revocation and workspace replacement succeed. A failed close can
+        // then be retried without replaying any teardown or announcements.
+        let revoked = {
+            let persist = self.lock_persist()?;
             let mut registry = self.lock_registry()?;
-            registry.close_pane(pane_id)?;
-        }
+            let mut next = registry.clone();
+            next.close_pane(pane_id)?;
+            let mut terminals = self.lock_terminals()?;
+            let mut pending = self.prepare_workspace_for(persist, &next, &terminals)?;
+            let save = || self.save_workspace(&pending.snapshot);
+            if let Some(held) = pending.leases.get(pane_id) {
+                self.ensure_lease_change_allowed(pane_id)?;
+                let payload = json!({
+                    "holder": held.holder,
+                    "by": "daemon",
+                    "why": "pane closed",
+                    "held_ms": now_millis().saturating_sub(held.since_ms),
+                    "writes": held.writes,
+                    "bytes_typed": held.bytes_typed,
+                    "refused_writes": held.refused_writes,
+                });
+                self.ledger
+                    .lock()
+                    .map_err(|_| "ledger lock poisoned")?
+                    .commit_lease(pane_id, vec![("lease.revoked", payload)], save)?;
+            } else {
+                save()?;
+            }
+            *registry = next;
+            let revoked = pending.leases.remove(pane_id).is_some();
+            drop(pending);
+            drop(registry);
+            // Block draining readers before teardown. Keep the terminal
+            // locked until it can no longer accept a broadcast write.
+            self.router.mark_closed(pane_id);
+            self.router.remove_model(pane_id);
+            self.router.remove_agent(pane_id);
+            terminals.close_pane(pane_id);
+            revoked
+        };
         tracing::info!(
             workspace_key = %self.workspace_key,
             pane_id = %pane_id,
             event = "pane_close",
             "pane closed"
         );
-        // Mark closed before teardown so a still-draining reader cannot
-        // recreate the scrollback file we are about to delete.
-        self.router.mark_closed(pane_id);
-        self.router.remove_model(pane_id);
-        // (T1) The pane's agent state (including a manual mark) dies
-        // with it; pane ids are never reused.
-        self.router.remove_agent(pane_id);
-        // So does its keyboard lease (ledgered as revoked; the ledger
-        // file itself is kept).
-        self.revoke_lease_on_close(pane_id);
+        if revoked {
+            self.router.broadcast(&DaemonEvent::LeaseState {
+                pane_id: pane_id.to_string(),
+                transition: LeaseTransition::Revoked,
+                generation: None,
+                holder: None,
+                since_ms: None,
+                note: Some("pane closed".to_string()),
+                why: None,
+            });
+        }
         let project_changed = self.forget_pane_in_projects(pane_id);
         self.router.remove_output_guard(pane_id);
         if let Ok(mut usage) = self.agent_usage.lock() {
             usage.remove(pane_id);
         }
-        self.lock_terminals()?.close_pane(pane_id);
         self.router.invalidate_append_handle(pane_id);
         let _ = fs::remove_file(scrollback_path(&self.scrollback_dir, pane_id));
         // (T2) M3: the conversation log dies with the pane (scrollback
         // parity — a closed pane can never resume: its agents_v2 and
         // resume seeds are dropped with it).
         let _ = fs::remove_file(agent_log_path(&self.agents_dir, pane_id));
-        self.persist()?;
         self.router.broadcast(&DaemonEvent::PaneClosed {
             pane_id: pane_id.to_string(),
         });
@@ -4656,24 +4685,28 @@ impl DaemonServer {
         from_checkpoint: Option<&str>,
         to_checkpoint: Option<&str>,
     ) -> Result<Value, String> {
-        let dir = self.resolve_git_target(target)?;
+        let deadline = git::read_deadline();
+        let dir = self.resolve_git_target_before(target, deadline)?;
+        let git = git::Git::at(&dir).deadline(Some(deadline));
         let plan = match (from_checkpoint, to_checkpoint) {
             (Some(from), to) => gitdiff::DiffPlan {
                 scope: "range".to_string(),
                 base: None,
-                from: Some(checkpoint::resolve(&dir, from)?.commit),
+                from: Some(checkpoint::resolve_before(&dir, from, deadline)?.commit),
                 to: match to {
-                    Some(to) => gitdiff::DiffEnd::Commit(checkpoint::resolve(&dir, to)?.commit),
+                    Some(to) => gitdiff::DiffEnd::Commit(
+                        checkpoint::resolve_before(&dir, to, deadline)?.commit,
+                    ),
                     None => gitdiff::DiffEnd::WorkingTree,
                 },
             },
             (None, Some(_)) => {
                 return Err("to_checkpoint needs from_checkpoint".to_string());
             }
-            (None, None) => gitdiff::plan_scope(&dir, scope, base)?,
+            (None, None) => gitdiff::plan_scope(&git, scope, base)?,
         };
         let options = gitdiff::DiffOptions { path, stat_only };
-        Ok(json!(gitdiff::run(&dir, &plan, &options)?))
+        Ok(json!(gitdiff::run(&git, &plan, &options)?))
     }
 
     fn handle_git_commit(
@@ -4682,8 +4715,10 @@ impl DaemonServer {
         message: &str,
         staged_only: bool,
     ) -> Result<Value, String> {
-        let dir = self.resolve_git_target(target)?;
-        let committed = ship::commit(&dir, message, !staged_only)?;
+        let deadline = Instant::now() + ship::COMMIT_TIMEOUT;
+        let dir = self.resolve_git_target_before(target, git::read_deadline().min(deadline))?;
+        let git = git::Git::at(&dir).deadline(Some(deadline));
+        let committed = ship::commit(&git, message, !staged_only)?;
         tracing::info!(
             workspace_key = %self.workspace_key,
             event = "git_commit",
@@ -4691,7 +4726,7 @@ impl DaemonServer {
             commit = %committed.commit,
             "working tree committed"
         );
-        let ledger = self.ledger_git(
+        let ledger = self.ledger_git_before(
             &dir,
             target.pane_id.as_deref(),
             "git.committed",
@@ -4702,6 +4737,7 @@ impl DaemonServer {
                 "subject": committed.subject,
                 "files": committed.files,
             }),
+            deadline,
         );
         let mut committed = json!(committed);
         committed["ledger"] = json!(ledger);
@@ -4709,8 +4745,11 @@ impl DaemonServer {
     }
 
     fn handle_git_push(&self, target: &GitTarget) -> Result<Value, String> {
-        let dir = self.resolve_git_target(target)?;
-        let pushed = ship::push(&dir)?;
+        let deadline = Instant::now() + ship::PUSH_TIMEOUT;
+        let discovery = git::read_deadline().min(deadline);
+        let dir = self.resolve_git_target_before(target, discovery)?;
+        let git = git::Git::at(&dir).deadline(Some(discovery));
+        let pushed = ship::push(&git, deadline)?;
         tracing::info!(
             workspace_key = %self.workspace_key,
             event = "git_push",
@@ -4719,7 +4758,7 @@ impl DaemonServer {
             remote = %pushed.remote,
             "branch pushed"
         );
-        let ledger = self.ledger_git(
+        let ledger = self.ledger_git_before(
             &dir,
             target.pane_id.as_deref(),
             "git.pushed",
@@ -4730,6 +4769,7 @@ impl DaemonServer {
                 "commit": pushed.commit,
                 "set_upstream": pushed.set_upstream,
             }),
+            deadline,
         );
         let mut pushed = json!(pushed);
         pushed["ledger"] = json!(ledger);
@@ -4811,10 +4851,14 @@ impl DaemonServer {
                 (None, None) => terminals.pane_start_dir(pane_id).to_path_buf(),
             }
         };
-        if git::toplevel(&dir).is_err() {
-            return;
-        }
-        match checkpoint::create_within(&dir, label, Some(AUTO_CHECKPOINT_TIMEOUT)) {
+        let deadline = Instant::now() + AUTO_CHECKPOINT_TIMEOUT;
+        let git = git::Git::at(&dir).deadline(Some(deadline));
+        let capture = match git.toplevel() {
+            Ok(root) => checkpoint::create_in(&git.in_dir(&root), &root, label),
+            Err(error) if error.ends_with(git::GIT_TIMED_OUT) => Err(error),
+            Err(_) => return, // No checkpoint outside a working tree.
+        };
+        match capture {
             Ok(created) if !created.unchanged => {
                 tracing::info!(
                     workspace_key = %self.workspace_key,
@@ -4824,7 +4868,7 @@ impl DaemonServer {
                     trigger,
                     "working tree checkpointed automatically"
                 );
-                self.ledger_git(
+                self.ledger_git_before(
                     &dir,
                     Some(pane_id),
                     "checkpoint.created",
@@ -4835,6 +4879,7 @@ impl DaemonServer {
                         "label": created.checkpoint.label,
                         "trigger": trigger,
                     }),
+                    deadline,
                 );
             }
             Ok(_) => {}
@@ -4862,7 +4907,14 @@ impl DaemonServer {
     /// in: one per repository (all its worktrees share it), read with
     /// `sgian ctl ledger <key>`.
     fn git_ledger_key(dir: &Path) -> Option<String> {
-        let common = git::common_dir(dir).ok()?;
+        Self::git_ledger_key_before(dir, git::read_deadline())
+    }
+
+    fn git_ledger_key_before(dir: &Path, deadline: Instant) -> Option<String> {
+        let common = git::Git::at(dir)
+            .deadline(Some(deadline))
+            .common_dir()
+            .ok()?;
         Some(format!(
             "git-{}",
             &git::sha256_hex(common.to_string_lossy().as_bytes())[..12]
@@ -4877,13 +4929,24 @@ impl DaemonServer {
         dir: &Path,
         pane_id: Option<&str>,
         kind: &str,
+        payload: Value,
+    ) -> Option<String> {
+        self.ledger_git_before(dir, pane_id, kind, payload, git::read_deadline())
+    }
+
+    fn ledger_git_before(
+        &self,
+        dir: &Path,
+        pane_id: Option<&str>,
+        kind: &str,
         mut payload: Value,
+        deadline: Instant,
     ) -> Option<String> {
         if let Some(pane_id) = pane_id {
             let _ = self.ledger_record(pane_id, kind, payload.clone());
             payload["pane_id"] = json!(pane_id);
         }
-        let key = Self::git_ledger_key(dir)?;
+        let key = Self::git_ledger_key_before(dir, deadline)?;
         let _ = self.ledger_record(&key, kind, payload);
         Some(key)
     }
@@ -5745,8 +5808,9 @@ impl DaemonServer {
                 }))
             }
             DaemonRequest::CheckpointRestore { target, id } => {
-                let dir = self.resolve_git_target(&target)?;
-                let restored = checkpoint::restore(&dir, &id)?;
+                let deadline = Instant::now() + checkpoint::RESTORE_TIMEOUT;
+                let dir = self.resolve_git_target_before(&target, deadline)?;
+                let restored = checkpoint::restore_before(&dir, &id, deadline)?;
                 tracing::info!(
                     workspace_key = %self.workspace_key,
                     event = "checkpoint_restore",
@@ -5755,7 +5819,7 @@ impl DaemonServer {
                     undo = restored.undo.id,
                     "working tree restored to a checkpoint"
                 );
-                let ledger = self.ledger_git(
+                let ledger = self.ledger_git_before(
                     &dir,
                     target.pane_id.as_deref(),
                     "checkpoint.restored",
@@ -5765,8 +5829,9 @@ impl DaemonServer {
                         "commit": restored.restored.commit,
                         "undo": restored.undo.id,
                         "undo_commit": restored.undo.commit,
-                        "removed_files": restored.removed.len(),
+                        "removed_files": restored.removed_count,
                     }),
+                    deadline,
                 );
                 let mut restored = json!(restored);
                 restored["ledger"] = json!(ledger);
@@ -5787,7 +5852,10 @@ impl DaemonServer {
                 Ok(json!({ "cleared": cleared, "ledger": ledger }))
             }
             DaemonRequest::GitBranchStatus { target } => {
-                Ok(json!(ship::status(&self.resolve_git_target(&target)?)?))
+                let deadline = git::read_deadline();
+                let dir = self.resolve_git_target_before(&target, deadline)?;
+                let git = git::Git::at(&dir).deadline(Some(deadline));
+                Ok(json!(ship::status_in(&git)?))
             }
             DaemonRequest::GitCommit {
                 target,
@@ -5833,8 +5901,8 @@ impl DaemonServer {
                 stop_note_from_hook(&event, error.as_deref(), background_tasks),
                 None,
             )),
-            DaemonRequest::ProjectLedger { name, limit } => {
-                self.handle_project_ledger(&name, limit)
+            DaemonRequest::ProjectLedger { name, limit, page } => {
+                self.handle_project_ledger(&name, limit, page)
             }
             DaemonRequest::PaneLedger {
                 pane_id,
@@ -6997,13 +7065,7 @@ impl DaemonServer {
         }
     }
 
-    fn commit_lease(
-        &self,
-        pending: &mut PendingWorkspace<'_>,
-        pane_id: &str,
-        next: Option<HeldLease>,
-        records: Vec<(&str, Value)>,
-    ) -> Result<(), String> {
+    fn ensure_lease_change_allowed(&self, pane_id: &str) -> Result<(), String> {
         if self
             .active_agent_controls
             .lock()
@@ -7014,6 +7076,17 @@ impl DaemonServer {
                 "agent control in progress ({pane_id}); retry the lease change"
             ));
         }
+        Ok(())
+    }
+
+    fn commit_lease(
+        &self,
+        pending: &mut PendingWorkspace<'_>,
+        pane_id: &str,
+        next: Option<HeldLease>,
+        records: Vec<(&str, Value)>,
+    ) -> Result<(), String> {
+        self.ensure_lease_change_allowed(pane_id)?;
         if !pending.snapshot.panes.iter().any(|pane| pane.id == pane_id) {
             return Err(format!("pane not found: {pane_id}"));
         }
@@ -7189,40 +7262,6 @@ impl DaemonServer {
         // (M4) A bound pane's note also reaches the mission's inbox.
         self.mirror_release_to_kranz(pane_id, &holder, &note);
         Ok(json!(LeaseInfo::from_lease(pane_id, policy, None, now)))
-    }
-
-    /// A closed pane's lease dies with it (pane ids are never reused). The
-    /// ledger file is kept: it is the audit record, not runtime state.
-    fn revoke_lease_on_close(&self, pane_id: &str) {
-        let removed = match self.lock_leases() {
-            Ok(mut leases) => leases.remove(pane_id),
-            Err(_) => None,
-        };
-        if let Some(held) = removed {
-            let now = now_millis();
-            let _ = self.ledger_record(
-                pane_id,
-                "lease.revoked",
-                json!({
-                    "holder": held.holder,
-                    "by": "daemon",
-                    "why": "pane closed",
-                    "held_ms": now.saturating_sub(held.since_ms),
-                    "writes": held.writes,
-                    "bytes_typed": held.bytes_typed,
-                    "refused_writes": held.refused_writes,
-                }),
-            );
-            self.router.broadcast(&DaemonEvent::LeaseState {
-                pane_id: pane_id.to_string(),
-                transition: LeaseTransition::Revoked,
-                generation: None,
-                holder: None,
-                since_ms: None,
-                note: Some("pane closed".to_string()),
-                why: None,
-            });
-        }
     }
 
     /// (T1) Mark a pane as running an agent CLI (`Some("claude")`) or clear the
@@ -8964,9 +9003,19 @@ impl DaemonServer {
         let _persist_guard = self.lock_persist()?;
         let registry = self.lock_registry()?;
         let terminals = self.lock_terminals()?;
+        self.prepare_workspace_for(_persist_guard, &registry, &terminals)
+    }
+
+    fn prepare_workspace_for<'a>(
+        &'a self,
+        _persist_guard: MutexGuard<'a, ()>,
+        registry: &PaneRegistry,
+        terminals: &TerminalStore,
+    ) -> Result<PendingWorkspace<'a>, String> {
         let sizes = terminals
             .sizes
             .iter()
+            .filter(|(pane_id, _)| registry.contains_pane(pane_id))
             .map(|(pane_id, size)| {
                 (
                     pane_id.clone(),

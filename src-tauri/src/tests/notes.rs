@@ -255,6 +255,7 @@ fn project_notes_are_written_listed_scrubbed_and_ledgered() {
     // dossier include it.
     let ledger: Value = client
         .request(DaemonRequest::ProjectLedger {
+            page: None,
             name: "feature".into(),
             limit: 0,
         })
@@ -324,6 +325,7 @@ fn project_notes_are_written_listed_scrubbed_and_ledgered() {
     assert!(again.unwrap_err().contains("no note"));
     let ledger: Value = client
         .request(DaemonRequest::ProjectLedger {
+            page: None,
             name: "feature".into(),
             limit: 0,
         })

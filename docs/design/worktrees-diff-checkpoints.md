@@ -139,9 +139,13 @@ index and the files are untouched. An unchanged tree returns the latest
 checkpoint instead of a duplicate.
 
 Restore first captures the current state, so a restore can be undone by
-restoring that checkpoint. It then deletes files created since the target
-and restores the rest. The index is left alone and ignored files are never
-touched.
+restoring that checkpoint. Before changing files it checks for paths in
+the target that are missing from the undo tree. It refuses to overwrite
+ignored work, including a file or link blocking a parent directory or
+an unrecorded file inside a directory that would become a file. Move
+the conflicting work to a safe location before retrying. Restore leaves
+the index alone. The response includes the undo ID, a count of files
+removed and a bounded preview of their paths.
 
 Panes are checkpointed automatically at the start of each agent turn. For a
 chat-style agent pane that is just before a message is sent to it. For an
@@ -152,11 +156,10 @@ in their own directory), `all`, or `off`. A shell that has changed directory
 is followed, but never out of the worktree its pane was given.
 
 The capture is synchronous and best effort: outside a git repository, or on
-failure, the turn still goes ahead. Reading the working tree is limited to
-10 seconds, because a message or a hook is waiting on it. A capture that
-runs out of time is abandoned, the pane's ledger gets a `checkpoint.skipped`
-record with the reason, and the turn proceeds without a snapshot to return
-to. A checkpoint asked for explicitly has no limit.
+failure, the turn still goes ahead. Automatic capture shares a 10-second
+Git deadline across discovery, the snapshot and ref operations. If capture
+times out, the pane's ledger gets a `checkpoint.skipped` record with the
+reason. An explicit capture uses the normal Git read deadline.
 
 Removing a managed worktree deletes its checkpoints.
 
@@ -184,8 +187,12 @@ so a second remote or a fork cannot make it guess.
   setting the upstream on a first push. It never forces: a rejected push
   fails with git's message and the remote keeps what it had. It refuses a
   detached HEAD, a branch whose upstream has another name, and the remote's
-  default branch, which takes changes through review; those are pushed from
-  a shell.
+  default branch, which takes changes through review. A failed or timed-out
+  lookup of the remote, upstream or default branch stops the push. An
+  upstream is set only if the branch has no configured merge target.
+  Default branch detection uses the local `refs/remotes/<remote>/HEAD`.
+  When that ref is absent, as with a newly added remote, Git has no local
+  default to protect. Set the remote HEAD to enable this check.
 - `pr_create` opens a pull request from the pushed branch (it refuses one
   with commits not yet pushed) into `base`, by default the base above. The
   description goes through a file for the same reason as a commit message.
@@ -198,10 +205,11 @@ so a second remote or a fork cannot make it guess.
   headed `== step ==`, with timestamps, colour codes and other control
   characters removed.
 
-A commit hook or a push can take a while: the daemon allows each five
-minutes and `gh` one, and clients wait that long for these requests
-instead of their usual 20 seconds. Each request has its own connection, so
-nothing else waits on it.
+The daemon allows five minutes for a commit or push, including discovery,
+and one minute per `gh` command. Push safety checks have a 20-second limit
+within the push budget. A diff shares one 20-second deadline across target
+selection, planning and execution. Worktree listing also shares one deadline
+across all checkouts. Each request has its own connection.
 
 The daemon drains both output pipes while each Git or GitHub CLI command runs.
 It retains at most 8 MiB of general output and the last 64 KiB of diagnostics.

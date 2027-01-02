@@ -18,7 +18,7 @@
 
 // Cap on retained chat messages per pane (M3), mirroring the backend's
 // 500-event replay bound. When the cap is crossed the oldest messages are
-// dropped and a lightweight { type: "elided" } marker records how many.
+// available via the history cursor. Unsequenced local messages use a marker.
 export const MAX_CHAT_MESSAGES = 500;
 
 /**
@@ -85,13 +85,22 @@ function closeAssistantMessage(chat) {
 }
 
 /**
- * Keep the newest ~MAX_CHAT_MESSAGES messages (M3). Once the cap is crossed
- * the oldest messages are dropped and a single leading { type: "elided" }
- * marker records the running total of elided history (the marker itself takes
- * one slot, so the capped list holds MAX - 1 real messages + the marker).
+ * Keep a cursor at the first event of the oldest retained message. There
+ * may be many deltas per message, so counting messages cannot locate it.
+ * Leave an open historical page alone while the live conversation moves.
  */
 function capChatMessages(chat) {
   if (chat.messages.length <= MAX_CHAT_MESSAGES) return;
+  const excess = chat.messages.length - MAX_CHAT_MESSAGES;
+  const next = chat.messages.find((message, index) => index >= excess && message.seq);
+  if (next) {
+    chat.messages.splice(0, excess);
+    if (next.seq > 1) {
+      chat.history ??= {};
+      chat.history.before = next.seq;
+    }
+    return;
+  }
   const first = chat.messages[0];
   const prior = first?.type === "elided" ? first.count : 0;
   const dropReal = chat.messages.length - (prior ? 1 : 0) - (MAX_CHAT_MESSAGES - 1);
@@ -120,7 +129,11 @@ export function applyAgentEvent(chat, event) {
     chat.lastSeq = event.seq;
   }
 
+  const length = chat.messages.length;
   foldAgentEvent(chat, event);
+  if (chat.messages.length > length && Number.isSafeInteger(event.seq)) {
+    chat.messages.at(-1).seq = event.seq;
+  }
   capChatMessages(chat);
   return chat;
 }
@@ -133,8 +146,10 @@ function foldAgentEvent(chat, event) {
       const pending = event.message_id && chat.messages.find(
         (message) => message.type === "user" && message.clientMessageId === event.message_id,
       );
-      if (pending) pending.pending = false;
-      else chat.messages.push({ type: "user", text: event.text, clientMessageId: event.message_id });
+      if (pending) {
+        pending.pending = false;
+        if (Number.isSafeInteger(event.seq)) pending.seq = event.seq;
+      } else chat.messages.push({ type: "user", text: event.text, clientMessageId: event.message_id });
       chat.busy = true;
       return chat;
     }
@@ -318,6 +333,57 @@ export function replayAgentEvents(chat, events) {
   return chat;
 }
 
+// Reconcile a mounted pane with the daemon's bounded replay. Normally we
+// only need the unseen suffix. If the stream skipped a sequence, wait for
+// a snapshot that has caught up, then rebuild in order so an early live
+// delivery cannot hide a missing delta. History pages never enter this path.
+export function reconcileAgentReplay(chat, events, before) {
+  const last = chat.lastSeq;
+  const tail = Array.isArray(events) ? events.filter(e => Number.isSafeInteger(e?.seq) && e.seq > 0) : [];
+  if (!tail.length) {
+    if (before === 0 && chat.history?.before !== 0) {
+      chat.history ??= {};
+      chat.history.before = 0;
+      return true;
+    }
+    return false;
+  }
+  if (tail.at(-1).seq < last) return false;
+  const rebuild = chat.replayGap || tail[0].seq > last + 1;
+  if (!rebuild) {
+    replayAgentEvents(chat, tail);
+    return chat.lastSeq !== last;
+  }
+
+  const next = replayAgentEvents(createAgentChat(), tail);
+  // Preserve the reader's current page and any in-flight page request.
+  if (chat.history) next.history = chat.history;
+  if (tail[0].seq > 1) {
+    next.history ??= {};
+    next.history.before = tail[0].seq;
+  }
+  // A locally answered request must not come back while its resolution
+  // is still in flight. Only a new request may introduce a new card.
+  if (next.pendingPermission && next.pendingPermission.requestId !== chat.pendingPermission?.requestId &&
+      !tail.some(e => e.seq > last && e.kind === "permission_request" &&
+        e.request_id === next.pendingPermission.requestId)) {
+    next.pendingPermission = null;
+  }
+  // A clipped replay can start after the daemon echoed a local prompt.
+  // A later completion settles that prompt, but not a more recent send.
+  const completed = tail.findLast(e => e.kind === "turn_complete" || e.kind === "process_exit");
+  for (const message of chat.messages) {
+    if (!message.pending || completed?.seq > message.sentAfterSeq) continue;
+    if (next.messages.some(m => m.clientMessageId === message.clientMessageId)) continue;
+    next.messages.push(message);
+    next.busy = true;
+    capChatMessages(next);
+  }
+  Object.assign(chat, next);
+  delete chat.replayGap;
+  return true;
+}
+
 /**
  * A pane's waiting prompts from the wire (`agent_queues` in the snapshot,
  * `agent-queue` events): `[{ id, text, messageId }]`, oldest first.
@@ -374,7 +440,7 @@ export function dropQueuedBubbles(chat, queue) {
 export function appendUserMessage(chat, text, messageId) {
   if (!chat) return chat;
   const message = { type: "user", text: String(text) };
-  if (messageId) Object.assign(message, { clientMessageId: messageId, pending: true });
+  if (messageId) Object.assign(message, { clientMessageId: messageId, pending: true, sentAfterSeq: chat.lastSeq });
   chat.messages.push(message);
   capChatMessages(chat);
   chat.busy = true;

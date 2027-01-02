@@ -621,8 +621,9 @@ pub(crate) fn control_checkpoint(
             Ok(())
         }
         CheckpointVerb::Restore { id } => {
-            let restored: Value =
-                client.request(DaemonRequest::CheckpointRestore { target, id })?;
+            let request = DaemonRequest::CheckpointRestore { target, id };
+            let timeout = crate::client_timeout(&request);
+            let restored: Value = client.request_with_timeout(request, Some(timeout))?;
             if json_output {
                 return write_json_stdout(&restored);
             }
@@ -632,8 +633,22 @@ pub(crate) fn control_checkpoint(
                 restored["restored"]["id"].as_u64().unwrap_or(0),
                 restored["undo"]["id"].as_u64().unwrap_or(0)
             ))?;
-            for path in restored["removed"].as_array().into_iter().flatten() {
+            let paths = restored["removed"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            for path in paths {
                 wrote(writeln!(stdout, "removed\t{}", path.as_str().unwrap_or("")))?;
+            }
+            if let Some(more) = restored["removed_count"]
+                .as_u64()
+                .and_then(|count| count.checked_sub(paths.len() as u64))
+                .filter(|n| *n > 0)
+            {
+                wrote(writeln!(
+                    stdout,
+                    "removed\t{more} more paths (list truncated)"
+                ))?;
             }
             Ok(())
         }
@@ -860,7 +875,7 @@ pub(crate) fn control_ship(
     let out = match request {
         DaemonRequest::GitCommit { .. } => format!(
             "committed\t{}\t{} file(s)\t{}\n",
-            &text(&answer["commit"]).chars().take(12).collect::<String>(),
+            text(&answer["commit"]).chars().take(12).collect::<String>(),
             answer["files"].as_u64().unwrap_or(0),
             text(&answer["subject"])
         ),

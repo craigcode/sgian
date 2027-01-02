@@ -2318,6 +2318,73 @@ pub(crate) fn write_ledger_pages(
     Ok(())
 }
 
+/// Stream the merged project tail without rebuilding the entire response.
+/// Preserve the original JSON document shape even when it takes many pages.
+pub(crate) fn write_project_ledger_pages(
+    name: &str,
+    limit: usize,
+    json_output: bool,
+    mut out: impl Write,
+    mut fetch: impl FnMut(Option<ProjectLedgerCursor>) -> Result<Value, String>,
+) -> Result<(), String> {
+    let io_error = |e| format!("failed to write project ledger: {e}");
+    let mut cursor = None;
+    let mut total = None;
+    let mut emitted = 0;
+    loop {
+        let page = fetch(cursor)?;
+        let count = page["total"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("missing project ledger count")?;
+        if page["project"] != name || total.is_some_and(|expected| count != expected) {
+            return Err("unexpected project ledger snapshot".into());
+        }
+        total = Some(count);
+        let records = page["records"]
+            .as_array()
+            .ok_or("missing project records")?;
+        let next: Option<ProjectLedgerCursor> = serde_json::from_value(page["next"].clone())
+            .map_err(|_| "invalid project ledger cursor")?;
+        let expected = count.min(project_ledger_limit(limit));
+        if emitted + records.len() + next.as_ref().map_or(0, |c| c.remaining.len()) != expected
+            || next
+                .as_ref()
+                .is_some_and(|c| records.is_empty() || c.total != count || c.remaining.is_empty())
+            || (next.is_none() && page["truncated"] == true)
+        {
+            return Err("inconsistent project ledger cursor".into());
+        }
+        if json_output && emitted == 0 {
+            write!(
+                out,
+                "{{\"project\":{},\"total\":{count},\"records\":[",
+                json!(name)
+            )
+            .map_err(io_error)?;
+        }
+        for record in records {
+            if json_output && emitted > 0 {
+                out.write_all(b",").map_err(io_error)?;
+            }
+            serde_json::to_writer(&mut out, record)
+                .map_err(|e| format!("cannot write ledger record: {e}"))?;
+            if !json_output {
+                out.write_all(b"\n").map_err(io_error)?;
+            }
+            emitted += 1;
+        }
+        if next.is_none() {
+            break;
+        }
+        cursor = next;
+    }
+    if json_output {
+        out.write_all(b"]}\n").map_err(io_error)?;
+    }
+    Ok(())
+}
+
 /// Require a complete independently verified chain, including across IPC
 /// page boundaries. Older daemons return all items in their first response.
 pub(crate) fn verify_remote_ledger(
@@ -3061,18 +3128,14 @@ pub(crate) fn control_project(
                 .map_err(|error| format!("failed to write stdout: {error}"))
         }
         ProjectVerb::Ledger => {
-            let result: Value = client.request(DaemonRequest::ProjectLedger {
-                name: parsed.name.unwrap_or_default(),
-                limit: parsed.limit,
-            })?;
-            if json_output {
-                return write_json_stdout(&result);
-            }
-            for record in result["records"].as_array().into_iter().flatten() {
-                writeln!(stdout, "{record}")
-                    .map_err(|error| format!("failed to write stdout: {error}"))?;
-            }
-            Ok(())
+            let name = parsed.name.unwrap_or_default();
+            write_project_ledger_pages(&name, parsed.limit, json_output, &mut stdout, |page| {
+                client.request(DaemonRequest::ProjectLedger {
+                    name: name.clone(),
+                    limit: parsed.limit,
+                    page,
+                })
+            })
         }
         ProjectVerb::Notes => {
             let listing: Value = client.request(DaemonRequest::ProjectNotes {
