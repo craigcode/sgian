@@ -3,6 +3,7 @@ import SwiftUI
 struct AgentChatView: View {
     @ObservedObject var model: WorkspaceModel
     let pane: Pane
+    @State private var history: AgentHistoryTarget?
 
     /// Kept in the model, so review comments can wait here while a turn runs.
     private var draft: Binding<String> {
@@ -22,11 +23,26 @@ struct AgentChatView: View {
     private var buttonInterrupts: Bool { chat.busy && draftIsEmpty }
 
     var body: some View {
+        if let history, history == model.historyTargets[pane.id] {
+            AgentHistoryView(model: model, target: history) {
+                self.history = nil
+            }
+            .id(history)
+        } else {
+            liveChat
+        }
+    }
+
+    private var liveChat: some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
-                        if chat.messages.isEmpty && !chat.exited {
+                        if let target = model.historyTargets[pane.id] {
+                            Button("Load earlier messages") { history = target }
+                                .frame(maxWidth: .infinity)
+                                .accessibilityIdentifier("open-agent-history")
+                        } else if chat.messages.isEmpty && !chat.exited {
                             EmptyChatView()
                         }
                         ForEach(chat.messages) { message in
@@ -147,6 +163,78 @@ struct AgentChatView: View {
     private var buttonLabel: String {
         if buttonInterrupts { return "Interrupt agent" }
         return chat.busy ? "Queue message" : "Send message"
+    }
+}
+
+/// Show one page at a time. The normal subscription continues updating the
+/// live chat, but archived permissions and messages never enter that chat.
+private struct AgentHistoryView: View {
+    @ObservedObject var model: WorkspaceModel
+    let target: AgentHistoryTarget
+    let close: () -> Void
+    @State private var page: AgentTranscript?
+    @State private var loading = true
+    @State private var failed = false
+    @State private var requestID = UUID()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 6) {
+                Button("Back to live chat", action: close)
+                    .accessibilityIdentifier("close-agent-history")
+                Text(model.chats[target.paneID]?.pendingPermission == nil
+                     ? "Read-only history" : "Approval requested in live chat")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(10)
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    VStack(spacing: 8) {
+                        if loading {
+                            ProgressView("Loading earlier messages…")
+                        } else if failed {
+                            Text("Couldn’t load earlier messages.")
+                            Button("Try again") { requestID = UUID() }
+                        } else if page?.before != nil {
+                            Button("Load earlier messages") { requestID = UUID() }
+                        } else {
+                            Text("Start of saved history").foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    if let page {
+                        if page.messages.isEmpty {
+                            Text("No messages on this page.").foregroundStyle(.secondary)
+                        }
+                        ForEach(page.messages) { message in
+                            ChatMessageView(message: message)
+                        }
+                    }
+                }
+                .padding(.horizontal, 28)
+                .padding(.vertical, 24)
+                .frame(maxWidth: 850)
+                .frame(maxWidth: .infinity)
+            }
+            .id(requestID)
+        }
+        .background(Color(nsColor: .textBackgroundColor).opacity(0.35))
+        .onExitCommand(perform: close)
+        .task(id: requestID) {
+            loading = true
+            failed = false
+            defer { loading = false }
+            do {
+                let cursor = page?.before ?? target.before
+                page = try await model.earlierMessages(for: target, before: cursor)
+            } catch is CancellationError {
+                return
+            } catch {
+                failed = true
+            }
+        }
     }
 }
 

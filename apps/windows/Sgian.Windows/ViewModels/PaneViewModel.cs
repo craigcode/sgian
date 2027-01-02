@@ -32,6 +32,7 @@ public sealed class PaneViewModel : ObservableObject
     public string Kind { get; }
     public ulong CreatedAtMilliseconds { get; }
     public bool IsAgent => Kind == "agent";
+    public ulong? AgentHistoryBefore { get; internal set; }
     public string Glyph => IsAgent ? "\uE8BD" : "\uE756";
 
     public string Title

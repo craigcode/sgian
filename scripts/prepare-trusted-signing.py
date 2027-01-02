@@ -1,4 +1,4 @@
-"""Verify Microsoft.Trusted.Signing.Client 1.0.95 before unpacking any code."""
+"""Verify Microsoft.ArtifactSigning.Client 1.0.151 before unpacking any code."""
 import hashlib
 import io
 from pathlib import Path
@@ -6,8 +6,8 @@ import sys
 import zipfile
 
 
-PACKAGE_SHA256 = "3bfcf1e0a3cb42af1692f0a8ed45c15de070c2de86f28a59b2795d904d8a920f"
-DLIB_SHA256 = "a359b420f676bc0223a379a84ca8369588ae7f265fd4f3e761e3425cba376916"
+PACKAGE_SHA256 = "35375a4bc4e1102da729fc3d8d9925f774c3baae6b8b7ff6398d948ca9ab0d8a"
+DLIB_SHA256 = "28f01f0bef83a14117cabe961b85286c25797a69167d011d0de7751ac4233905"
 DLIB = "bin/x64/Azure.CodeSigning.Dlib.dll"
 
 

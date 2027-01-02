@@ -663,7 +663,7 @@ function Payload({ label, value, error = false }) {
   );
 }
 
-function ChatMessage({ message, index }) {
+function ChatMessage({ message, index, historical = false }) {
   if (message.type === "user") {
     return (
       <div className="chat-msg chat-msg-user">
@@ -673,9 +673,9 @@ function ChatMessage({ message, index }) {
   }
   if (message.type === "assistant") {
     return (
-      <div className={`chat-msg chat-msg-assistant${message.open ? " chat-msg-open" : ""}`}>
+      <div className={`chat-msg chat-msg-assistant${message.open && !historical ? " chat-msg-open" : ""}`}>
         <div className="chat-bubble">
-          {message.text ? <Markdown text={message.text} /> : message.open ? <span className="chat-stream-hint">…</span> : null}
+          {message.text ? <Markdown text={message.text} /> : message.open && !historical ? <span className="chat-stream-hint">…</span> : null}
         </div>
       </div>
     );
@@ -692,7 +692,7 @@ function ChatMessage({ message, index }) {
         <summary className="chat-tool-summary">
           <span className="chat-tool-name">{message.name}</span>
           {message.result === null ? (
-            <span className="chat-tool-status">running…</span>
+            !historical && <span className="chat-tool-status">running…</span>
           ) : message.isError ? (
             <span className="chat-tool-error">error</span>
           ) : null}
@@ -820,7 +820,13 @@ function AgentChat({ paneId, state, controller }) {
   const listRef = useRef(null);
   const textareaRef = useRef(null);
   const nearBottom = useRef(true);
+  const earlierRef = useRef(null);
+  const backRef = useRef(null);
   const chat = state.chats.get(paneId);
+  const history = chat?.history;
+  const page = history?.page;
+  const previousPage = useRef(page);
+  const messages = page ? page.messages : chat?.messages;
   const draft = state.chatDrafts.get(paneId) ?? "";
   const busy = chat?.busy === true;
   const queue = state.agentQueues?.get(paneId) ?? [];
@@ -833,9 +839,15 @@ function AgentChat({ paneId, state, controller }) {
       textarea: textareaRef.current,
     });
     return () => controller.registerChatView(paneId, null);
-  }, [controller, paneId]);
+  }, [controller, paneId, !!page]);
   useLayoutEffect(() => {
-    if (nearBottom.current && listRef.current) {
+    if (previousPage.current !== page) {
+      previousPage.current = page;
+      nearBottom.current = !page;
+      const action = page && !page.hasMore ? backRef.current : earlierRef.current;
+      action?.focus({ preventScroll: true });
+      if (listRef.current) listRef.current.scrollTop = page ? 0 : listRef.current.scrollHeight;
+    } else if (!page && nearBottom.current && listRef.current) {
       listRef.current.scrollTop = listRef.current.scrollHeight;
     }
   });
@@ -849,27 +861,51 @@ function AgentChat({ paneId, state, controller }) {
   };
   return (
     <div ref={rootRef} tabIndex={-1} className="chat-root" data-pane-id={paneId}>
+      {history && (
+        <div className="chat-history" role="group" aria-label="Conversation history">
+          {(!page || page.hasMore) && (
+            <button type="button" ref={earlierRef} aria-disabled={!!history.loading}
+              onClick={() => controller.loadEarlierMessages(paneId)}>
+              {history.loading ? "Loading…" : "Earlier messages"}
+            </button>
+          )}
+          {page && (
+            <button type="button" ref={backRef} onClick={() => controller.showLiveChat(paneId)}>
+              Back to chat
+            </button>
+          )}
+          {history.error && <span role="alert">Couldn’t load history. Try again.</span>}
+          {page && !page.hasMore && <span role="status">Start of saved history</span>}
+        </div>
+      )}
       <div
+        key={page?.before ?? "live"}
         ref={listRef}
         className="chat-messages"
+        aria-label={page ? "Earlier messages" : "Chat messages"}
+        role="region"
+        tabIndex={page ? 0 : undefined}
         onScroll={(event) => {
           const target = event.currentTarget;
           nearBottom.current =
             target.scrollHeight - target.scrollTop - target.clientHeight < 40;
         }}
       >
-        {!chat || (chat.messages.length === 0 && !chat.exited) ? (
-          <div className="chat-empty">No messages yet.{state.canInput && " Send one to start the agent."}</div>
+        {page && messages.length === 0 ? (
+          <div className="chat-empty">No earlier messages on this page.</div>
+        ) : !page && (!chat || (messages.length === 0 && !chat.exited)) ? (
+          <div className="chat-empty">{history ? "Recent messages are in saved history." : <>No messages yet.{state.canInput && " Send one to start the agent."}</>}</div>
         ) : (
-          chat.messages.map((message, index) => (
+          messages.map((message, index) => (
             <ChatMessage
+              historical={!!page}
               key={`${message.type}:${message.id ?? message.toolUseId ?? index}`}
               message={message}
               index={index}
             />
           ))
         )}
-        {chat?.pendingPermission && (
+        {!page && chat?.pendingPermission && (
           <PermissionCard
             key={chat.pendingPermission.requestId ?? "informational"}
             paneId={paneId}
@@ -877,14 +913,14 @@ function AgentChat({ paneId, state, controller }) {
             controller={controller}
           />
         )}
-        {chat?.lastTurn && !busy && turnFooterText(chat.lastTurn) && (
+        {!page && chat?.lastTurn && !busy && turnFooterText(chat.lastTurn) && (
           <div className="chat-turn-footer">{turnFooterText(chat.lastTurn)}</div>
         )}
-        {chat?.exited && (
+        {!page && chat?.exited && (
           <div className="chat-exited">agent exited{state.canInput && " — send a message to restart it"}</div>
         )}
       </div>
-      {queue.length > 0 && (
+      {!page && queue.length > 0 && (
         <ul className="chat-queue" aria-label="Queued prompts">
           {queue.map((prompt, index) => (
             <li key={prompt.id} className="chat-queue-item">
@@ -906,7 +942,7 @@ function AgentChat({ paneId, state, controller }) {
           ))}
         </ul>
       )}
-      {state.canInput && (
+      {!page && state.canInput && (
         <div className="chat-composer">
           <textarea
             ref={textareaRef}

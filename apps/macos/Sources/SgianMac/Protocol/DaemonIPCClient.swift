@@ -54,7 +54,12 @@ final class DaemonIPCClient: @unchecked Sendable {
     }
 
     private func pingOrLaunch() async throws -> ConnectionIdentity {
-        if let binding = try? await ping() { return binding }
+        do { return try await ping() }
+        catch let error as DaemonClientError {
+            if case .authentication = error { throw error }
+        } catch {
+            // Transport failure can mean the local helper needs to start.
+        }
         try await launchBackend()
         var lastError: Error = DaemonClientError.invalidResponse
         for attempt in 0..<50 {
@@ -179,6 +184,7 @@ final class DaemonIPCClient: @unchecked Sendable {
         for locator: WorkspaceLocator,
         backgroundProbe: Bool = false,
         environment: [String: String] = ProcessInfo.processInfo.environment,
+        workspaceCredential: (URL) throws -> String? = CredentialStore.load,
         machineCredential: (SavedMachine, URL) throws -> String? = CredentialStore.loadMachine
     ) throws -> String? {
         if !backgroundProbe {
@@ -199,7 +205,7 @@ final class DaemonIPCClient: @unchecked Sendable {
         if let machine = locator.machine {
             return try machineCredential(machine, locator.tokenURL)
         }
-        return backgroundProbe ? nil : CredentialStore.load(for: locator.workspaceURL)
+        return backgroundProbe ? nil : try workspaceCredential(locator.workspaceURL)
     }
 
     private static func authenticatedSocket(

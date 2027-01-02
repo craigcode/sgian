@@ -96,7 +96,8 @@ transports.
 | `release(holder, note)` | Held by `holder` | not the holder; empty note |
 | `write(holder?)` under `open` | Unheld, or Held by `holder` | `pane keyboard is held by H` |
 | `write(holder?)` under `required` | Held by `holder` only | as above, or `pane keyboard is unheld; take it first` |
-| `broadcast` / sync input | writes skip every held pane | never refused, reports which panes were written |
+| `broadcast` | Unheld panes under `open` | skips all other panes and reports which panes were written |
+| sync input | the target accepts the write | checks the policy and holder for each additional destination, skipping any that refuse |
 | any command naming a `generation` | the lease's generation is unchanged | `stale lease: generation N is no longer current` (also when the pane is now unheld) |
 
 Every held lease carries a monotonic `generation` (never repeated across
@@ -119,9 +120,13 @@ ledgers `lease.revoked { why: "pane closed" }`. A lease held by an MCP
 client (holder `mcp:…`) that has had no input for `mcp_lease_idle_secs`
 (unset 1800, 0 never) is taken back the same way: `lease.revoked { by:
 "daemon", why: "no input for N min" }`. A person's lease has no clock.
-Leases persist in
-`workspace.json` (additive `leases` map) so a daemon restart does not silently
-drop who was in control.
+The daemon saves `leases` and the highest committed `lease_generation` in
+`workspace.json`, even when no leases remain. On upgrade from a file without
+the counter it starts above the larger of the surviving generations and the
+current Unix time in milliseconds. If an idle expiry cannot update both
+the ledger and workspace, the daemon keeps the holder and retries on the
+next read or timer tick. Shell writes check each destination, enqueue
+the input and update counters while ownership is stable.
 
 ## 4. Ledger format
 

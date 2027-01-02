@@ -34,7 +34,11 @@ session can negotiate once. Resuming that session preserves its keys and
 handshake state. Repeated negotiation, out-of-order control frames, invalid
 message digests and failed data writes stop the session. SSM transport
 ledger events require write scope. A read-only connection stays read-only
-and logs a warning when the daemon declines an event.
+and logs a warning when the daemon declines an event. On a normal stop the
+helper gives the final event a short window for acknowledgement before
+requesting AWS termination. A broken channel, timeout or forced exit can
+leave a missing receipt. Check the tunnel log for warnings and confirm the
+session's status in AWS if cleanup fails.
 
 Two opt-in `127.0.0.1`-only loopback listeners exist for SSH port forwarding:
 1. `remote_loopback_port` (`--listen-loopback <PORT>`, #116), primarily so a
@@ -49,7 +53,10 @@ Two opt-in `127.0.0.1`-only loopback listeners exist for SSH port forwarding:
    same-origin header on commands and the event stream. The key stays in
    memory. Anyone who has the link and can reach the port can use the view
    until the serving process ends. Stop older servers before upgrading.
-   Reopen the link after a refresh.
+   Reopen the link after a refresh. MCP reads redact recognized private
+   links, including wrapped links and older query strings. The original
+   text can still appear in local recordings. Keep links out of shared
+   panes and stop the server if a link is exposed.
 
    The default is read-only. `--allow-write` permits terminal input, agent
    controls (including permission decisions) and keyboard leases. These are
@@ -83,7 +90,11 @@ HMAC-SHA256 capability against `<repo>/.kranz/serve.grant.key` (`0600`),
 confine canonical `cwd` inside the served repository, execute `argv` verbatim
 without a shell, clear the environment to `env_allow` names only, reject
 replays across daemon restarts, hold a `kranz:<run>` keyboard lease by
-default, and record durable `grant.exec` / `grant.refused` ledger receipts.
+default, and require a durable `grant.authorized` record before launch.
+A failed `grant.exec` or `grant.refused` receipt raises a warning or error.
+The daemon retries pending receipts in memory. Fix storage and verify the
+ledger before restarting. A `persistence_warning` response means the grant
+already started. Keep the returned terminal ID and avoid rerunning it.
 A grant can last up to 24 hours and may be issued at most 60 seconds
 ahead of the daemon clock. The daemon reserves each ID in its private
 `grant-replay.json` before launch. Keep this file with the workspace data.

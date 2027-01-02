@@ -506,6 +506,8 @@ struct WorkspaceSnapshot: Codable, Sendable {
     var paneStates: [String: PaneRuntimeState]
     var agentStates: [String: AgentPaneInfo]
     var agentEvents: [String: [JSONValue]]
+    /// Only panes with omitted history. Zero means no events fit in the snapshot.
+    var agentHistoryBefore: [String: UInt64]
     var agentSpecs: [String: AgentPaneSpec]
     /// Held keyboard leases only; absent from pre-lease daemons.
     var leases: [String: LeaseInfo]
@@ -527,6 +529,7 @@ struct WorkspaceSnapshot: Codable, Sendable {
         case paneStates = "pane_states"
         case agentStates = "agent_states"
         case agentEvents = "agent_events"
+        case agentHistoryBefore = "agent_history_before"
         case agentSpecs = "agent_specs"
     }
 
@@ -541,6 +544,7 @@ struct WorkspaceSnapshot: Codable, Sendable {
         paneStates = try container.decodeIfPresent([String: PaneRuntimeState].self, forKey: .paneStates) ?? [:]
         agentStates = try container.decodeIfPresent([String: AgentPaneInfo].self, forKey: .agentStates) ?? [:]
         agentEvents = try container.decodeIfPresent([String: [JSONValue]].self, forKey: .agentEvents) ?? [:]
+        agentHistoryBefore = try container.decodeIfPresent([String: UInt64].self, forKey: .agentHistoryBefore) ?? [:]
         agentSpecs = try container.decodeIfPresent([String: AgentPaneSpec].self, forKey: .agentSpecs) ?? [:]
         leases = try container.decodeIfPresent([String: LeaseInfo].self, forKey: .leases) ?? [:]
         projects = Project.table(from: try container.decodeIfPresent(JSONValue.self, forKey: .projects))

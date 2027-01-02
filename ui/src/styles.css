@@ -1581,6 +1581,46 @@ h1 {
   grid-template-rows: minmax(0, 1fr) auto;
 }
 
+.chat-root:has(.chat-history) {
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+}
+
+.chat-history {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.chat-history button {
+  min-height: 36px;
+  padding: 4px 10px;
+  font: inherit;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.chat-history button:hover,
+.chat-history button:focus-visible {
+  border-color: var(--green);
+}
+
+.chat-history button[aria-disabled="true"] {
+  cursor: progress;
+  color: var(--muted);
+}
+
+@media (pointer: coarse) {
+  .chat-history button { min-height: 44px; }
+}
+
 .chat-messages {
   min-height: 0;
   overflow-y: auto;

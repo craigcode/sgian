@@ -31,6 +31,9 @@ public sealed record NativeIpcEndpoint
 
     [JsonPropertyName("loopback_port")]
     public ushort? LoopbackPort { get; init; }
+
+    [JsonPropertyName("tunnel_process")]
+    public TunnelProcess? TunnelProcess { get; init; }
 }
 
 public sealed record SavedMachine
@@ -381,6 +384,10 @@ public sealed record WorkspaceSnapshot
     [JsonPropertyName("agent_events")]
     public IReadOnlyDictionary<string, IReadOnlyList<JsonElement>> AgentEvents { get; init; }
         = new Dictionary<string, IReadOnlyList<JsonElement>>();
+
+    [JsonPropertyName("agent_history_before")]
+    public IReadOnlyDictionary<string, ulong> AgentHistoryBefore { get; init; }
+        = new Dictionary<string, ulong>();
 
     [JsonPropertyName("agent_specs")]
     public IReadOnlyDictionary<string, AgentPaneSpec> AgentSpecs { get; init; }

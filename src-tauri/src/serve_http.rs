@@ -210,6 +210,13 @@ pub(crate) fn frontend_command(
     }
     let request = match command {
         "bootstrap_workspace" => DaemonRequest::BootstrapWorkspace,
+        "agent_history" => DaemonRequest::AgentHistory {
+            pane_id: text(args, "paneId")?,
+            before_seq: match &args["beforeSeq"] {
+                Value::Null => None,
+                seq => Some(seq.as_u64().ok_or("expected an unsigned history cursor")?),
+            },
+        },
         "create_pane" => DaemonRequest::CreatePane {
             cwd: opt_text(args, "cwd"),
             title: opt_text(args, "title"),

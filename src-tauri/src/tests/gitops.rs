@@ -391,15 +391,16 @@ fn diff_parsers_handle_renames_binaries_and_odd_names() {
     assert_eq!(files[3].status, "deleted");
     assert!(gitdiff::parse_name_status("").is_empty());
 
-    let rows = gitdiff::parse_numstat(
+    let rows: Vec<_> = gitdiff::parse_numstat(
         "3\t1\ta.txt\0-\t-\timage.png\x002\t0\t\0old name.txt\0new name.txt\0",
-    );
+    )
+    .collect();
     assert_eq!(
         rows,
         vec![
-            ("a.txt".to_string(), Some(3), Some(1)),
-            ("image.png".to_string(), None, None),
-            ("new name.txt".to_string(), Some(2), Some(0)),
+            ("a.txt", Some(3), Some(1)),
+            ("image.png", None, None),
+            ("new name.txt", Some(2), Some(0)),
         ]
     );
 
@@ -409,6 +410,170 @@ fn diff_parsers_handle_renames_binaries_and_odd_names() {
     assert!(!gitdiff::truncate_at_char(&mut text, 100));
     assert_eq!(DiffScope::parse("branch"), Some(DiffScope::Branch));
     assert_eq!(DiffScope::parse("everything"), None);
+}
+
+#[test]
+fn capped_diff_counts_all_rows_and_matches_reordered_paths() {
+    use std::fmt::Write;
+    let n = gitdiff::DIFF_MAX_FILES + 100;
+    let (mut names, mut stats) = (String::new(), String::new());
+    for i in 0..n {
+        write!(names, "M\0file{i}\0").unwrap();
+        write!(stats, "{}\t1\tfile{}\0", n - i, n - i - 1).unwrap();
+    }
+    let (files, truncated, added, deleted) = gitdiff::summarize(&names, &stats);
+    assert!(truncated);
+    assert_eq!(files.len(), gitdiff::DIFF_MAX_FILES);
+    assert_eq!(files.first().unwrap().additions, Some(1));
+    assert_eq!(files.last().unwrap().additions, Some(files.len() as u64));
+    assert_eq!(added, (n * (n + 1) / 2) as u64);
+    assert_eq!(deleted, n as u64);
+}
+
+// Git quotes this control character as four bytes. A modest Unix fixture
+// therefore crosses the real 8 MiB status/ls-tree limit without allocating
+// thousands of different blobs or changing the process-wide capture limit.
+#[cfg(unix)]
+fn populate_large_index(dir: &Path) {
+    use std::io::{BufWriter, Write};
+    use std::process::{Command, Stdio};
+    let blob = Git::at(dir).run(["rev-parse", "HEAD:README.md"]).unwrap();
+    let mut command = Command::new("git");
+    for name in crate::git::REDIRECTING_ENV {
+        command.env_remove(name);
+    }
+    let mut child = command
+        .current_dir(dir)
+        .args(["update-index", "-z", "--index-info"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = BufWriter::new(child.stdin.take().unwrap());
+    let prefix = "\x01".repeat(235);
+    for n in 0..9_000 {
+        write!(input, "100644 {blob}\t{prefix}{n:05}\0").unwrap();
+    }
+    input.flush().unwrap();
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn refused_removal_preserves_checkpoints_on_large_or_failed_status() {
+    let test = TestRepo::new();
+    let server = DaemonServer::with_config(
+        test.repo.clone(),
+        test.worktrees.join("data"),
+        Config {
+            worktree_dir: Some(test.worktrees.display().to_string()),
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let busy = worktree::create(&test.worktrees, &test.repo, "busy", None, None).unwrap();
+    let path = PathBuf::from(&busy.worktree.path);
+    fs::write(path.join("new.txt"), "in progress").unwrap();
+    let saved = checkpoint::create(&path, "save").unwrap().checkpoint;
+    let assert_refused = || {
+        let err = server
+            .handle_worktree_remove(None, "busy", false, false)
+            .unwrap_err();
+        assert!(err.contains("uncommitted changes"), "{err}");
+        assert_eq!(checkpoint::resolve(&path, "1").unwrap(), saved);
+        assert_eq!(
+            fs::read_to_string(path.join("new.txt")).unwrap(),
+            "in progress"
+        );
+    };
+    populate_large_index(&path);
+    let git = Git::at(&path);
+    assert!(git
+        .run(["status", "--porcelain"])
+        .unwrap_err()
+        .contains("byte limit"));
+    assert!(git.dirty().unwrap());
+    assert_refused();
+    fs::write(git.git_dir().unwrap().join("index"), b"corrupt").unwrap();
+    assert!(git.dirty().is_err());
+    assert_refused();
+}
+
+#[cfg(unix)]
+#[test]
+fn checkpoint_restore_handles_trees_larger_than_the_output_limit() {
+    let test = TestRepo::new();
+    checkpoint::create(&test.repo, "target").unwrap();
+    let reference = test.git(&["for-each-ref", "--format=%(refname)", "refs/sgian"]);
+    populate_large_index(&test.repo);
+    let tree = test.git(&["write-tree"]);
+    let commit = test.git(&["commit-tree", &tree, "-m", "large"]);
+    test.git(&["update-ref", &reference, &commit]);
+    test.git(&["read-tree", "HEAD"]);
+    test.write("since.txt", "new");
+    assert!(Git::at(&test.repo)
+        .run(["ls-tree", "--name-only", &commit])
+        .unwrap_err()
+        .contains("byte limit"));
+    let restored = checkpoint::restore(&test.repo, "1").unwrap();
+    assert_eq!(restored.removed, ["since.txt"]);
+    assert_eq!(
+        test.read(&format!("{}08999", "\x01".repeat(235))),
+        "hello\n"
+    );
+    assert_eq!(
+        test.git(&["show", &format!("{}:since.txt", restored.undo.commit)]),
+        "new"
+    );
+}
+
+#[test]
+fn git_removal_refusal_after_clean_status_keeps_the_checkpoint_series() {
+    let test = TestRepo::new();
+    let server = DaemonServer::with_config(
+        test.repo.clone(),
+        test.worktrees.join("data"),
+        Config {
+            worktree_dir: Some(test.worktrees.display().to_string()),
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let linked = worktree::create(&test.worktrees, &test.repo, "linked", None, None).unwrap();
+    let path = PathBuf::from(linked.worktree.path);
+    fs::write(path.join("draft"), "only in this checkpoint").unwrap();
+    let saved = checkpoint::create(&path, "draft").unwrap().checkpoint;
+    fs::remove_file(path.join("draft")).unwrap();
+    // Git itself refuses a linked checkout containing submodule metadata,
+    // even when its index is clean. No remote or hook is involved.
+    let git = Git::at(&path);
+    fs::create_dir_all(git.git_dir().unwrap().join("modules/fixture")).unwrap();
+    assert!(!git.dirty().unwrap());
+    let err = server
+        .handle_worktree_remove(None, "linked", false, false)
+        .unwrap_err();
+    assert!(err.contains("could not remove worktree"), "{err}");
+    assert_eq!(checkpoint::list(&path).unwrap(), [saved]);
+}
+
+#[test]
+fn failed_checkpoint_preflight_preserves_new_files_and_identifies_undo() {
+    let test = TestRepo::new();
+    test.write("README.md", "target");
+    let saved = checkpoint::create(&test.repo, "target").unwrap();
+    let tree = test.git(&[
+        "rev-parse",
+        &format!("{}^{{tree}}", saved.checkpoint.commit),
+    ]);
+    test.write("README.md", "current");
+    test.write("new.txt", "keep");
+    // Drop the target tree object only in this disposable repository.
+    let objects = test.repo.join(".git/objects");
+    fs::remove_file(objects.join(&tree[..2]).join(&tree[2..])).unwrap();
+    let error = checkpoint::restore(&test.repo, "1").unwrap_err();
+    assert!(error.contains("Undo checkpoint: 2"), "{error}");
+    assert_eq!(test.read("new.txt"), "keep");
+    assert_eq!(test.read("README.md"), "current");
 }
 
 fn diff(test: &TestRepo, dir: &Path, scope: DiffScope) -> gitdiff::DiffResult {

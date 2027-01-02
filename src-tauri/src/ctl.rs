@@ -13,6 +13,9 @@ pub(crate) struct WorkspaceInfo {
 /// token file after locating that file through this response.
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub(crate) struct NativeIpcEndpoint {
+    #[cfg(windows)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tunnel_process: Option<TunnelProcess>,
     pub(crate) transport: String,
     pub(crate) endpoint: String,
     pub(crate) token_path: String,
@@ -22,6 +25,14 @@ pub(crate) struct NativeIpcEndpoint {
     pub(crate) capabilities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) loopback_port: Option<u16>,
+}
+
+/// Pin the owner of a forwarded Windows TCP endpoint across reconnects.
+#[cfg(windows)]
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct TunnelProcess {
+    pub(crate) pid: u32,
+    pub(crate) created: u64,
 }
 
 pub(crate) fn read_daemon_loopback_port(socket_path: &Path) -> Option<u16> {
@@ -37,6 +48,8 @@ pub(crate) fn read_daemon_loopback_port(socket_path: &Path) -> Option<u16> {
 pub(crate) fn native_ipc_endpoint(client: &DaemonClient) -> Result<NativeIpcEndpoint, String> {
     let workspace = canonical_workspace_path(&client.cwd);
     Ok(NativeIpcEndpoint {
+        #[cfg(windows)]
+        tunnel_process: None,
         transport: if cfg!(windows) {
             "named_pipe".to_string()
         } else {
@@ -2241,13 +2254,66 @@ pub(crate) fn control_ledger(
             )),
         };
     }
-    let records = read_ledger_tail(&path, parsed.limit);
-    if json_output {
-        return write_json_stdout(&records);
+    write_ledger_pages(&pane_id, json_output, std::io::stdout().lock(), |cursor| {
+        list_ledger_page(&path, &pane_id, cursor, parsed.limit, LEDGER_PAGE_BYTES)
+    })
+}
+
+/// Write one array (or one JSON line per record) without rebuilding a
+/// potentially multi-gigabyte response on the CLI side.
+pub(crate) fn write_ledger_pages(
+    pane_id: &str,
+    json_output: bool,
+    mut out: impl Write,
+    mut fetch: impl FnMut(LedgerCursor) -> Result<Value, String>,
+) -> Result<(), String> {
+    let mut cursor = LedgerCursor::default();
+    let mut started = false;
+    let io_error = |e| format!("failed to write ledger output: {e}");
+    loop {
+        let page = fetch(cursor)?;
+        if page["pane_id"] != pane_id {
+            return Err("unexpected ledger pane".into());
+        }
+        let records = page["records"].as_array().ok_or("missing ledger records")?;
+        let next = if page["next"].is_null() {
+            if page["truncated"] == true {
+                return Err("missing ledger continuation".into());
+            }
+            None
+        } else {
+            let next: LedgerCursor = serde_json::from_value(page["next"].clone())
+                .map_err(|_| "invalid ledger cursor")?;
+            if records.is_empty()
+                || next.offset <= cursor.offset
+                || next.offset >= next.end
+                || (cursor.end != 0 && next.end != cursor.end)
+            {
+                return Err("inconsistent ledger cursor".into());
+            }
+            Some(next)
+        };
+        if json_output && !started {
+            out.write_all(b"[").map_err(io_error)?;
+        }
+        for record in records {
+            if json_output && started {
+                out.write_all(b",").map_err(io_error)?;
+            }
+            serde_json::to_writer(&mut out, record)
+                .map_err(|e| format!("cannot write ledger record: {e}"))?;
+            if !json_output {
+                out.write_all(b"\n").map_err(io_error)?;
+            }
+            started = true;
+        }
+        let Some(next) = next else {
+            break;
+        };
+        cursor = next;
     }
-    let mut stdout = std::io::stdout();
-    for record in &records {
-        writeln!(stdout, "{record}").map_err(|error| format!("failed to write stdout: {error}"))?;
+    if json_output {
+        out.write_all(b"]\n").map_err(io_error)?;
     }
     Ok(())
 }
@@ -2349,21 +2415,15 @@ pub(crate) fn control_ledger_remote(
         )
         .map_err(|error| format!("failed to write stdout: {error}"));
     }
-    let resp: Value = client.request(DaemonRequest::PaneLedger {
-        pane_id,
-        limit: parsed.limit,
-        verify: false,
-        page: None,
-    })?;
-    let records = resp["records"].as_array().cloned().unwrap_or_default();
-    if json_output {
-        return write_json_stdout(&records);
-    }
-    let mut stdout = std::io::stdout();
-    for record in &records {
-        writeln!(stdout, "{record}").map_err(|error| format!("failed to write stdout: {error}"))?;
-    }
-    Ok(())
+    write_ledger_pages(&pane_id, json_output, std::io::stdout().lock(), |cursor| {
+        client.request(DaemonRequest::PaneLedger {
+            pane_id: pane_id.clone(),
+            limit: parsed.limit,
+            verify: false,
+            // Old daemons reject an ordinary request with a cursor.
+            page: (cursor != LedgerCursor::default()).then_some(cursor),
+        })
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3477,6 +3537,9 @@ pub(crate) fn control_grant(
             })?;
             if json_output {
                 return write_json_stdout(&result);
+            }
+            if let Some(warning) = result["persistence_warning"].as_str() {
+                eprintln!("Grant started. {warning}");
             }
             writeln!(
                 stdout,

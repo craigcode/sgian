@@ -14,38 +14,25 @@ internal static class CredentialStore
 
     private static string? LoadAccount(string account)
     {
-        try
-        {
-            var vault = new PasswordVault();
-            var entry = vault.Retrieve(Resource, account);
-            entry.RetrievePassword();
-            var token = entry.Password?.Trim();
-            return string.IsNullOrEmpty(token) ? null : token;
-        }
-        catch (Exception)
-        {
-            // Retrieve throws when there is no entry; anything else means no credential either.
-            return null;
-        }
+        var vault = new PasswordVault();
+        var entry = CredentialEditor.FindVaultEntry(() => vault.Retrieve(Resource, account));
+        if (entry is null) return null;
+        entry.RetrievePassword();
+        return CredentialEditor.ValidatePassword(entry.Password);
     }
 
     private static void SaveAccount(string account, string? token)
     {
         var vault = new PasswordVault();
-        try
+        if (string.IsNullOrWhiteSpace(token))
         {
-            foreach (var existing in vault.FindAllByResource(Resource))
-            {
-                if (string.Equals(existing.UserName, account, StringComparison.OrdinalIgnoreCase))
-                {
-                    vault.Remove(existing);
-                }
-            }
+            var entry = CredentialEditor.FindVaultEntry(() => vault.Retrieve(Resource, account));
+            if (entry is not null) vault.Remove(entry);
+            return;
         }
-        catch (Exception) { /* no entries for the resource */ }
-        var trimmed = token?.Trim();
-        if (string.IsNullOrEmpty(trimmed)) return;
-        vault.Add(new PasswordCredential(Resource, account, trimmed));
+        // Add replaces a matching resource/account. Do not delete a working
+        // credential first, as a failed save could silently switch authority.
+        vault.Add(new PasswordCredential(Resource, account, CredentialEditor.ValidatePassword(token)));
     }
 
     public static string? Load(string workspace) => LoadAccount(Path.GetFullPath(workspace));

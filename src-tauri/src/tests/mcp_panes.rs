@@ -859,6 +859,111 @@ fn recognisable_secrets_are_replaced_and_ordinary_text_is_not() {
 }
 
 #[test]
+fn mcp_read_redacts_private_serve_links_before_returning_pane_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        dir.path().into(),
+        dir.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    let marker = "a".repeat(48);
+    let path = scrollback_path(&server.scrollback_dir, "pane-1");
+    for prefix in [
+        "http://127.0.0.1:8321/#key=",
+        "http://localhost:8321/?key=",
+        "X-Sgian-Key: ",
+        "sgian_serve=",
+    ] {
+        let text = format!("{prefix}{marker} after");
+        fs::write(&path, &text).unwrap();
+        let read = server.mcp_pane_read("pane-1", Some(1)).unwrap();
+        assert_eq!(read["redacted_secrets"], 1);
+        let clean = read["text"].as_str().unwrap();
+        assert!(clean.ends_with(" after"));
+        assert!(!clean.contains(&marker));
+    }
+
+    let agent = server
+        .lock_registry()
+        .unwrap()
+        .create_pane_with_kind(None, PaneKind::Agent);
+    let event = json!({"kind":"user_message","seq":1,"text":format!("http://127.0.0.1:8321/#key={marker}")});
+    fs::write(
+        agent_log_path(&server.agents_dir, &agent.id),
+        format!("{event}\n"),
+    )
+    .unwrap();
+    let read = server.mcp_pane_read(&agent.id, None).unwrap();
+    assert_eq!(read["redacted_secrets"], 1);
+    assert!(!read["text"].as_str().unwrap().contains(&marker));
+}
+
+#[test]
+fn mcp_redacts_serve_keys_when_the_prefix_has_scrolled_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        dir.path().into(),
+        dir.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    let prefix = "http://127.0.0.1:8321/#key=";
+    let key = "a".repeat(48);
+    // One row holds the prefix. With only two rows left on screen, the
+    // first visible byte is the start of the key, which also wraps.
+    for rows in [2, 3] {
+        server
+            .router
+            .ensure_model("pane-1", prefix.len() as u16, rows);
+        server
+            .router
+            .feed_model("pane-1", format!("{prefix}{key}").as_bytes());
+        let read = server.mcp_pane_read("pane-1", None).unwrap();
+        assert_eq!(read["redacted_secrets"], 1);
+        assert!(!read["text"].as_str().unwrap().contains("aaaaaaaa"));
+    }
+    let path = scrollback_path(&server.scrollback_dir, "pane-1");
+    fs::write(path, format!("{key}\n  {key} after")).unwrap();
+    let history = server.mcp_pane_read("pane-1", Some(2)).unwrap();
+    assert_eq!(history["redacted_secrets"], 2);
+    assert!(!history["text"].as_str().unwrap().contains(&key));
+    assert!(history["text"].as_str().unwrap().ends_with(" after"));
+
+    for (text, width) in [
+        ("a".repeat(64), None),
+        (format!("{key}\n{}", "b".repeat(16)), Some(48)),
+        (format!("unrelated {key}"), None),
+    ] {
+        assert_eq!(redact_secrets(&text, width), (text, 0));
+    }
+}
+
+#[test]
+fn mcp_screen_redacts_tokens_wrapped_after_wide_and_combining_characters() {
+    for prefix in ["aa", "界", "e\u{301}x"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = DaemonServer::with_config(
+            dir.path().into(),
+            dir.path().join("data"),
+            Config::default(),
+        )
+        .unwrap();
+        let client = "a".repeat(64);
+        let key = "b".repeat(48);
+        let text =
+            format!("{prefix} sgc_{client}\r\n{prefix} http://127.0.0.1:8321/#key={key}\r\npublic");
+        server.router.ensure_model("pane-1", 40, 10);
+        server.router.feed_model("pane-1", text.as_bytes());
+        let read = server.mcp_pane_read("pane-1", None).unwrap();
+        assert_eq!(read["redacted_secrets"], 2);
+        let clean = read["text"].as_str().unwrap();
+        assert!(!clean.contains("aaaaaaaa") && !clean.contains("bbbbbbbb"));
+        assert!(clean.ends_with("public"));
+    }
+}
+
+#[test]
 fn mcp_read_redacts_before_selection_and_limits_the_final_text() {
     let cwd = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();

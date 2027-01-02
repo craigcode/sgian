@@ -856,6 +856,7 @@ fn restored_daemon_reports_ended_pane_with_scrollback() {
         agent_specs: HashMap::new(),
         pane_shells: HashMap::new(),
         leases: HashMap::new(),
+        lease_generation: 0,
         projects: HashMap::new(),
     };
     fs::write(
@@ -1208,6 +1209,7 @@ fn from_persisted_drops_panes_with_unsafe_ids() {
         agent_specs: HashMap::new(),
         pane_shells: HashMap::new(),
         leases: HashMap::new(),
+        lease_generation: 0,
         projects: HashMap::new(),
     };
     let registry = PaneRegistry::from_persisted(persisted, "/tmp/x".to_string());
@@ -1247,6 +1249,7 @@ fn from_persisted_dedupes_ids_and_saturates_next_id() {
         agent_specs: HashMap::new(),
         pane_shells: HashMap::new(),
         leases: HashMap::new(),
+        lease_generation: 0,
         projects: HashMap::new(),
     };
     let mut registry = PaneRegistry::from_persisted(persisted, "/tmp/x".to_string());
@@ -3461,6 +3464,7 @@ fn persisted_workspace_over_pane_limit_still_loads() {
         agent_specs: HashMap::new(),
         pane_shells: HashMap::new(),
         leases: HashMap::new(),
+        lease_generation: 0,
         projects: HashMap::new(),
     };
     fs::write(

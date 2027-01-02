@@ -7,6 +7,8 @@ follow SemVer once the first public tag exists.
 
 ### Added
 
+- Open earlier agent messages after reconnecting in the browser, macOS
+  and Windows clients. Older approval requests stay read-only.
 - A failed or paused agent turn is shown as one. With the `StopFailure`
   hook installed beside `Stop` (see the README), a Claude Code turn that
   ends in an API error shows "Turn failed: rate limit reached" on the
@@ -204,6 +206,15 @@ Windows client does not show worktrees, diffs or checkpoints yet.
 
 ### Fixes
 
+- Keep checkpoints when worktree removal fails. Check the target before
+  restoring files and report the undo checkpoint if a restore fails.
+- Redact private browser links and wrapped credentials in MCP pane reads.
+  Check the Windows tunnel peer before sending credentials and stop if a
+  saved credential cannot be read. Shorten long macOS tunnel paths.
+- Keep lease generations across restarts, serialize input with takeovers
+  and report missing grant receipts. Give SSM sessions time to close.
+- Let queued agent turns proceed when a helper keeps output pipes open.
+  Stream large `ctl ledger` listings across multiple responses.
 - On Windows, create new daemon and machine tokens with the current user
   as owner even when running elevated. Recognize short Windows paths such
   as `RUNNER~1` when launching a provider.

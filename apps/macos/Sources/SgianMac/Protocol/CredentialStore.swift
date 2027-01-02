@@ -21,34 +21,46 @@ enum CredentialStore {
         query(forAccount: workspace.standardizedFileURL.path)
     }
 
-    private static func loadAccount(_ account: String) -> String? {
+    private static func loadAccount(_ account: String) throws -> String? {
         var query = query(forAccount: account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return try decodedToken(status: status, data: item as? Data)
+    }
+
+    /// Only an absent entry permits lookup of a different credential.
+    static func decodedToken(status: OSStatus, data: Data?) throws -> String? {
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data,
               let token = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !token.isEmpty
-        else { return nil }
+              !token.isEmpty, token.utf8.count <= 4096,
+              token.rangeOfCharacter(from: .controlCharacters) == nil
+        else { throw DaemonClientError.authentication("The saved credential could not be read. Check the login Keychain.") }
         return token
     }
 
     @discardableResult
     private static func saveAccount(_ token: String?, account: String) -> Bool {
         let base = query(forAccount: account)
-        SecItemDelete(base as CFDictionary)
         guard let token = token?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else {
-            return true
+            let status = SecItemDelete(base as CFDictionary)
+            return status == errSecSuccess || status == errSecItemNotFound
         }
+        let value = Data(token.utf8)
+        guard (try? decodedToken(status: errSecSuccess, data: value)) != nil else { return false }
+        // Replacing a credential must preserve the prior one on write failure.
+        let status = SecItemUpdate(base as CFDictionary, [kSecValueData as String: value] as CFDictionary)
+        if status != errSecItemNotFound { return status == errSecSuccess }
         var add = base
-        add[kSecValueData as String] = Data(token.utf8)
+        add[kSecValueData as String] = value
         add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
     }
 
-    static func load(for workspace: URL) -> String? {
-        loadAccount(workspace.standardizedFileURL.path)
+    static func load(for workspace: URL) throws -> String? {
+        try loadAccount(workspace.standardizedFileURL.path)
     }
 
     /// Store (replacing any previous item) or, with nil, remove.
@@ -84,7 +96,7 @@ enum CredentialStore {
     }
 
     static func loadMachine(_ machine: SavedMachine, fallbackTokenURL: URL) throws -> String? {
-        if let token = loadAccount(machine.credentialAccount) { return token }
+        if let token = try loadAccount(machine.credentialAccount) { return token }
         return try readToken(at: fallbackTokenURL)
     }
 

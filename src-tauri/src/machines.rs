@@ -4,11 +4,15 @@ pub(crate) const MACHINES_DIR: &str = "machines";
 pub(crate) const TUNNEL_PID_FILE: &str = "tunnel.pid";
 pub(crate) const TUNNEL_LOG_FILE: &str = "tunnel.log";
 #[cfg(windows)]
-mod windows_tunnel;
+pub(crate) mod windows_tunnel;
 pub(crate) const GLOBAL_CONFIG_LOCK_FILE: &str = "config.lock";
 pub(crate) const MAX_MACHINES: usize = 64;
 const TUNNEL_LOCK_WAIT: Duration = Duration::from_secs(15);
-const TUNNEL_READY_RETRIES: usize = 100;
+// A stop can arrive inside an AWS start/resume call. Let the helper collect
+// the returned session ID and finish its bounded cleanup before forcing exit.
+const SSM_STOP_GRACE_MS: u32 =
+    (SSM_SESSION_TIMEOUT.as_millis() + SSM_TERMINATE_TIMEOUT.as_millis() + 1500) as u32;
+const TUNNEL_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const TUNNEL_READY_POLL: Duration = Duration::from_millis(50);
 
 fn default_machine_transport() -> String {
@@ -262,10 +266,36 @@ pub(crate) fn machine_default_token_path_in(app_dir: &Path, entry: &MachineEntry
 }
 
 pub(crate) fn machine_runtime_dir_in(app_dir: &Path, entry: &MachineEntry) -> PathBuf {
-    // Keep the forwarded socket short enough for Darwin's sockaddr_un.
-    app_dir
-        .join(RUNTIME_DIR)
-        .join(format!("m-{}", &entry.destination_id()[..24]))
+    let id = entry.destination_id();
+    let dir = app_dir.join(RUNTIME_DIR).join(format!("m-{}", &id[..24]));
+    // UnixSocket.swift includes the terminator in Darwin's 104-byte sun_path.
+    // Use the OS-owned per-user temp base only when the regular path won't fit.
+    #[cfg(target_os = "macos")]
+    if dir.join(SOCKET_FILE).as_os_str().len() >= 104 {
+        use std::os::unix::ffi::OsStrExt;
+        let mut buf = [0u8; 1024];
+        // SAFETY: confstr writes at most the supplied byte count, including NUL.
+        let n = unsafe {
+            libc::confstr(
+                libc::_CS_DARWIN_USER_TEMP_DIR,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if n > 1 && n <= buf.len() {
+            let base = Path::new(std::ffi::OsStr::from_bytes(&buf[..n - 1]));
+            let scope = format!(
+                "{}\0{id}",
+                app_dir.display().to_string().trim_end_matches('/')
+            );
+            return base.join(format!(
+                "sgian-{}",
+                &git::sha256_hex(scope.as_bytes())[..24]
+            ));
+        }
+        // Fail with a path length error rather than trust a shared temp root.
+    }
+    dir
 }
 
 // The lock is stable across destination changes, outside the directory
@@ -671,6 +701,8 @@ fn build_machine_client_and_endpoint(
         ),
     };
     let endpoint = NativeIpcEndpoint {
+        #[cfg(windows)]
+        tunnel_process: windows_tunnel::live_process(runtime_dir),
         transport: transport_name,
         endpoint: endpoint_str,
         token_path: token_path.display().to_string(),
@@ -757,22 +789,50 @@ impl SpawnedTunnelChild {
                 .map(|opt| opt.map(|st| st.to_string()))
                 .map_err(|e| e.to_string()),
             #[cfg(test)]
-            Self::InProcessThread(_) => Ok(None),
+            Self::InProcessThread(runtime) => {
+                Ok((!runtime.join("tunnel.test-running").exists()).then(|| "stopped".into()))
+            }
         }
     }
 
-    fn kill_and_wait(&mut self) {
+    fn stop_and_wait(&mut self, runtime: &Path, ssm: bool) {
         match self {
             Self::Process(c) => {
+                if ssm && fs::write(runtime.join("tunnel.stop"), b"1").is_ok() {
+                    let deadline = Instant::now() + Duration::from_millis(SSM_STOP_GRACE_MS.into());
+                    while Instant::now() < deadline {
+                        match c.try_wait() {
+                            Ok(Some(_)) => return,
+                            Err(_) => break,
+                            Ok(None) => thread::sleep(TUNNEL_READY_POLL),
+                        }
+                    }
+                }
                 let _ = c.kill();
                 let _ = c.wait();
             }
             #[cfg(test)]
-            Self::InProcessThread(runtime_dir) => {
-                let _ = fs::write(runtime_dir.join("tunnel.stop"), b"1");
-            }
+            Self::InProcessThread(runtime_dir) => stop_test_tunnel(runtime_dir),
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn stopping_a_starting_ssm_child_allows_cleanup_before_reaping() {
+    let runtime = tempfile::tempdir().unwrap();
+    let process = Command::new("/bin/sh")
+        .current_dir(runtime.path())
+        .args([
+            "-c",
+            "while [ ! -f tunnel.stop ]; do sleep 0.02; done; sleep 0.05; touch cleanup.finished",
+        ])
+        .spawn()
+        .unwrap();
+    let mut child = SpawnedTunnelChild::Process(process);
+    child.stop_and_wait(runtime.path(), true);
+    assert!(runtime.path().join("cleanup.finished").is_file());
+    assert!(child.try_wait().unwrap().is_some());
 }
 
 /// Ensure a live, authenticated client-owned SSH or SSM tunnel exists for
@@ -881,14 +941,13 @@ pub(crate) fn ensure_machine_destination(
 
     #[cfg(unix)]
     let (local_bind, tcp_endpoint): (String, Option<std::net::SocketAddr>) = {
-        terminate_previous_tunnel(&runtime_dir, &local_sock);
-        let _ = fs::write(runtime_dir.join("tunnel.stop"), b"1");
+        terminate_previous_tunnel(&runtime_dir, &local_sock, entry.transport == "ssm");
         remove_stale_socket(&local_sock)?;
         (local_sock.display().to_string(), None)
     };
 
     #[cfg(windows)]
-    let (local_bind, tcp_endpoint): (String, Option<std::net::SocketAddr>) = {
+    let (local_bind, tcp_endpoint, reservation) = {
         windows_tunnel::stop(&runtime_dir, entry.transport == "ssm")
             .map_err(|e| format!("failed to stop previous tunnel: {e}"))?;
         let reservation = std::net::TcpListener::bind(("127.0.0.1", 0))
@@ -897,9 +956,8 @@ pub(crate) fn ensure_machine_destination(
             .local_addr()
             .map_err(|error| format!("failed to read local tunnel port: {error}"))?
             .port();
-        drop(reservation);
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], local_port));
-        (addr.to_string(), Some(addr))
+        (addr.to_string(), Some(addr), reservation)
     };
 
     let log_path = runtime_dir.join(TUNNEL_LOG_FILE);
@@ -957,15 +1015,26 @@ pub(crate) fn ensure_machine_destination(
             .and_then(|s| s.to_str())
             .is_some_and(|s| s.starts_with("sgian_lib-"));
 
+        // Clear stale shutdown requests before spawn so a stop requested during
+        // startup is always visible to the new child.
+        match fs::remove_file(runtime_dir.join("tunnel.stop")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("failed to prepare the SSM tunnel: {error}")),
+        }
+        #[cfg(windows)]
+        drop(reservation);
         #[cfg(test)]
         if is_libtest {
-            let _ = fs::remove_file(runtime_dir.join("tunnel.stop"));
             let log_clone = log_path.clone();
             let rt_clone = runtime_dir.clone();
+            let running = runtime_dir.join("tunnel.test-running");
+            fs::write(&running, b"1").map_err(|e| e.to_string())?;
             thread::spawn(move || {
                 if let Err(err) = run_ssm_tunnel_from_args(&tunnel_args) {
                     let _ = fs::write(&log_clone, format!("{err}\n"));
                 }
+                let _ = fs::remove_file(&running);
             });
             SpawnedTunnelChild::InProcessThread(rt_clone)
         } else {
@@ -1028,6 +1097,8 @@ pub(crate) fn ensure_machine_destination(
             }
         }
 
+        #[cfg(windows)]
+        drop(reservation);
         let proc = ssh_cmd.spawn().map_err(|error| {
             format!("failed to spawn SSH tunnel ('{ssh_bin}') for machine '{name}': {error}")
         })?;
@@ -1035,7 +1106,7 @@ pub(crate) fn ensure_machine_destination(
     };
 
     if let Err(error) = child.record(&runtime_dir, tcp_endpoint) {
-        child.kill_and_wait();
+        child.stop_and_wait(&runtime_dir, entry.transport == "ssm");
         return Err(error);
     }
 
@@ -1050,7 +1121,28 @@ pub(crate) fn ensure_machine_destination(
     );
 
     let mut last_error = "tunnel socket not yet ready".to_string();
-    for _ in 0..TUNNEL_READY_RETRIES {
+    let readiness = if entry.transport == "ssm" {
+        SSM_SESSION_TIMEOUT + SSM_CHANNEL_TIMEOUT + TUNNEL_READY_TIMEOUT
+    } else {
+        TUNNEL_READY_TIMEOUT
+    };
+    let deadline = Instant::now() + readiness;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let excerpt = daemon_startup_log_excerpt(&log_path)
+                    .map(|text| format!(": {text}"))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "{transport_label} tunnel for machine '{name}' exited prematurely ({status}){excerpt}"
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                child.stop_and_wait(&runtime_dir, entry.transport == "ssm");
+                return Err(format!("could not verify tunnel child: {error}"));
+            }
+        }
         match probe_machine_client(&candidate, &name) {
             TunnelProbe::Ready => {
                 #[cfg(unix)]
@@ -1063,28 +1155,16 @@ pub(crate) fn ensure_machine_destination(
                 last_error = err;
             }
             TunnelProbe::AuthFailed(auth_error) => {
-                child.kill_and_wait();
+                child.stop_and_wait(&runtime_dir, entry.transport == "ssm");
                 #[cfg(unix)]
                 let _ = remove_stale_socket(&local_sock);
                 return Err(auth_error);
             }
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let excerpt = daemon_startup_log_excerpt(&log_path)
-                    .map(|text| format!(": {text}"))
-                    .unwrap_or_default();
-                return Err(format!(
-                    "{transport_label} tunnel for machine '{name}' exited prematurely ({status}){excerpt}"
-                ));
-            }
-            Ok(None) => {}
-            Err(error) => last_error = error,
-        }
         thread::sleep(TUNNEL_READY_POLL);
     }
 
-    child.kill_and_wait();
+    child.stop_and_wait(&runtime_dir, entry.transport == "ssm");
     let excerpt = daemon_startup_log_excerpt(&log_path)
         .map(|text| format!("; tunnel stderr: {text}"))
         .unwrap_or_default();
@@ -1129,8 +1209,23 @@ pub(crate) fn ensure_machine_client(
     ensure_machine_client_in(&machines_support_dir(), machine_name)
 }
 
+#[cfg(test)]
+fn stop_test_tunnel(runtime: &Path) {
+    let _ = fs::write(runtime.join("tunnel.stop"), b"1");
+    let deadline = Instant::now() + Duration::from_millis(SSM_STOP_GRACE_MS.into());
+    while runtime.join("tunnel.test-running").exists() && Instant::now() < deadline {
+        thread::sleep(TUNNEL_READY_POLL);
+    }
+}
+
 #[cfg(unix)]
-fn terminate_previous_tunnel(runtime_dir: &Path, expected_sock: &Path) {
+fn terminate_previous_tunnel(runtime_dir: &Path, expected_sock: &Path, ssm: bool) {
+    #[cfg(test)]
+    if runtime_dir.join("tunnel.test-running").exists() {
+        stop_test_tunnel(runtime_dir);
+        return;
+    }
+    let graceful = ssm && fs::write(runtime_dir.join("tunnel.stop"), b"1").is_ok();
     let pid_path = runtime_dir.join(TUNNEL_PID_FILE);
     let Ok(pid_text) = fs::read_to_string(&pid_path) else {
         return;
@@ -1138,40 +1233,54 @@ fn terminate_previous_tunnel(runtime_dir: &Path, expected_sock: &Path) {
     let Ok(pid) = pid_text.trim().parse::<u32>() else {
         return;
     };
-    if pid <= 1 {
+    if pid <= 1 || pid > i32::MAX as u32 || pid == std::process::id() {
         return;
     }
     // Guard against PID reuse: only signal a process whose argv still names our
     // exact per-machine tunnel socket path.
-    let mut ps = Command::new("ps");
-    ps.args(["-p", &pid.to_string(), "-o", "args="]);
-    if let Ok(output) = run_subprocess_bounded(&mut ps, Duration::from_secs(2)) {
-        let cmdline = String::from_utf8_lossy(&output.stdout);
+    let matches_helper = || {
+        let mut ps = Command::new("ps");
+        ps.args(["-ww", "-p", &pid.to_string(), "-o", "args="]);
         let needle = expected_sock.display().to_string();
-        if !needle.is_empty() && cmdline.contains(&needle) {
-            unsafe {
-                let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        run_subprocess_bounded(&mut ps, Duration::from_secs(2)).is_ok_and(|output| {
+            !needle.is_empty() && String::from_utf8_lossy(&output.stdout).contains(&needle)
+        })
+    };
+    if graceful && matches_helper() {
+        let deadline = Instant::now() + Duration::from_millis(SSM_STOP_GRACE_MS.into());
+        while Instant::now() < deadline {
+            // A previous invocation may own this child. Probe its existence
+            // without sending a signal, then verify its identity again below.
+            if !runtime_dir.join("tunnel.stop").exists()
+                || unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
+            {
+                break;
             }
+            thread::sleep(TUNNEL_READY_POLL);
+        }
+    }
+    if matches_helper() {
+        unsafe {
+            let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
         }
     }
     let _ = fs::remove_file(&pid_path);
 }
 
 fn cleanup_machine_state_in(app_dir: &Path, entry: &MachineEntry) -> Result<(), String> {
-    let token_path = machine_default_token_path_in(app_dir, entry);
-    let _ = fs::remove_file(&token_path);
     let runtime_dir = machine_runtime_dir_in(app_dir, entry);
     #[cfg(unix)]
     {
         let sock = runtime_dir.join(SOCKET_FILE);
-        let _ = fs::write(runtime_dir.join("tunnel.stop"), b"1");
-        terminate_previous_tunnel(&runtime_dir, &sock);
+        terminate_previous_tunnel(&runtime_dir, &sock, entry.transport == "ssm");
         let _ = remove_stale_socket(&sock);
     }
     #[cfg(windows)]
     windows_tunnel::stop(&runtime_dir, entry.transport == "ssm").map_err(|error| {
         format!("machine configuration saved but the old tunnel could not be stopped: {error}")
     })?;
+    // The closing session event needs the scoped token until the helper exits.
+    let _ = fs::remove_file(machine_default_token_path_in(app_dir, entry));
     let _ = fs::remove_dir_all(&runtime_dir);
     Ok(())
 }

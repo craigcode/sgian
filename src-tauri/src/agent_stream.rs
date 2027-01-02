@@ -2875,17 +2875,26 @@ pub(crate) fn read_agent_log_tail(
     max_bytes: u64,
     max_events: usize,
 ) -> Vec<Value> {
+    read_agent_replay(agents_dir, pane_id, max_bytes, max_events).0
+}
+
+pub(crate) fn read_agent_replay(
+    agents_dir: &Path,
+    pane_id: &str,
+    max_bytes: u64,
+    max_events: usize,
+) -> (Vec<Value>, bool) {
     if !is_valid_pane_id(pane_id) {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let Some(mut file) = File::open(agent_log_path(agents_dir, pane_id)).ok() else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Ok(len) = file.metadata().map(|meta| meta.len()) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     if len > max_bytes && file.seek(SeekFrom::Start(len - max_bytes)).is_err() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let mut data = Vec::new();
     if std::io::Read::by_ref(&mut file)
@@ -2893,7 +2902,7 @@ pub(crate) fn read_agent_log_tail(
         .read_to_end(&mut data)
         .is_err()
     {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     // A seek into the tail can land mid-line; drop the first partial line.
     let start = if len > max_bytes {
@@ -2910,10 +2919,11 @@ pub(crate) fn read_agent_log_tail(
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
         .filter(|event| event.get("kind").is_some())
         .collect();
+    let clipped = len > max_bytes || events.len() > max_events;
     if events.len() > max_events {
         events.drain(..events.len() - max_events);
     }
-    events
+    (events, clipped)
 }
 
 /// Fetch older conversation records on demand when the aggregate bootstrap
@@ -2953,10 +2963,24 @@ pub(crate) fn agent_history_page(
 /// at or below the last replayed one.
 #[cfg(any(unix, windows))]
 pub(crate) fn agent_log_last_seq(agents_dir: &Path, pane_id: &str) -> u64 {
-    read_agent_log_tail(agents_dir, pane_id, AGENT_REPLAY_MAX_BYTES, 1)
-        .last()
-        .and_then(|event| event.get("seq").and_then(Value::as_u64))
-        .unwrap_or(0)
+    // The newest event alone may exceed the bootstrap replay window. Try
+    // that inexpensive window first, then the retained log if it contained
+    // no usable sequence (including after a torn or unsequenced last line).
+    for budget in [AGENT_REPLAY_MAX_BYTES, AGENT_LOG_MAX_BYTES] {
+        let (events, clipped) = read_agent_replay(agents_dir, pane_id, budget, usize::MAX);
+        if let Some(seq) = events
+            .iter()
+            .filter_map(|event| event["seq"].as_u64())
+            .filter(|&seq| seq > 0 && seq < u64::MAX)
+            .max()
+        {
+            return seq;
+        }
+        if !clipped {
+            break;
+        }
+    }
+    0
 }
 
 // ---------------------------------------------------------------------------
@@ -3655,6 +3679,13 @@ pub(crate) fn execute_per_turn_agent_spawn(
                 return Err("failed to open agent CLI pipes".to_string());
             }
         };
+    if let Err(error) =
+        child_pipe::nonblocking(&stdout).and_then(|()| child_pipe::nonblocking(&stderr))
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("failed to monitor agent CLI pipes: {error}"));
+    }
     // A CLI that took the prompt as an argument gets an empty stdin and EOF.
     let mut payload = if prompt_arg.is_some() {
         Vec::new()
@@ -3677,6 +3708,56 @@ pub(crate) fn execute_per_turn_agent_spawn(
         stdout,
         stderr,
     })
+}
+
+/// A descendant can keep either pipe open. The stdout reader checks the
+/// primary process even on busy pipes. Both readers stop at the first idle
+/// read or a fixed byte budget after exit. Child::wait caches a reaped status.
+#[cfg(any(unix, windows))]
+struct TurnPipe<'a, P> {
+    pipe: P,
+    primary: Option<&'a Mutex<std::process::Child>>,
+    reaped: Arc<AtomicBool>,
+    remaining: usize,
+}
+
+#[cfg(any(unix, windows))]
+impl<P: std::io::Read + child_pipe::PipeHandle> std::io::Read for TurnPipe<'_, P> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::ErrorKind;
+        while self.remaining != 0 {
+            if let Some(primary) = self.primary {
+                if primary
+                    .lock()
+                    .map_err(|_| std::io::Error::other("agent child lock failed"))?
+                    .try_wait()?
+                    .is_some()
+                {
+                    self.reaped.store(true, Ordering::SeqCst);
+                    self.primary = None;
+                }
+            }
+            let done = self.reaped.load(Ordering::SeqCst);
+            let limit = buf.len().min(self.remaining);
+            match child_pipe::read_available(&mut self.pipe, &mut buf[..limit]) {
+                Ok(n) => {
+                    if done {
+                        self.remaining -= n;
+                    }
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if done {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(0)
+    }
 }
 
 #[cfg(any(unix, windows))]
@@ -3727,7 +3808,12 @@ fn per_turn_agent_reader_main(ctx: PerTurnReaderCtx) {
 
     let mut completion = None;
     let mut saw_error_event = false;
-    let mut reader = BufReader::new(stdout);
+    let mut reader = BufReader::new(TurnPipe {
+        pipe: stdout,
+        primary: Some(&child),
+        reaped: reaped.clone(),
+        remaining: AGENT_OUTPUT_LINE_MAX,
+    });
     let mut buffer = Vec::new();
     loop {
         let truncated = match read_capped_line(&mut reader, &mut buffer, AGENT_OUTPUT_LINE_MAX) {
@@ -3887,6 +3973,12 @@ pub(crate) fn start_per_turn_agent_workers(
 
     let stderr_router = router.clone();
     let stderr_pane_id = pane_id.clone();
+    let stderr = TurnPipe {
+        pipe: stderr,
+        primary: None,
+        reaped: reaped.clone(),
+        remaining: 64 * 1024,
+    };
     let stderr_handle = thread::spawn(move || {
         let _log_guard = stderr_router.log_guard();
         let mut reader = BufReader::new(stderr);

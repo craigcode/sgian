@@ -173,6 +173,86 @@ fn sign_grant(key: &str, grant: &Value) -> String {
 
 #[cfg(unix)]
 #[test]
+fn grant_receipt_failures_block_launch_or_retry_only_the_receipt() {
+    let workspace = tempfile::tempdir().unwrap();
+    let repo = workspace.path().canonicalize().unwrap();
+    let key = "grant-receipt-test-fixture-only";
+    write_grant_key(&repo, key);
+    let server =
+        DaemonServer::with_config(repo.clone(), repo.join("data"), Config::default()).unwrap();
+    let marker = repo.join("ran");
+    let pane = "pane-1";
+    let ledger = ledger_path(&server.ledger.lock().unwrap().dir, pane);
+    let fail = |kind| server.ledger.lock().unwrap().fail_sync_kind = kind;
+    let run = |id| {
+        let now = now_millis();
+        let grant = json!({
+            "grant": id, "mission": "m-1", "run": "r-1",
+            "repo": repo, "cwd": repo, "argv": ["/usr/bin/touch", marker],
+            "env_allow": [], "issued_ms": now, "expires_ms": now + 60000,
+        });
+        let signature = sign_grant(key, &grant);
+        server.handle_grant_exec(grant, &signature, Some(pane))
+    };
+
+    // A failure before spawn must never allow the grant's command to run.
+    fail(Some("grant.authorized"));
+    assert!(run("g-auth").unwrap_err().contains("sync failure"));
+    assert!(!marker.exists());
+    assert!(server.lock_leases().unwrap().is_empty());
+    assert_eq!(ledger_verify(&ledger).unwrap().records, 1);
+    assert_eq!(read_ledger_tail(&ledger, 1)[0]["type"], "grant.refused");
+    fail(None);
+    let blocker = server.persist_path.with_extension("json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    assert!(run("g-storage").is_err());
+    assert!(!marker.exists());
+    assert!(server.lock_leases().unwrap().is_empty());
+    fs::remove_dir(blocker).unwrap();
+
+    // A lost refusal must be visible to the caller. A replay stays denied.
+    fail(Some("grant.refused"));
+    let refused = run("g-auth").unwrap_err();
+    assert!(refused.contains("already been used") && refused.contains("receipt pending"));
+    assert_eq!(ledger_verify(&ledger).unwrap().records, 2);
+    fail(None);
+    server.retry_grant_receipts();
+    assert_eq!(ledger_verify(&ledger).unwrap().records, 3);
+
+    // A failure after launch still returns a usable handle. Retrying
+    // storage must not execute the grant or create duplicate receipts.
+    fail(Some("grant.exec"));
+    let result = run("g-success").unwrap();
+    assert!(result["persistence_warning"]
+        .as_str()
+        .unwrap()
+        .contains("grant.exec receipt pending"));
+    let terminal = result["terminal_id"].as_str().unwrap();
+    let waited = server
+        .handle_grant_wait(terminal, Some(5000), None)
+        .unwrap();
+    assert_eq!(waited["exited"], true);
+    assert!(marker.exists());
+    fs::remove_file(&marker).unwrap();
+    server.retry_grant_receipts();
+    fail(None);
+    server.retry_grant_receipts();
+    server.retry_grant_receipts();
+    server.handle_grant_release(terminal).unwrap();
+    assert!(!marker.exists());
+    assert!(server.lock_leases().unwrap().is_empty());
+    ledger_verify(&ledger).unwrap();
+    let records = read_ledger_tail(&ledger, 0);
+    let count = |kind: &str| records.iter().filter(|r| r["type"] == kind).count();
+    assert_eq!(count("grant.refused"), 3);
+    assert_eq!(count("grant.authorized"), 1);
+    assert_eq!(count("grant.exec"), 1);
+    assert_eq!(count("lease.taken"), 1);
+    assert_eq!(count("lease.released"), 1);
+}
+
+#[cfg(unix)]
+#[test]
 fn grant_exec_verifies_spawns_verbatim_filters_env_holds_lease_and_ledgers() {
     let workspace = tempfile::tempdir().expect("workspace tempdir");
     let sub = workspace.path().join("sub");

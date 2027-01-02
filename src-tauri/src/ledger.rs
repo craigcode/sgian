@@ -331,7 +331,7 @@ pub(crate) struct LedgerSink {
     pub(crate) dir: PathBuf,
     pub(crate) heads: HashMap<String, (u64, String)>,
     #[cfg(test)]
-    pub(crate) fail_lease_sync: bool,
+    pub(crate) fail_sync_kind: Option<&'static str>,
 }
 
 impl LedgerSink {
@@ -340,7 +340,7 @@ impl LedgerSink {
             dir,
             heads: HashMap::new(),
             #[cfg(test)]
-            fail_lease_sync: false,
+            fail_sync_kind: None,
         }
     }
 
@@ -368,6 +368,10 @@ impl LedgerSink {
             Some(head) => head.clone(),
             None => ledger_head(&path)?,
         };
+        #[cfg(test)]
+        let fail_sync = self
+            .fail_sync_kind
+            .is_some_and(|fail| records.iter().any(|(kind, _)| *kind == fail));
         let mut bytes = Vec::new();
         for (kind, payload) in records {
             let record = next_record(pane_id, kind, payload, head);
@@ -392,7 +396,7 @@ impl LedgerSink {
             .write_all(&bytes)
             .and_then(|_| {
                 #[cfg(test)]
-                if self.fail_lease_sync {
+                if fail_sync {
                     return Err(std::io::Error::other("test sync failure"));
                 }
                 file.sync_all()
@@ -660,6 +664,110 @@ pub(crate) fn ledger_verify_records(items: &[Value]) -> Result<LedgerSummary, Le
     let mut summary = LedgerSummary::default();
     summary.verify_items(items, None)?;
     Ok(summary)
+}
+
+/// Ordinary listing tolerates torn records, unlike verification. Pin the
+/// first call's byte range and keep at most one response page in memory.
+/// A tail limit is applied once. Cache offsets for small tails and count
+/// the records to skip for large tails so a caller cannot size allocations.
+pub(crate) fn list_ledger_page(
+    path: &Path,
+    pane_id: &str,
+    cursor: LedgerCursor,
+    limit: usize,
+    budget: usize,
+) -> Result<Value, String> {
+    let first = cursor == LedgerCursor::default();
+    let io_error = |e| format!("cannot read ledger: {e}");
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if first && e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(json!({"pane_id": pane_id, "records": []}));
+        }
+        Err(e) => return Err(io_error(e)),
+    };
+    let len = file.metadata().map_err(io_error)?.len();
+    let end = if first { len } else { cursor.end };
+    let mut start = cursor.offset;
+    if !first {
+        if start == 0 || start >= end || end > len {
+            return Err("invalid ledger cursor or truncated file".into());
+        }
+        file.seek(SeekFrom::Start(start - 1)).map_err(io_error)?;
+        let mut boundary = [0u8; 1];
+        file.read_exact(&mut boundary).map_err(io_error)?;
+        if boundary != [b'\n'] {
+            return Err("ledger cursor is not at a record boundary".into());
+        }
+    }
+    let mut line = Vec::new();
+    let mut read_line = |reader: &mut BufReader<std::io::Take<File>>| {
+        line.clear();
+        let n = reader
+            .take(MAX_FRAME_BYTES + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(io_error)?;
+        if n == 0 || n as u64 > MAX_FRAME_BYTES {
+            return Err("truncated or oversized ledger line".to_string());
+        }
+        Ok((n as u64, serde_json::from_slice::<Value>(&line).ok()))
+    };
+    let mut skip = 0;
+    if first && limit > 0 {
+        const MAX_OFFSETS: usize = 1024;
+        let mut starts = std::collections::VecDeque::new();
+        let mut valid = 0usize;
+        let mut reader = BufReader::new(file.take(end));
+        let mut at = 0;
+        while at < end {
+            let (n, record) = read_line(&mut reader)?;
+            if record.is_some() && limit <= MAX_OFFSETS {
+                if starts.len() == limit {
+                    starts.pop_front();
+                }
+                starts.push_back(at);
+            } else if record.is_some() {
+                valid += 1;
+            }
+            at += n;
+        }
+        if limit <= MAX_OFFSETS {
+            start = starts.front().copied().unwrap_or(end);
+        } else {
+            skip = valid.saturating_sub(limit);
+        }
+        file = reader.into_inner().into_inner();
+        file.seek(SeekFrom::Start(start)).map_err(io_error)?;
+    }
+
+    let mut reader = BufReader::new(file.take(end - start));
+    let mut records = Vec::new();
+    let mut used = 0;
+    let mut response = json!({"pane_id":pane_id});
+    while start < end {
+        let (n, record) = read_line(&mut reader)?;
+        if let Some(record) = record {
+            if skip > 0 {
+                skip -= 1;
+                start += n;
+                continue;
+            }
+            let size = encoded_size(&record)? + 1;
+            if size > LEDGER_FRAME_BUDGET {
+                return Err("single ledger record exceeds the IPC frame budget".into());
+            }
+            if !records.is_empty() && used + size > budget {
+                response["next"] = json!(LedgerCursor { offset: start, end });
+                response["truncated"] = json!(true);
+                break;
+            }
+            used += size;
+            records.push(record);
+        }
+        start += n;
+    }
+    response["records"] = Value::Array(records);
+    Ok(response)
 }
 
 /// The last `limit` records (0 = all) as raw JSON values; unparseable lines

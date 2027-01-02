@@ -11,7 +11,7 @@ struct SavedMachine: Codable, Equatable, Identifiable, Sendable {
     let target: String?
     let tokenFile: String?
 
-    var id: String { name }
+    var id: String { destinationID }
 
     /// Shared with MachineEntry::destination_id and Windows SavedMachine.
     /// A name can be reused for a different destination.
@@ -139,9 +139,20 @@ struct WorkspaceLocator: Equatable, Sendable {
 
     var runtimeDirectoryURL: URL {
         if let machine {
-            return appSupportURL
+            let id = machine.destinationID
+            let regular = appSupportURL
                 .appendingPathComponent("runtime", isDirectory: true)
-                .appendingPathComponent("m-\(machine.destinationID.prefix(24))", isDirectory: true)
+                .appendingPathComponent("m-\(id.prefix(24))", isDirectory: true)
+            guard regular.appendingPathComponent("daemon.sock").path.utf8.count >= 104 else { return regular }
+            // Match machine_runtime_dir_in, including the configured app support root in
+            // the hash so independent installations cannot reuse one another's tunnels.
+            var buffer = [CChar](repeating: 0, count: 1024)
+            let length = confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count)
+            guard length > 1, length <= buffer.count else { return regular }
+            let scope = appSupportURL.path + "\0" + id
+            let key = SHA256.hash(data: Data(scope.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+            return URL(fileURLWithPath: String(cString: buffer), isDirectory: true)
+                .appendingPathComponent("sgian-\(key)", isDirectory: true)
         }
         return appSupportURL
             .appendingPathComponent("runtime", isDirectory: true)
