@@ -906,13 +906,15 @@ impl TerminalStore {
             .unwrap_or_default()
     }
 
-    /// Write `data` to every live pane except those in `skip` (best-effort);
-    /// returns the panes written to. `skip` carries panes whose keyboard is
-    /// held by someone other than the writer.
-    pub(crate) fn write_to_live_except(&self, data: &str, skip: &HashSet<String>) -> Vec<String> {
+    /// The caller holds the lease guard throughout this best-effort send.
+    pub(crate) fn write_to_live_if(
+        &self,
+        data: &str,
+        permitted: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
         let mut written = Vec::new();
         for pane_id in self.live_pane_ids() {
-            if skip.contains(&pane_id) {
+            if !permitted(&pane_id) {
                 continue;
             }
             if self.write_to_pane(&pane_id, data).is_ok() {

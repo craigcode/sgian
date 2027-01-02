@@ -205,10 +205,8 @@ pub(crate) fn parse_worktree_list(text: &str) -> Vec<ListedWorktree> {
 }
 
 fn is_dirty(path: &Path) -> bool {
-    Git::at(path)
-        .run(["status", "--porcelain", "--untracked-files=normal"])
-        .map(|status| !status.is_empty())
-        .unwrap_or(false)
+    // A failed check must never grant permission to remove a worktree.
+    Git::at(path).dirty().unwrap_or(true)
 }
 
 fn recorded_base(repo: &Path, branch: &str) -> Option<String> {
@@ -600,11 +598,10 @@ fn linked(metadata: &fs::Metadata) -> bool {
 }
 
 /// Walk one component at a time on both sides, including every nested copy.
-/// On Unix, keep the validated directory open and use no-follow openat so a
-/// rename between validation and use cannot redirect a read or write.
+/// Keep the validated directory open. Child operations use no-follow
+/// directory-relative handles so a rename cannot redirect a read or write.
 struct IncludeDir {
     path: PathBuf,
-    #[cfg(unix)]
     handle: fs::File,
 }
 
@@ -613,6 +610,25 @@ impl IncludeDir {
         if linked(&fs::symlink_metadata(path).map_err(|e| e.to_string())?) {
             return Err("checkout root is a symbolic link".into());
         }
+        #[cfg(windows)]
+        let handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+                FILE_SHARE_WRITE,
+            };
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+                .map_err(|e| e.to_string())?;
+            let meta = file.metadata().map_err(|e| e.to_string())?;
+            if linked(&meta) || !meta.is_dir() {
+                return Err("checkout root must be a directory without reparse points".into());
+            }
+            file
+        };
         let path = plain_canonical(path)?;
         #[cfg(unix)]
         let handle = {
@@ -625,11 +641,7 @@ impl IncludeDir {
             .map_err(|e| e.to_string())?
             .into()
         };
-        Ok(Self {
-            path,
-            #[cfg(unix)]
-            handle,
-        })
+        Ok(Self { path, handle })
     }
 
     fn metadata(&self, name: &OsStr) -> Result<fs::Metadata, String> {
@@ -645,7 +657,6 @@ impl IncludeDir {
     fn walk(&self, relative: &Path, create: bool) -> Result<Self, String> {
         let mut current = Self {
             path: self.path.clone(),
-            #[cfg(unix)]
             handle: self.handle.try_clone().map_err(|e| e.to_string())?,
         };
         for name in relative {
@@ -664,8 +675,10 @@ impl IncludeDir {
         #[cfg(unix)]
         return rustix::fs::mkdirat(&self.handle, name, rustix::fs::Mode::RWXU)
             .map_err(|e| e.to_string());
-        #[cfg(not(unix))]
-        fs::create_dir(self.path.join(name)).map_err(|e| e.to_string())
+        #[cfg(windows)]
+        self.open_relative(name, true, true)
+            .map(drop)
+            .map_err(|e| e.to_string())
     }
 
     fn child(&self, name: &OsStr) -> Result<Self, String> {
@@ -689,11 +702,11 @@ impl IncludeDir {
             .map_err(|e| e.to_string())?
             .into()
         };
-        Ok(Self {
-            path,
-            #[cfg(unix)]
-            handle,
-        })
+        #[cfg(windows)]
+        let handle = self
+            .open_relative(name, true, false)
+            .map_err(|e| e.to_string())?;
+        Ok(Self { path, handle })
     }
 
     fn read_file(&self, name: &OsStr) -> io::Result<fs::File> {
@@ -712,8 +725,8 @@ impl IncludeDir {
             )?
             .into()
         };
-        #[cfg(not(unix))]
-        let file = fs::File::open(path)?;
+        #[cfg(windows)]
+        let file = self.open_relative(name, false, false)?;
         if !file.metadata()?.is_file() {
             return Err(io::Error::other("not a regular file"));
         }
@@ -732,9 +745,127 @@ impl IncludeDir {
             )?
             .into())
         }
-        #[cfg(not(unix))]
-        fs::File::create_new(self.path.join(name))
+        #[cfg(windows)]
+        self.open_relative(name, false, true)
     }
+
+    /// Open exactly one component relative to the directory we validated.
+    /// Opening by a full Win32 path would resolve its parent again, even
+    /// when FILE_FLAG_OPEN_REPARSE_POINT protects the leaf.
+    #[cfg(windows)]
+    fn open_relative(&self, name: &OsStr, directory: bool, create: bool) -> io::Result<fs::File> {
+        use std::os::windows::{
+            ffi::OsStrExt,
+            io::{AsRawHandle, FromRawHandle},
+        };
+        use windows_sys::Wdk::{
+            Foundation::OBJECT_ATTRIBUTES,
+            Storage::FileSystem::{
+                NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+                FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+            },
+        };
+        use windows_sys::Win32::{
+            Foundation::{
+                RtlNtStatusToDosError, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, UNICODE_STRING,
+            },
+            Storage::FileSystem::{
+                FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+                FILE_SHARE_WRITE,
+            },
+            System::IO::IO_STATUS_BLOCK,
+        };
+
+        if Path::new(name).file_name() != Some(name) || !safe_include_name(name) {
+            return Err(io::Error::other("invalid worktree path component"));
+        }
+        let mut wide: Vec<u16> = name.encode_wide().collect();
+        let bytes = u16::try_from(std::mem::size_of_val(wide.as_slice()))
+            .map_err(|_| io::Error::other("worktree filename too long"))?;
+        let component = UNICODE_STRING {
+            Buffer: wide.as_mut_ptr(),
+            Length: bytes,
+            MaximumLength: bytes,
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: self.handle.as_raw_handle(),
+            ObjectName: &component,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+            ..Default::default()
+        };
+        let access = if create && !directory {
+            FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES
+        } else {
+            FILE_GENERIC_READ
+        };
+        let kind = if directory {
+            FILE_DIRECTORY_FILE
+        } else {
+            FILE_NON_DIRECTORY_FILE
+        };
+        let mut handle = std::ptr::null_mut();
+        let mut result = IO_STATUS_BLOCK::default();
+        // SAFETY: The parent handle, counted UTF-16 name and all referenced
+        // buffers stay live for this synchronous call. FILE_CREATE is
+        // exclusive. No reparse object is ever followed or used for data.
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                access,
+                &attributes,
+                &mut result,
+                std::ptr::null(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                if create { FILE_CREATE } else { FILE_OPEN },
+                kind | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if status < 0 {
+            // SAFETY: NTSTATUS is returned directly from NtCreateFile.
+            return Err(io::Error::from_raw_os_error(
+                unsafe { RtlNtStatusToDosError(status) } as i32,
+            ));
+        }
+        // SAFETY: a successful NtCreateFile transferred one owned handle.
+        let file = unsafe { fs::File::from_raw_handle(handle) };
+        let metadata = file.metadata()?;
+        if linked(&metadata) || metadata.is_dir() != directory {
+            return Err(io::Error::other("unexpected file type or reparse point"));
+        }
+        Ok(file)
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_include_operations_stay_bound_to_the_opened_directory() {
+    let checkout = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    fs::write(checkout.path().join("input"), "inside").unwrap();
+    fs::write(other.path().join("input"), "outside").unwrap();
+    let mut dir = IncludeDir::root(checkout.path()).unwrap();
+    // Model a changed path resolution without needing symlink privileges.
+    dir.path = plain_canonical(other.path()).unwrap();
+    let mut text = String::new();
+    dir.read_file(OsStr::new("input"))
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, "inside");
+    dir.create_file(OsStr::new("output")).unwrap();
+    dir.mkdir(OsStr::new("child")).unwrap();
+    assert!(checkout.path().join("output").is_file());
+    assert!(checkout.path().join("child").is_dir());
+    assert!(!other.path().join("output").exists());
+    assert!(!other.path().join("child").exists());
+    assert!(dir.create_file(OsStr::new("input")).is_err());
+    assert!(dir
+        .open_relative(OsStr::new("../input"), false, false)
+        .is_err());
 }
 
 fn copy_tree(

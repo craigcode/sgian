@@ -30,7 +30,17 @@ the daemon. When `--machine <name>` is passed, the CLI discovers the remote
 daemon over SSH, starts or reuses a client-owned `ssh -N -L` tunnel under
 `runtime/m-<first 24 hex digits of the destination ID>/`, and returns the local forwarded endpoint (`"unix_socket"`
 on macOS/Linux or `"tcp_loopback"` `127.0.0.1:<port>` on Windows) with
-`workspace_key: "machine:<name>"`.
+`workspace_key: "machine:<name>"`. When the standard macOS path would
+require 104 or more UTF-8 bytes before its terminator, both clients use a
+short destination-specific directory under Darwin's private per-user
+temporary root. The directory also depends on the application support root.
+
+For Windows forwarded TCP endpoints, discovery returns `tunnel_process`
+with the local helper's `pid` and creation `FILETIME` in `created`.
+Clients must verify that process and the server half of each established
+loopback connection before writing the hello. A port or PID by itself does
+not identify the peer. If identity is missing or no longer matches, discard
+the connection and rediscover the machine.
 
 The macOS client also knows the stable Unix layout directly: canonicalize the
 workspace, compute the 64-bit FNV-1a key, resolve the current/legacy application
@@ -63,7 +73,10 @@ daemon. Changing an existing name to point at another destination through
 `ctl machine add` requires explicit `--token-stdin` or `--token-file`.
 On Windows, changing or forgetting a vault entry works even when the
 current credential is expired or lacks admin scope. Forgetting a vault
-entry leaves any configured token file in effect.
+entry leaves any configured token file in effect. Only a missing Keychain or
+Windows vault entry permits fallback. A locked, inaccessible or malformed
+entry stops connection setup so the client cannot silently acquire a
+different identity.
 
 A supplied `SGIAN_CLIENT_TOKEN` takes precedence over
 `SGIAN_CLIENT_TOKEN_FILE`. An invalid explicit override stops the connection.
@@ -181,6 +194,13 @@ keeps ownership stable through dispatch. Retry a lease change if an agent
 command is still in progress.
 Both `ctl send` and `ctl interrupt` accept `--as HOLDER` and
 `--generation N` for agent panes.
+
+For ordinary ledger listing, send `pane_ledger` with `verify: false`.
+The response contains `records` in ascending order. When `next` is present,
+send that cursor unchanged as `page` until the final response. A positive
+`limit` selects the tail of the initial snapshot across all pages. Concurrent
+appends stay out of this listing. The CLI streams one JSON array or one
+line per record.
 
 For remote verification, send `pane_ledger` with `pane_id`, `verify: true`
 and `page: {"offset":0,"end":0}`. The first response includes the full
@@ -357,8 +377,8 @@ Kranz execution grants (`docs/design/execution-grants.md`) add five additive
 `write`-scoped requests: `grant_exec {grant, signature, pane?}` (verifies the
 HMAC-SHA256 signature against `<repo>/.kranz/serve.grant.key`, spawns verbatim
 `argv` in a fresh or named PTY pane held under a `kranz:<run>` lease, ledgers
-`grant.exec` on the pane or `grant.refused` in `ledger/grants.jsonl`, and
-returns `{terminal_id, pane_id}`), `grant_output {terminal_id}`, `grant_wait
+`grant.authorized` before launch and `grant.exec` after launch, and
+returns `{terminal_id, pane_id, persistence_warning?}`), `grant_output {terminal_id}`, `grant_wait
 {terminal_id, timeout_ms?}`, `grant_kill {terminal_id}`, and `grant_release
 {terminal_id}`. Finished grants report `exit_status: {exit_code, signal}`
 satisfying `kranz-acp`'s strict XOR invariant (`exit_code != null` xor
@@ -366,8 +386,12 @@ satisfying `kranz-acp`'s strict XOR invariant (`exit_code != null` xor
 process-tree reap and scrollback drain to return `descendants_reaped`,
 `output_drained`, and `released` (`CleanupReceipt`). A grant can last up to
 24 hours and its issue time can be at most 60 seconds ahead of the daemon.
-The daemon persists unexpired grant IDs before spawning. Releasing the last
-handle returns a keyboard acquired by that grant only if the holder and
+The daemon persists unexpired grant IDs and the lease before spawning.
+A `persistence_warning` means the process started and a later write failed.
+Keep the terminal ID. Do not retry the command. A refusal writes
+`grant.refused` on the requested pane or in `ledger/grants.jsonl` if there
+is no such pane. A missing refusal receipt is reported in the error.
+Releasing the last handle returns a keyboard acquired by that grant only if the holder and
 generation still match. A release that cannot finish cleanup is retryable.
 `scrollback_lines`
 accepts an additive `last` count (`1..=2000`, mutually exclusive with
@@ -436,6 +460,11 @@ When necessary, the daemon shortens queued prompt previews with a
 `[truncated]` suffix, preserving the IDs and full live prompts. It shares
 the remaining space among recent `agent_events` for each pane. A pane can
 have an empty replay when its latest event exceeds that share.
+
+When earlier records were omitted, `agent_history_before` maps each
+affected pane ID to its first replayed sequence. Zero means the replay is
+empty and the first request should omit `before_seq`. Read history separately
+from the live chat so old permissions cannot become actionable.
 
 The read-scoped `agent_history { pane_id, before_seq? }` request returns
 `{ events, has_more }` from one agent pane's retained conversation. Omit

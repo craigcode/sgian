@@ -93,12 +93,13 @@ pub(crate) fn clean_label(label: &str) -> String {
 /// A working tree's checkpoints, oldest first.
 pub(crate) fn list(dir: &Path) -> Result<Vec<Checkpoint>, String> {
     let root = toplevel(dir)?;
-    list_in(&root)
+    list_in(&root, &root)
 }
 
-fn list_in(root: &Path) -> Result<Vec<Checkpoint>, String> {
+/// The shared refs can be read from another checkout of the same repository.
+pub(crate) fn list_in(repo: &Path, root: &Path) -> Result<Vec<Checkpoint>, String> {
     let prefix = scope_prefix(root);
-    let text = Git::at(root).run([
+    let text = Git::at(repo).run([
         "for-each-ref",
         "--sort=refname",
         "--format=%(refname)%09%(objectname)%09%(committerdate:unix)%09%(contents:subject)",
@@ -141,16 +142,12 @@ pub(crate) fn resolve(dir: &Path, id: &str) -> Result<Checkpoint, String> {
 /// Write the working tree (tracked changes and untracked files; nothing
 /// ignored) as a tree object, without touching the user's index.
 fn snapshot_tree(root: &Path, deadline: Option<Instant>) -> Result<String, String> {
-    let scratch = ScratchIndex::copy_of(root, "checkpoint")?;
-    let git = || {
-        Git::at(root)
-            .env("GIT_INDEX_FILE", scratch.path())
-            .deadline(deadline)
-    };
-    git()
-        .run(["add", "--all", "--", "."])
+    let git = Git::at(root).deadline(deadline);
+    let scratch = ScratchIndex::copy_of(&git, "checkpoint")?;
+    let git = git.env("GIT_INDEX_FILE", scratch.path());
+    git.run(["add", "--all", "--", "."])
         .map_err(|error| format!("could not snapshot the working tree: {error}"))?;
-    git().run(["write-tree"])
+    git.run(["write-tree"])
 }
 
 fn tree_of(root: &Path, commit: &str) -> Option<String> {
@@ -181,7 +178,7 @@ pub(crate) fn create_within(
     let root = toplevel(dir)?;
     let label = clean_label(label);
     let tree = snapshot_tree(&root, limit.map(|limit| Instant::now() + limit))?;
-    let existing = list_in(&root)?;
+    let existing = list_in(&root, &root)?;
     if let Some(latest) = existing.last() {
         if tree_of(&root, &latest.commit).as_deref() == Some(tree.as_str()) {
             return Ok(CheckpointCreated {
@@ -260,57 +257,12 @@ pub(crate) fn restore(dir: &Path, id: &str) -> Result<CheckpointRestored, String
     let root = toplevel(dir)?;
     let target = resolve(&root, id)?;
     let undo = create(&root, &format!("before restoring checkpoint {}", target.id))?.checkpoint;
-
-    // Files that exist now and did not at the checkpoint: restoring content
-    // alone would leave them behind.
-    let created_since = Git::at(&root).run([
-        "diff",
-        "--name-only",
-        "-z",
-        "--no-renames",
-        "--diff-filter=A",
-        &target.commit,
-        &undo.commit,
-    ])?;
-    let mut removed = Vec::new();
-    for relative in created_since.split('\0').filter(|path| !path.is_empty()) {
-        // git only reports paths inside the tree; refuse anything else
-        // rather than trust that.
-        let inside = Path::new(relative)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)));
-        if !inside {
-            continue;
-        }
-        let path = root.join(relative);
-        if fs::remove_file(&path).is_ok() {
-            removed.push(relative.to_string());
-            // Drop directories the removal emptied, up to the root.
-            let mut parent = path.parent();
-            while let Some(dir) = parent {
-                if dir == root || fs::remove_dir(dir).is_err() {
-                    break;
-                }
-                parent = dir.parent();
-            }
-        }
-    }
-
-    // Worktree only: the user's index keeps whatever they had staged.
-    let has_files = !Git::at(&root)
-        .run(["ls-tree", "--name-only", &target.commit])?
-        .is_empty();
-    if has_files {
-        Git::at(&root)
-            .run([
-                "restore",
-                &format!("--source={}", target.commit),
-                "--worktree",
-                "--",
-                ".",
-            ])
-            .map_err(|error| format!("could not restore checkpoint {}: {error}", target.id))?;
-    }
+    let removed = restore_files(&root, &target.commit, &undo.commit).map_err(|error| {
+        format!(
+            "could not restore checkpoint {}: {error}. Undo checkpoint: {}",
+            target.id, undo.id
+        )
+    })?;
     Ok(CheckpointRestored {
         root: root.to_string_lossy().to_string(),
         restored: target,
@@ -319,12 +271,85 @@ pub(crate) fn restore(dir: &Path, id: &str) -> Result<CheckpointRestored, String
     })
 }
 
+fn restore_files(root: &Path, target: &str, undo: &str) -> Result<Vec<String>, String> {
+    // Finish all read-only checks before deleting a single file. An empty
+    // tree is the only tree with zero bytes. Querying its size is bounded
+    // even when listing its top-level entries would exceed the output cap.
+    let git = Git::at(root);
+    let has_files = git
+        .run(["cat-file", "-s", &format!("{target}^{{tree}}")])?
+        .parse::<u64>()
+        .map_err(|_| "invalid checkpoint tree size")?
+        != 0;
+    // Files that exist now and did not at the checkpoint: restoring content
+    // alone would leave them behind.
+    let created_since = git.run([
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--diff-filter=A",
+        target,
+        undo,
+    ])?;
+    let created = created_since.split('\0').filter(|path| !path.is_empty());
+    if created.clone().any(|relative| {
+        !Path::new(relative)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    }) {
+        return Err("checkpoint diff contains a path outside the working tree".into());
+    }
+    let mut removed = Vec::new();
+    for relative in created {
+        let path = root.join(relative);
+        fs::remove_file(&path).map_err(|e| format!("could not remove {relative}: {e}"))?;
+        removed.push(relative.to_string());
+        // Drop directories the removal emptied, up to the root.
+        let mut parent = path.parent();
+        while let Some(dir) = parent {
+            if dir == root || fs::remove_dir(dir).is_err() {
+                break;
+            }
+            parent = dir.parent();
+        }
+    }
+
+    // Worktree only: the user's index keeps whatever they had staged.
+    if has_files {
+        git.run([
+            "restore",
+            &format!("--source={target}"),
+            "--worktree",
+            "--",
+            ".",
+        ])?;
+    }
+    Ok(removed)
+}
+
 /// Delete every checkpoint of the working tree `dir` is in; returns how many.
 pub(crate) fn clear(dir: &Path) -> Result<usize, String> {
     let root = toplevel(dir)?;
-    let checkpoints = list_in(&root)?;
-    for checkpoint in &checkpoints {
-        Git::at(&root).run(["update-ref", "-d", &ref_name(&root, checkpoint.id)])?;
+    let checkpoints = list_in(&root, &root)?;
+    clear_refs(&root, &root, &checkpoints)
+}
+
+/// Delete only the refs observed before removal, checking their old object
+/// IDs so a new checkpoint at the same path cannot be deleted by accident.
+pub(crate) fn clear_refs(
+    repo: &Path,
+    root: &Path,
+    checkpoints: &[Checkpoint],
+) -> Result<usize, String> {
+    let git = Git::at(repo);
+    for checkpoint in checkpoints {
+        git.run([
+            "update-ref",
+            "-d",
+            &ref_name(root, checkpoint.id),
+            &checkpoint.commit,
+        ])?;
     }
     Ok(checkpoints.len())
 }

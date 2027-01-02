@@ -132,8 +132,8 @@ afterward. It removes only certificates imported by that build.
 
 The macOS job applies `umask 077` before creating any keychain or
 certificate files. The Windows Trusted Signing job downloads
-[Microsoft.Trusted.Signing.Client 1.0.95](https://www.nuget.org/packages/Microsoft.Trusted.Signing.Client/1.0.95).
-The owner has unlisted this version. The workflow verifies the package
+[Microsoft.ArtifactSigning.Client 1.0.151](https://www.nuget.org/packages/Microsoft.ArtifactSigning.Client/1.0.151).
+The signing DLL requires .NET 10. The workflow installs it and verifies the package
 and x64 DLL against the SHA-256 values in
 [`prepare-trusted-signing.py`](../scripts/prepare-trusted-signing.py)
 before unpacking the x64 files in a fresh directory. For a signing client

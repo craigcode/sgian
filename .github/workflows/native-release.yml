@@ -150,6 +150,12 @@ jobs:
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
         run: |
           [IO.File]::WriteAllBytes("$env:RUNNER_TEMP/native-signing.pfx", [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+      # The x64 signing plug-in targets Microsoft.NETCore.App 10.
+      - name: Install the Artifact Signing runtime
+        if: steps.signing.outputs.mode == 'trusted'
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '10.0.x'
       - name: Log in to Azure for Trusted Signing
         if: steps.signing.outputs.mode == 'trusted'
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
@@ -163,7 +169,7 @@ jobs:
         run: |
           $package = New-TemporaryFile
           $directory = Join-Path $env:RUNNER_TEMP "sgian-trusted-$([guid]::NewGuid())"
-          Invoke-WebRequest -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.trusted.signing.client/1.0.95/microsoft.trusted.signing.client.1.0.95.nupkg' -OutFile $package.FullName
+          Invoke-WebRequest -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/1.0.151/microsoft.artifactsigning.client.1.0.151.nupkg' -OutFile $package.FullName
           $dlib = python scripts/prepare-trusted-signing.py $package.FullName $directory
           if ($LASTEXITCODE -ne 0 -or -not $dlib) { throw "Trusted Signing package verification failed" }
           "SGIAN_TRUSTED_SIGNING_DLIB=$dlib" >> $env:GITHUB_ENV

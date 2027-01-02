@@ -78,6 +78,7 @@ public static class EndpointDiscovery
         RunDiscoveryAsync(
             ["ctl", "--machine", machine.Name, "--json", "ipc-endpoint"],
             destination: machine.DestinationId,
+            discoverySeconds: machine.Transport == "ssm" ? 120 : 30,
             clientToken: clientToken,
             backendPath: backendPath,
             requireTokenPath: false,
@@ -91,7 +92,8 @@ public static class EndpointDiscovery
         bool requireTokenPath,
         CancellationToken cancellationToken,
         Action<string>? onProgress,
-        string? destination = null)
+        string? destination = null,
+        int discoverySeconds = 30)
     {
         var executable = LocateBackend(backendPath);
         onProgress?.Invoke($"Starting endpoint discovery with {executable}");
@@ -119,7 +121,9 @@ public static class EndpointDiscovery
         using var process = Process.Start(start)
             ?? throw new DaemonProtocolException("Could not start the Sgian backend.");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        // SSM discovery and forwarding are separate sessions. Leave time
+        // for the backend to close either one before timing out its launcher.
+        timeout.CancelAfter(TimeSpan.FromSeconds(discoverySeconds));
         string output;
         var terminatedAfterResponse = false;
         try
@@ -159,7 +163,7 @@ public static class EndpointDiscovery
                 process.Kill();
             }
             cancellationToken.ThrowIfCancellationRequested();
-            throw new DaemonProtocolException("Sgian backend discovery timed out after 30 seconds.");
+            throw new DaemonProtocolException($"Sgian backend discovery timed out after {discoverySeconds} seconds.");
         }
         catch
         {
@@ -181,6 +185,11 @@ public static class EndpointDiscovery
                 (requireTokenPath && endpoint.TokenPath.Length == 0))
             {
                 throw new DaemonProtocolException("The Sgian backend returned incomplete endpoint metadata.");
+            }
+            if (destination is not null && OperatingSystem.IsWindows() &&
+                (endpoint.Transport != "tcp_loopback" || endpoint.TunnelProcess is null))
+            {
+                throw new DaemonProtocolException("Saved-machine discovery requires a verified tunnel process. Update the Sgian backend.");
             }
             onProgress?.Invoke($"Discovered {endpoint.Transport} endpoint");
             return endpoint;

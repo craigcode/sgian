@@ -63,12 +63,16 @@ function createHarness({
   projects = {},
   outputWarnings = {},
   agentUsage = {},
+  agentEvents = {},
+  historyBefore = {},
+  historyPage,
   writeError = null,
 } = {}) {
   const listeners = new Map();
   const unlisten = vi.fn();
   let paneNumber = 1;
-  const invoke = vi.fn(async (command) => {
+  const invoke = vi.fn(async (command, args) => {
+    if (command === "agent_history") return historyPage(args);
     if (command === "bootstrap_workspace") {
       return {
         panes,
@@ -81,7 +85,8 @@ function createHarness({
           panes.filter((pane) => pane.kind !== "agent").map((pane) => [pane.id, "ready\r\n"]),
         ),
         agent_states: {},
-        agent_events: {},
+        agent_events: agentEvents,
+        agent_history_before: historyBefore,
         leases,
         projects,
         output_warnings: outputWarnings,
@@ -489,6 +494,68 @@ describe("React application instances", () => {
     );
     await controller.restartPane("pane-shell");
     expect(controller.state.bootStatus).toBe("terminal engine unavailable");
+  });
+});
+
+describe("earlier agent messages", () => {
+  const panes = [{ id: "a", title: "assistant", kind: "agent" }];
+
+  it("pages separately from live state and never restores historical actions", async () => {
+    const user = userEvent.setup();
+    const historyPage = vi.fn()
+      .mockResolvedValueOnce({ events: [{ kind: "user_message", text: "prior", seq: 3 }], has_more: true })
+      .mockResolvedValueOnce({ events: [
+        { kind: "user_message", text: "earliest", seq: 1 },
+        { kind: "permission_request", request_id: "old", tool_name: "old tool", seq: 2 },
+      ], has_more: false });
+    const { controller } = createHarness({ panes, historyBefore: { a: 4 }, historyPage,
+      agentEvents: { a: [{ kind: "user_message", text: "newest", seq: 4 }] } });
+    const view = render(<App controller={controller} />);
+    const earlier = await view.findByRole("button", { name: "Earlier messages" });
+    await user.click(earlier);
+    await view.findByText("prior");
+    expect(historyPage).toHaveBeenCalledWith({ paneId: "a", beforeSeq: 4 });
+    await user.click(earlier);
+    await view.findByText("earliest");
+    expect(historyPage).toHaveBeenLastCalledWith({ paneId: "a", beforeSeq: 3 });
+    const back = view.getByRole("button", { name: "Back to chat" });
+    expect(document.activeElement).toBe(back);
+    expect(view.container.querySelector(".chat-permission")).toBeNull();
+    expect(controller.state.chats.get("a").lastSeq).toBe(4);
+    expect(controller.state.chats.get("a").pendingPermission).toBeNull();
+    await user.click(back);
+    await view.findByText("newest");
+    expect(view.queryByText("prior")).toBeNull();
+  });
+
+  it("requests an omitted replay without a zero cursor and allows retry", async () => {
+    const historyPage = vi.fn().mockRejectedValueOnce(new Error("private detail"))
+      .mockResolvedValueOnce({ events: [{ kind: "user_message", text: "history", seq: 1 }], has_more: false });
+    const { controller } = createHarness({ panes, historyBefore: { a: 0 }, historyPage, access: "read_only" });
+    const view = render(<App controller={controller} />);
+    const earlier = await view.findByRole("button", { name: "Earlier messages" });
+    const user = userEvent.setup();
+    await user.click(earlier);
+    await view.findByText(/Couldn’t load history/);
+    expect(view.queryByText(/private detail/)).toBeNull();
+    await user.click(earlier);
+    expect(historyPage).toHaveBeenLastCalledWith({ paneId: "a" });
+    await view.findByText("history");
+    expect(view.queryByRole("textbox")).toBeNull();
+  });
+
+  it("drops a late history response when switching to another workspace with the same pane ID", async () => {
+    let finish;
+    const historyPage = () => new Promise(resolve => { finish = resolve; });
+    const { controller } = createHarness({ panes, historyBefore: { a: 4 }, historyPage });
+    const view = render(<App controller={controller} />);
+    await view.findByRole("button", { name: "Earlier messages" });
+    const loading = controller.loadEarlierMessages("a");
+    const replacement = { messages: [], history: { before: 7 } };
+    controller.state.chats.set("a", replacement);
+    finish({ events: [{ kind: "user_message", text: "old workspace", seq: 1 }], has_more: false });
+    await loading;
+    expect(replacement.history).toEqual({ before: 7 });
   });
 });
 

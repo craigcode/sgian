@@ -23,7 +23,13 @@ const SECRET_PATTERNS: &[(&str, &str)] = &[
     ("Slack token", r"\bxox[abeprs]-[A-Za-z0-9-]{10,}"),
     ("Google API key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
     ("Stripe key", r"\b[sr]k_live_[A-Za-z0-9]{16,}\b"),
-    ("Sgian client token", r"\bsgc_[0-9a-f]{64}\b"),
+    ("Sgian client token", r"sgc_[0-9a-f]{64}"),
+    // The browser consumes the fragment, but the original link may still
+    // be in a pane. Also cover older query links and copied HTTP headers.
+    (
+        "Sgian served key",
+        r"(?i)(?:[?#&]key=|x-sgian-key:[ \t]*|sgian_serve=)[0-9a-f]{48}",
+    ),
     (
         "JSON web token",
         r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
@@ -38,6 +44,20 @@ fn secret_regexes() -> &'static [(&'static str, regex::Regex)] {
             .iter()
             .filter_map(|(name, pattern)| regex::Regex::new(pattern).ok().map(|re| (*name, re)))
             .collect()
+    })
+}
+
+/// The row containing the link prefix can scroll out of view while the
+/// complete bearer remains. Check only line starts and only after joining
+/// wrapped rows, so a longer digest split at column 48 stays intact.
+fn clipped_serve_keys(text: &str) -> impl Iterator<Item = (usize, usize, &'static str)> + '_ {
+    static KEY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pattern = KEY.get_or_init(|| {
+        regex::Regex::new(r"(?m)^[ \t]*([[:xdigit:]]{48})\b").expect("clipped serve key")
+    });
+    pattern.captures_iter(text).map(|captures| {
+        let key = captures.get(1).unwrap();
+        (key.start(), key.end(), "Sgian served key")
     })
 }
 
@@ -81,9 +101,6 @@ fn secret_spans(text: &str) -> Vec<(usize, usize, &'static str)> {
 /// that hides a word too many, where the other guess would show part of a
 /// key.
 fn wrapped_secret_spans(text: &str, width: usize) -> Vec<(usize, usize, &'static str)> {
-    if width == 0 {
-        return Vec::new();
-    }
     // `joined` is `text` without the line breaks that follow a full row;
     // `origin[i]` is where byte `i` of `joined` sits in `text`.
     let mut joined = String::with_capacity(text.len());
@@ -99,7 +116,17 @@ fn wrapped_secret_spans(text: &str, width: usize) -> Vec<(usize, usize, &'static
         }
         offset += row.len();
         if offset < text.len() {
-            if row.chars().count() == width {
+            // Match vt100's per-character cell widths, including combining
+            // marks (0) and wide characters (2), not the scalar count.
+            let cells: usize = row
+                .chars()
+                .map(|c| {
+                    unicode_width::UnicodeWidthChar::width(c)
+                        .unwrap_or(1)
+                        .min(2)
+                })
+                .sum();
+            if cells == width {
                 joins.push(joined.len());
             } else {
                 origin.push(offset);
@@ -111,6 +138,7 @@ fn wrapped_secret_spans(text: &str, width: usize) -> Vec<(usize, usize, &'static
     secret_spans(&joined)
         .into_iter()
         .filter(|(start, end, _)| joins.iter().any(|join| start < join && join < end))
+        .chain(clipped_serve_keys(&joined))
         .filter_map(|(start, end, name)| {
             Some((*origin.get(start)?, *origin.get(end - 1)? + 1, name))
         })
@@ -124,8 +152,10 @@ fn wrapped_secret_spans(text: &str, width: usize) -> Vec<(usize, usize, &'static
 /// two; `None` for text whose lines are whole.
 pub(crate) fn redact_secrets(text: &str, screen_width: Option<usize>) -> (String, usize) {
     let mut spans = secret_spans(text);
-    if let Some(width) = screen_width {
+    if let Some(width) = screen_width.filter(|width| *width > 0) {
         spans.extend(wrapped_secret_spans(text, width));
+    } else {
+        spans.extend(clipped_serve_keys(text));
     }
     if spans.is_empty() {
         return (text.to_string(), 0);

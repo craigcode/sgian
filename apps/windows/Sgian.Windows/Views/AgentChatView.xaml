@@ -12,8 +12,12 @@
         </Grid.RowDefinitions>
 
         <StackPanel Spacing="4">
+            <StackPanel x:Name="HistoryBar" Orientation="Horizontal" Spacing="6" Visibility="Collapsed">
+                <Button x:Name="EarlierButton" Content="Earlier messages" Click="Earlier_Click" />
+                <Button x:Name="LiveButton" Content="Back to live" Click="Live_Click" Visibility="Collapsed" />
+            </StackPanel>
             <TextBlock x:Name="SessionStatus" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="12"
-                       AutomationProperties.LiveSetting="Polite" />
+                       AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap" />
             <TextBlock x:Name="PermissionModeNotice" Visibility="Collapsed" TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCautionBrush}" FontSize="12" />
         </StackPanel>
 
@@ -60,7 +64,7 @@
             <StackPanel x:Name="QueuePanel" Spacing="4" AutomationProperties.Name="Queued prompts" />
         </ScrollViewer>
 
-        <Grid Grid.Row="4" ColumnSpacing="8">
+        <Grid x:Name="ComposerBar" Grid.Row="4" ColumnSpacing="8">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />

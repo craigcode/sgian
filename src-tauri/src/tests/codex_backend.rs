@@ -28,6 +28,17 @@ if [ "$1" = "exec" ]; then
   printf '%s\n' '{"type":"thread.started","thread_id":"exec-thread-1"}'
   printf '{"type":"item.completed","item":{"id":"msg_1","type":"agent_message","text":"exec echo: %s"}}\n' "$prompt"
   printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+  case "$prompt" in *INHERITED_STDERR*|*INHERITED_BOTH*)
+    # A bounded background helper which outlives the primary process.
+    (
+      if [ "$prompt" = INHERITED_STDERR ]; then exec >/dev/null; fi
+      tries=0
+      while [ ! -e "$LOG.finish" ] && [ "$tries" -lt 60 ]; do sleep 0.1; tries=$((tries + 1)); done
+      printf 'helper-exit\n' >> "$LOG"
+    ) </dev/null &
+    printf 'parent-exit\n' >> "$LOG"
+    ;;
+  esac
   case "$prompt" in *DELAY_EXIT*)
     printf 'exec-reported\n' >> "$LOG"
     printf 'fixture-only-provider-text\n' >&2
@@ -945,6 +956,35 @@ fn the_prompt_queue_is_bounded_and_goes_with_the_pane() {
         })
         .expect("restart");
     assert!(queued(&client, &pane.id).is_empty());
+    daemon.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_queued_turn_does_not_wait_for_a_helpers_inherited_stderr() {
+    check_inherited_pipes("INHERITED_STDERR");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_queued_turn_does_not_wait_for_a_helper_inheriting_both_pipes() {
+    check_inherited_pipes("INHERITED_BOTH");
+}
+
+#[cfg(unix)]
+fn check_inherited_pipes(prompt: &str) {
+    let fake = FakeCodex::install("broken");
+    let (daemon, _cwd) = fake.daemon();
+    let client = daemon.client();
+    let pane = codex_pane(&client);
+    send(&client, &pane.id, prompt);
+    wait_for(|| fake.log().contains("parent-exit"));
+    send_reply(&client, &pane.id, "next").unwrap();
+    wait_for(|| fake.log().contains("exec-prompt next"));
+    assert!(!fake.log().contains("helper-exit"));
+    fs::write(format!("{}.finish", fake.log.display()), "").unwrap();
+    wait_for(|| fake.log().contains("helper-exit"));
+    wait_for_events(&client, &pane.id, "turn_complete", 2);
     daemon.shutdown();
 }
 

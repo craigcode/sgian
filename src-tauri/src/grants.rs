@@ -253,7 +253,17 @@ struct GrantStoreInner {
     terminals: HashMap<String, Arc<GrantTerminal>>,
 }
 
+struct GrantReceipt {
+    pane_id: String,
+    kind: &'static str,
+    payload: Value,
+    bytes: usize,
+}
+
 pub(crate) struct GrantStore {
+    // Keep failed receipts separate from the terminal lock. A stalled disk
+    // must not prevent PTY exit notification or grant cleanup.
+    pending_receipts: Mutex<VecDeque<GrantReceipt>>,
     // Serialize exec/release ownership transfers without holding inner
     // while waiting for a child to report its exit through notify_pane_exit.
     lifecycle: Mutex<()>,
@@ -303,6 +313,7 @@ impl GrantStore {
         let replay_path = data_dir.join(GRANT_REPLAY_FILE);
         Self {
             lifecycle: Mutex::new(()),
+            pending_receipts: Mutex::new(VecDeque::new()),
             inner: Mutex::new(GrantStoreInner {
                 served_repos,
                 cached_keys,
@@ -763,12 +774,86 @@ struct VerifiedGrant {
 }
 
 impl DaemonServer {
+    fn commit_grant_receipt(
+        &self,
+        pane_id: &str,
+        kind: &str,
+        payload: &Value,
+    ) -> Result<(), String> {
+        // Roll back a partial append or failed sync before attempting a retry.
+        self.ledger
+            .lock()
+            .map_err(|_| "ledger lock poisoned")?
+            .commit_lease(pane_id, vec![(kind, payload.clone())], || Ok(()))
+    }
+
+    /// Never retry the command. Bound both the number of failed writes and
+    /// the size of their payloads while storage is unavailable.
+    fn grant_receipt(
+        &self,
+        pane_id: &str,
+        kind: &'static str,
+        payload: Value,
+    ) -> Result<(), String> {
+        if self.commit_grant_receipt(pane_id, kind, &payload).is_ok() {
+            return Ok(());
+        }
+        let bytes = encoded_size(&payload)?;
+        let mut pending = self
+            .grants
+            .pending_receipts
+            .lock()
+            .map_err(|_| "grant receipt lock poisoned")?;
+        let queued = pending.len() < 128
+            && pending
+                .iter()
+                .map(|r| r.bytes)
+                .sum::<usize>()
+                .saturating_add(bytes)
+                <= MAX_FRAME_BYTES as usize;
+        tracing::warn!(
+            event = "grant_receipt_failed",
+            kind,
+            queued,
+            "grant receipt persistence failed"
+        );
+        if queued {
+            pending.push_back(GrantReceipt {
+                pane_id: pane_id.to_string(),
+                kind,
+                payload,
+                bytes,
+            });
+            Err(format!(
+                "{kind} receipt pending, will retry while daemon runs"
+            ))
+        } else {
+            Err(format!("{kind} receipt not saved, retry queue full"))
+        }
+    }
+
+    pub(crate) fn retry_grant_receipts(&self) {
+        if let Ok(mut pending) = self.grants.pending_receipts.lock() {
+            pending.retain(|receipt| {
+                self.commit_grant_receipt(&receipt.pane_id, receipt.kind, &receipt.payload)
+                    .is_err()
+            });
+            if !pending.is_empty() {
+                tracing::warn!(
+                    event = "grant_receipt_pending",
+                    count = pending.len(),
+                    "unsaved grant receipts remain"
+                );
+            }
+        }
+    }
+
     fn ledger_grant_refused(
         &self,
         requested_pane: Option<&str>,
         grant_id: Option<&str>,
-        reason: &str,
-    ) {
+        reason: String,
+    ) -> String {
         let target_key = requested_pane
             .filter(|pane_id| {
                 self.lock_registry()
@@ -777,14 +862,17 @@ impl DaemonServer {
             })
             .unwrap_or(GRANT_LEDGER_FALLBACK_KEY);
         let clip_reason: String = reason.chars().take(512).collect();
-        let _ = self.ledger_record(
+        match self.grant_receipt(
             target_key,
             "grant.refused",
             json!({
                 "grant": grant_id,
                 "reason": clip_reason,
             }),
-        );
+        ) {
+            Ok(()) => reason,
+            Err(warning) => format!("{reason} ({warning})"),
+        }
     }
 
     fn verify_grant_capability(
@@ -901,18 +989,16 @@ impl DaemonServer {
         let verified = match self.verify_grant_capability(&grant_raw, signature) {
             Ok(v) => v,
             Err(error) => {
-                self.ledger_grant_refused(requested_pane, grant_preview.as_deref(), &error);
-                return Err(error);
+                return Err(self.ledger_grant_refused(
+                    requested_pane,
+                    grant_preview.as_deref(),
+                    error,
+                ));
             }
         };
         let grant_id = verified.parsed.grant.clone();
-        match self.execute_verified_grant(verified, requested_pane) {
-            Ok(result) => Ok(result),
-            Err(error) => {
-                self.ledger_grant_refused(requested_pane, Some(&grant_id), &error);
-                Err(error)
-            }
-        }
+        self.execute_verified_grant(verified, requested_pane)
+            .map_err(|error| self.ledger_grant_refused(requested_pane, Some(&grant_id), error))
     }
 
     fn execute_verified_grant(
@@ -973,143 +1059,113 @@ impl DaemonServer {
             .grants
             .reserve_grant_id(&parsed.grant, parsed.expires_ms, now)?;
 
-        // Prepare target pane + read-only-to-humans lease (`kranz:<run>`).
-        let mut reused_generation = None;
-        let (created_pane, previous_active, pane_id, scrollback_start_offset, newly_leased) =
+        let (created_pane, previous_active, pane_id, scrollback_start_offset) =
             if let Some(target_id) = requested_pane {
-                let kind = self
-                    .lock_registry()?
-                    .pane_kind(target_id)
-                    .ok_or_else(|| format!("pane not found: {target_id}"))?;
-                if kind != PaneKind::Shell {
-                    return Err(format!("grant target pane {target_id} is not a shell pane"));
-                }
-                let newly_leased = {
-                    let mut leases = self.lock_leases()?;
-                    match leases.get(target_id) {
-                        Some(held) if held.holder == holder => {
-                            if self.grants.other_handle_owns(
-                                target_id,
-                                &terminal_id,
-                                held.generation,
-                            )? {
-                                reused_generation = Some(held.generation);
-                            }
-                            None
-                        }
-                        Some(held) => {
-                            return Err(format!(
-                                "grant target pane {target_id} keyboard is held by {}",
-                                held.holder
-                            ));
-                        }
-                        None => {
-                            let gen = self.next_lease_generation.fetch_add(1, Ordering::SeqCst);
-                            leases.insert(target_id.to_string(), HeldLease::new(&holder, now, gen));
-                            Some(gen)
-                        }
-                    }
-                };
                 let start_offset = fs::metadata(scrollback_path(&self.scrollback_dir, target_id))
                     .map(|m| m.len())
                     .unwrap_or(0);
-                (
-                    None,
-                    None,
-                    target_id.to_string(),
-                    start_offset,
-                    newly_leased,
-                )
+                (None, None, target_id.to_owned(), start_offset)
             } else {
-                let (pane, prev_active) = {
-                    let mut registry = self.lock_registry()?;
-                    if registry.panes.len() >= MAX_PANES {
-                        return Err(format!(
-                            "pane limit reached ({MAX_PANES}); close a pane before creating another"
-                        ));
-                    }
-                    let prev_active = registry.active_pane_id.clone();
-                    let pane = registry.create_pane(Some(format!("grant:{}", parsed.grant)));
-                    (pane, prev_active)
-                };
-                let gen = self.next_lease_generation.fetch_add(1, Ordering::SeqCst);
-                self.lock_leases()?
-                    .insert(pane.id.clone(), HeldLease::new(&holder, now, gen));
-                let pane_id = pane.id.clone();
-                (Some(pane), prev_active, pane_id, 0, Some(gen))
+                let mut registry = self.lock_registry()?;
+                if registry.panes.len() >= MAX_PANES {
+                    return Err(format!(
+                        "pane limit reached ({MAX_PANES}); close a pane before creating another"
+                    ));
+                }
+                let previous = registry.active_pane_id.clone();
+                let pane = registry.create_pane(Some(format!("grant:{}", parsed.grant)));
+                let id = pane.id.clone();
+                (Some(pane), previous, id, 0)
             };
 
-        let rollback_pane_and_lease = |server: &DaemonServer| {
-            if let Some(generation) = newly_leased {
-                if let Ok(mut leases) = server.lock_leases() {
-                    if leases
-                        .get(&pane_id)
-                        .is_some_and(|held| held.generation == generation && held.holder == holder)
-                    {
-                        leases.remove(&pane_id);
-                    }
+        let mut newly_leased = None;
+        let launch = (|| -> Result<_, String> {
+            let size = {
+                let mut terminals = self.lock_terminals()?;
+                if terminals.is_live_or_spawning(&pane_id) {
+                    return Err(format!(
+                        "grant target pane {pane_id} already has a live process"
+                    ));
                 }
-            }
-            if created_pane.is_some() {
-                server.rollback_created_pane(&pane_id, previous_active.clone());
-            }
-        };
-
-        let size = {
-            let mut terminals = match self.lock_terminals() {
-                Ok(t) => t,
-                Err(error) => {
-                    rollback_pane_and_lease(self);
-                    return Err(error);
-                }
+                terminals.spawning.insert(pane_id.clone());
+                terminals
+                    .sizes
+                    .get(&pane_id)
+                    .copied()
+                    .unwrap_or_else(default_pty_size)
             };
-            if terminals.is_live_or_spawning(&pane_id) {
-                drop(terminals);
-                rollback_pane_and_lease(self);
-                return Err(format!(
-                    "grant target pane {pane_id} already has a live process"
+            let in_flight = SpawnInFlight {
+                server: self,
+                pane_id: pane_id.clone(),
+            };
+
+            // Fail closed before starting any process. Persist lease ownership
+            // and launch authorization together. The final receipt is separate
+            // because an authorized command can still fail to spawn.
+            let mut pending = self.prepare_workspace()?;
+            let mut records = Vec::new();
+            let existing = pending.leases.get(&pane_id);
+            let (lease, owned, fresh) = if let Some(held) = existing {
+                if held.holder != holder {
+                    return Err(format!(
+                        "grant target pane {pane_id} keyboard is held by {}",
+                        held.holder
+                    ));
+                }
+                let owned =
+                    self.grants
+                        .other_handle_owns(&pane_id, &terminal_id, held.generation)?;
+                (held.clone(), owned.then_some(held.generation), None)
+            } else {
+                let generation = pending.next_lease_generation()?;
+                records.push((
+                    "lease.taken",
+                    json!({
+                        "holder": holder,
+                        "force": false,
+                        "generation": generation,
+                        "grant": parsed.grant,
+                    }),
                 ));
+                (
+                    HeldLease::new(&holder, now, generation),
+                    Some(generation),
+                    Some(generation),
+                )
+            };
+            records.push((
+                "grant.authorized",
+                json!({
+                    "grant": parsed.grant,
+                    "terminal_id": terminal_id,
+                    "mission": parsed.mission,
+                    "run": parsed.run,
+                }),
+            ));
+            self.commit_lease(&mut pending, &pane_id, Some(lease), records)?;
+            newly_leased = fresh;
+            let control = self.pin_lease(&pane_id, &pending.leases)?;
+            drop(pending);
+            if parsed.expires_ms <= now_millis() {
+                return Err("grant has expired before spawn".into());
             }
-            terminals.spawning.insert(pane_id.clone());
-            terminals
-                .sizes
-                .get(&pane_id)
-                .copied()
-                .unwrap_or_else(default_pty_size)
-        };
-
-        let _in_flight = SpawnInFlight {
-            server: self,
-            pane_id: pane_id.clone(),
-        };
-
-        let prepared = match execute_grant_spawn(
-            size,
-            &resolved_program,
-            &parsed.argv,
-            &cwd_canon,
-            &allowed_env,
-        ) {
-            Ok(p) => p,
-            Err(error) => {
-                rollback_pane_and_lease(self);
-                return Err(error);
-            }
-        };
-
-        let grant_terminal = {
+            let prepared = execute_grant_spawn(
+                size,
+                &resolved_program,
+                &parsed.argv,
+                &cwd_canon,
+                &allowed_env,
+            )?;
             let mut terminals = match self.lock_terminals() {
                 Ok(t) => t,
                 Err(error) => {
                     kill_and_reap_child(prepared.child);
-                    rollback_pane_and_lease(self);
                     return Err(error);
                 }
             };
             if self.router.is_closed(&pane_id) || self.should_shutdown() {
                 drop(terminals);
                 kill_and_reap_child(prepared.child);
-                rollback_pane_and_lease(self);
                 return Err("grant spawn aborted: pane closed or daemon shutting down".to_string());
             }
             let pty_generation = terminals.commit_spawn(&pane_id, size, prepared);
@@ -1118,9 +1174,7 @@ impl DaemonServer {
                 pane_id: pane_id.clone(),
                 grant_id: parsed.grant.clone(),
                 generation: pty_generation,
-                owned_lease: newly_leased
-                    .or(reused_generation)
-                    .map(|generation| (holder.clone(), generation)),
+                owned_lease: owned.map(|generation| (holder.clone(), generation)),
                 scrollback_start_offset,
                 exit_state: Mutex::new(GrantExitState::default()),
                 exit_cvar: Condvar::new(),
@@ -1132,23 +1186,37 @@ impl DaemonServer {
             if already_ended {
                 term.mark_exited(exit_code, exit_signal);
             }
-            term
+            Ok((in_flight, control))
+        })();
+        let (_in_flight, _control) = match launch {
+            Ok(guards) => guards,
+            Err(mut error) => {
+                if let Some(generation) = newly_leased {
+                    if let Err(failure) = self.handle_release_lease(
+                        &pane_id,
+                        &holder,
+                        "grant launch failed",
+                        Some(generation),
+                        None,
+                    ) {
+                        return Err(format!("{error} (failed to release {pane_id}: {failure})"));
+                    }
+                }
+                if created_pane.is_some() {
+                    self.rollback_created_pane(&pane_id, previous_active);
+                    if self.persist().is_err() {
+                        self.mark_dirty();
+                        error.push_str(" (pane rollback persistence pending)");
+                    }
+                }
+                return Err(error);
+            }
         };
-        let _ = grant_terminal;
 
-        if let Some(lease_gen) = newly_leased {
-            let _ = self.ledger_record(
-                &pane_id,
-                "lease.taken",
-                json!({
-                    "holder": holder,
-                    "force": false,
-                    "generation": lease_gen,
-                    "grant": parsed.grant,
-                }),
-            );
-        }
-        let _ = self.ledger_record(
+        // From here on the command has started. Never turn a persistence
+        // failure into a refusal or withhold the live terminal handle.
+        let mut warnings = Vec::new();
+        if let Err(warning) = self.grant_receipt(
             &pane_id,
             "grant.exec",
             json!({
@@ -1159,8 +1227,17 @@ impl DaemonServer {
                 "argv": parsed.argv,
                 "cwd": cwd_canon.to_string_lossy(),
             }),
-        );
-        let _ = self.persist();
+        ) {
+            warnings.push(warning);
+        }
+        if self.persist().is_err() {
+            self.mark_dirty();
+            warnings.push("workspace save pending, will retry".to_string());
+            tracing::warn!(
+                event = "grant_workspace_pending",
+                "grant started, workspace save pending"
+            );
+        }
 
         if let Some(pane) = created_pane {
             if self
@@ -1183,10 +1260,14 @@ impl DaemonServer {
             });
         }
 
-        Ok(json!({
+        let mut response = json!({
             "terminal_id": terminal_id,
             "pane_id": pane_id,
-        }))
+        });
+        if !warnings.is_empty() {
+            response["persistence_warning"] = json!(warnings.join(". "));
+        }
+        Ok(response)
     }
 
     pub(crate) fn handle_grant_output(&self, terminal_id: &str) -> Result<Value, String> {

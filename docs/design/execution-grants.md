@@ -72,7 +72,7 @@ Daemon requests, additive:
 
 | Request | Effect |
 |---|---|
-| `grant_exec { grant, signature, pane? }` | verify, spawn in a fresh pane (or the given one) as a PTY child, return `{ terminal_id, pane_id }` |
+| `grant_exec { grant, signature, pane? }` | verify, spawn in a fresh pane (or the given one) as a PTY child, return `{ terminal_id, pane_id, persistence_warning? }` |
 | `grant_output { terminal_id }` | output so far (bounded, control sequences intact), `exit_status` (`{ exit_code, signal }`, strict XOR) once finished |
 | `grant_wait { terminal_id, timeout_ms? }` | block until exit or timeout, returning `exit_status` (`{ exit_code, signal }`, strict XOR) once exited |
 | `grant_kill { terminal_id }` | SIGTERM then SIGKILL after a grace across root + descendants, bound-wait for PTY reap + scrollback drain, and return `CleanupReceipt` fields (`descendants_reaped`, `output_drained`, `released: false`, `exit_status`) |
@@ -95,13 +95,29 @@ tests" is an estimate until it is written.
 
 ## 4. Receipts
 
-Sgian ledgers, on the pane the command ran in:
+Before starting a PTY child, Sgian commits the keyboard lease, workspace
+state and `grant.authorized { grant, mission, run, terminal_id }` to disk.
+A storage failure here prevents launch. A reservation may already have
+consumed the grant ID. Authorization alone does not establish that a process
+started.
 
-- `grant.exec { grant, mission, run, argv, cwd }` when accepted (durable);
-- `grant.refused { grant?, reason }` when refused;
+The pane ledger also records the outcome.
+
+- `grant.exec { grant, mission, run, terminal_id, argv, cwd }` after launch.
+- `grant.refused { grant?, reason }` when refused. If the request did not
+  name an existing pane, this goes to `ledger/grants.jsonl`.
 - `pane.ended { exit_code, agent, attention, mode, unattended, holder,
   output_tricks? }` as today, which closes the receipt;
 - `output.suspicious` as today if the command's output hides anything.
+
+If the command started but a final write failed, `grant_exec` returns the
+terminal ID and pane ID with `persistence_warning`. Keep the handle and
+avoid rerunning the command. Refusal errors include any receipt failure.
+The daemon retries failed receipt writes every five seconds and at shutdown.
+The retry queue lives in memory and holds up to 128 receipts or 8 MiB of
+payloads. A full queue produces an explicit failure. Restore writable storage
+and verify the ledger before stopping the daemon. A restart loses any receipts
+that still could not be saved.
 
 Kranz records the grant it issued and the terminal id it received. The two
 records share the grant id, so an auditor can walk from a mission event to

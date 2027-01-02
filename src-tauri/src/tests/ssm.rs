@@ -1445,6 +1445,74 @@ fn write_fake_aws_cli_with_kms(
 
 #[cfg(unix)]
 #[test]
+fn ssm_stop_during_start_or_failed_resume_terminates_without_replacement() {
+    for stop_during_start in [true, false] {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = root.path();
+        let mgs = MockMgsServer::spawn(0, String::new());
+        let fake = runtime.join("aws");
+        let log = runtime.join("calls");
+        write_fake_aws_cli(&fake, &log, mgs.addr);
+        let stop = format!("touch '{}/tunnel.stop'", runtime.display());
+        let script = fs::read_to_string(&fake).unwrap();
+        let script = if stop_during_start {
+            script.replace(
+                "*AWS-StartPortForwardingSession*)",
+                &format!("*AWS-StartPortForwardingSession*) {stop};"),
+            )
+        } else {
+            script.replace(
+                "*resume-session*)",
+                &format!("*resume-session*) {stop}; exit 1;"),
+            )
+        };
+        fs::write(&fake, script).unwrap();
+        let args = vec![
+            "sgian".into(),
+            SSM_TUNNEL_ARG.into(),
+            "--target".into(),
+            "i-fixture".into(),
+            "--remote-port".into(),
+            "10001".into(),
+            "--runtime-dir".into(),
+            runtime.display().to_string(),
+            "--local-sock".into(),
+            runtime.join("test.sock").display().to_string(),
+            "--aws-bin".into(),
+            fake.display().to_string(),
+        ];
+        let (send, recv) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _ = send.send(run_ssm_tunnel_from_args(&args));
+        });
+        if !stop_during_start {
+            let until = Instant::now() + Duration::from_secs(5);
+            while mgs.start_port_sessions.load(Ordering::SeqCst) == 0 && Instant::now() < until {
+                thread::sleep(Duration::from_millis(10));
+            }
+            mgs.drop_active_port_websockets();
+        }
+        let result = recv.recv_timeout(Duration::from_secs(5));
+        if result.is_err() {
+            fs::write(runtime.join("tunnel.stop"), "1").unwrap();
+        }
+        mgs.shutdown();
+        worker.join().unwrap();
+        result.expect("tunnel did not stop").unwrap();
+        let calls = fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.matches("start-session").count(), 1);
+        assert_eq!(calls.contains("resume-session"), !stop_during_start);
+        assert_eq!(
+            calls
+                .matches("terminate-session --session-id port-1")
+                .count(),
+            1
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn ssm_mock_mgs_end_to_end_multiplexing_auth_and_tunnel_reuse() {
     let daemon = TestDaemon::spawn(Config {
         shell: Some("/bin/cat".to_string()),
@@ -1791,13 +1859,31 @@ fn ssm_mock_mgs_websocket_blip_resumes_session_and_verifies_remote_ledger() {
     assert!(aws_invocations.contains("resume-session"));
     assert!(aws_invocations.contains("AWS-StartPortForwardingSession"));
 
-    let _ = control_machine_in(
+    control_machine_in(
         &app_dir,
         MachineCommand::Remove {
             name: "wsbox".to_string(),
         },
         std::io::empty(),
         true,
+    )
+    .unwrap();
+    let ledger: Value = local_admin
+        .request(DaemonRequest::PaneLedger {
+            pane_id: initial_pane_id,
+            limit: 0,
+            verify: true,
+            page: None,
+        })
+        .unwrap();
+    assert!(
+        ledger["items"].as_array().unwrap().iter().any(|item| {
+            item["type"] == "session.terminated" && item.to_string().contains("local_stop")
+        }),
+        "removal must deliver its own shutdown receipt"
+    );
+    assert!(
+        fs::read_to_string(&aws_log).unwrap().lines().count() > aws_invocations.lines().count()
     );
     mgs.shutdown();
     daemon.shutdown();

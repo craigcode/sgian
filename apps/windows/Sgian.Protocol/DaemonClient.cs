@@ -14,6 +14,7 @@ public sealed class DaemonClient : IAsyncDisposable
     private readonly string? _clientToken;
     private readonly SemaphoreSlim _requestGate = new(1, 1);
     private CancellationTokenSource? _subscriptionCancellation;
+    private bool _disposed;
 
     private DaemonClient(NativeIpcEndpoint endpoint, string token, string? clientToken)
     {
@@ -154,6 +155,7 @@ public sealed class DaemonClient : IAsyncDisposable
         Func<Task>? onReady = null,
         CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         _subscriptionCancellation?.Cancel();
         _subscriptionCancellation?.Dispose();
         _subscriptionCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -190,6 +192,8 @@ public sealed class DaemonClient : IAsyncDisposable
 
     public ValueTask DisposeAsync()
     {
+        if (_disposed) return ValueTask.CompletedTask;
+        _disposed = true;
         _subscriptionCancellation?.Cancel();
         _subscriptionCancellation?.Dispose();
         _subscriptionCancellation = null;
@@ -229,6 +233,9 @@ public sealed class DaemonClient : IAsyncDisposable
                     owner = tcp;
                     onProgress?.Invoke($"Connecting to loopback daemon endpoint {ipEndPoint}");
                     await tcp.ConnectAsync(ipEndPoint.Address, ipEndPoint.Port, timeout.Token).ConfigureAwait(false);
+                    // Every request and subscription opens a new socket. Never
+                    // present the credential until its actual peer is verified.
+                    TunnelProcess.Verify(_endpoint.TunnelProcess, tcp.Client);
                     stream = tcp.GetStream();
                     onProgress?.Invoke("Loopback daemon endpoint connected");
                     break;

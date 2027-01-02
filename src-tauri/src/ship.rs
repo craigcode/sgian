@@ -233,9 +233,7 @@ pub(crate) fn status(dir: &Path) -> Result<BranchStatus, String> {
     let git = Git::at(&root);
     let branch = current_branch(&root);
     let head = commit_id(&root, "HEAD").ok();
-    let dirty = !git
-        .run(["status", "--porcelain", "--untracked-files=normal"])?
-        .is_empty();
+    let dirty = git.dirty()?;
     let remote = push_remote(&root, branch.as_deref());
     let remote_repo = remote
         .as_deref()
@@ -353,10 +351,10 @@ pub(crate) fn push_refusal(
 }
 
 /// Keep the unique file alive only until the command reading it returns.
-pub(crate) fn message_file(root: &Path, content: &str) -> Result<tempfile::NamedTempFile, String> {
+pub(crate) fn message_file(git: &Git, content: &str) -> Result<tempfile::NamedTempFile, String> {
     let mut file = tempfile::Builder::new()
         .prefix("sgian-message-")
-        .tempfile_in(git::git_dir(root)?)
+        .tempfile_in(git.git_dir()?)
         .map_err(|error| format!("could not create temporary message file: {error}"))?;
     file.write_all(content.as_bytes())
         .map_err(|error| format!("could not write temporary message file: {error}"))?;
@@ -377,13 +375,13 @@ pub(crate) fn commit(dir: &Path, message: &str, all: bool) -> Result<Committed, 
             MESSAGE_MAX_BYTES / 1024
         ));
     }
-    let root = git::toplevel(dir)?;
     let deadline = Some(Instant::now() + COMMIT_TIMEOUT);
+    let root = Git::at(dir).deadline(deadline).toplevel()?;
     let git = Git::at(&root).deadline(deadline);
     if all {
         git.run(["add", "--all"])?;
     }
-    let staged = Git::at(&root).output(["diff", "--cached", "--quiet"])?;
+    let staged = git.output(["diff", "--cached", "--quiet"])?;
     if staged.ok {
         return Err(if all {
             "nothing to commit: the working tree matches HEAD".to_string()
@@ -391,9 +389,15 @@ pub(crate) fn commit(dir: &Path, message: &str, all: bool) -> Result<Committed, 
             "nothing is staged to commit".to_string()
         });
     }
+    if staged.code != Some(1) {
+        return Err(format!(
+            "could not check staged files: {}",
+            staged.stderr.trim()
+        ));
+    }
     // Through a file, so the message arrives exactly as written however long
     // it is and whatever the platform's command-line limit.
-    let file = message_file(&root, &format!("{message}\n"))?;
+    let file = message_file(&git, &format!("{message}\n"))?;
     git.run([
         "commit",
         "--quiet",
@@ -402,8 +406,8 @@ pub(crate) fn commit(dir: &Path, message: &str, all: bool) -> Result<Committed, 
         file.path().to_str().ok_or("invalid message file path")?,
     ])?;
     drop(file);
-    let commit = commit_id(&root, "HEAD")?;
-    let files = Git::at(&root)
+    let commit = git.commit_id("HEAD")?;
+    let files = git
         .run([
             "diff-tree",
             "--root",
@@ -414,13 +418,13 @@ pub(crate) fn commit(dir: &Path, message: &str, all: bool) -> Result<Committed, 
         ])
         .map(|text| text.lines().filter(|line| !line.is_empty()).count())
         .unwrap_or(0);
-    let subject = Git::at(&root)
+    let subject = git
         .run(["log", "-1", "--format=%s", "HEAD"])
         .unwrap_or_default();
     Ok(Committed {
         root: root.to_string_lossy().into_owned(),
         commit,
-        branch: current_branch(&root),
+        branch: git.current_branch(),
         subject,
         files,
     })
@@ -660,7 +664,7 @@ pub(crate) fn create_pull_request(
         return Err(format!("'{base}' cannot be the base of {branch}"));
     }
     let root = Path::new(&status.root).to_path_buf();
-    let file = message_file(&root, body)?;
+    let file = message_file(&Git::at(&root), body)?;
     let file_arg = file
         .path()
         .to_str()

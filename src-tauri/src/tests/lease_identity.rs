@@ -260,6 +260,107 @@ fn ledger_paged_verification_pins_the_snapshot_and_checks_every_frame() {
 }
 
 #[test]
+fn pane_ledger_tail_honours_counts_larger_than_the_project_cap() {
+    let root = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        root.path().into(),
+        root.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    let dir = server.ledger.lock().unwrap().dir.clone();
+    fs::create_dir_all(&dir).unwrap();
+    let mut lines = String::new();
+    for i in 0..1200 {
+        lines.push_str(&format!("{{\"seq\":{i}}}\n"));
+    }
+    lines.push_str("torn");
+    fs::write(ledger_path(&dir, "pane-1"), lines).unwrap();
+    for n in [600, 1100, usize::MAX] {
+        let page = server.handle_pane_ledger("pane-1", n, false, None).unwrap();
+        let records = page["records"].as_array().unwrap();
+        assert_eq!(records.len(), n.min(1200));
+        assert_eq!(records[0]["seq"], 1200 - records.len());
+        assert_eq!(records.last().unwrap()["seq"], 1199);
+    }
+}
+
+#[test]
+fn ordinary_ledger_listing_streams_one_snapshot_across_the_frame_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        root.path().into(),
+        root.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    let dir = server.ledger.lock().unwrap().dir.clone();
+    let mut heads = HashMap::new();
+    let pane = "pane-1";
+    let payload = json!({"data":"x".repeat(LEDGER_PAGE_BYTES / 2)});
+    for _ in 0..32 {
+        ledger_append(
+            &dir,
+            &mut heads,
+            pane,
+            "session.started",
+            payload.clone(),
+            false,
+        )
+        .unwrap();
+    }
+    let mut count = 0;
+    let mut output = Vec::new();
+    write_ledger_pages(pane, true, &mut output, |cursor| {
+        let page = server.handle_pane_ledger(pane, 0, false, (count > 0).then_some(cursor))?;
+        assert!(encoded_size(&page)? < MAX_FRAME_BYTES as usize);
+        if count == 0 {
+            ledger_append(
+                &dir,
+                &mut heads,
+                pane,
+                "session.terminated",
+                json!({}),
+                false,
+            )
+            .unwrap();
+        }
+        count += 1;
+        Ok(page)
+    })
+    .unwrap();
+    assert!(count > 1);
+    let records: Vec<Value> = serde_json::from_slice(&output).unwrap();
+    assert_eq!(records.len(), 32);
+    for (n, r) in records.iter().enumerate() {
+        assert_eq!(r["seq"], n + 1);
+    }
+    let mut tail = Vec::new();
+    write_ledger_pages(pane, false, &mut tail, |cursor| {
+        server.handle_pane_ledger(pane, 4, false, Some(cursor))
+    })
+    .unwrap();
+    let seqs: Vec<_> = String::from_utf8(tail)
+        .unwrap()
+        .lines()
+        .map(|row| {
+            serde_json::from_str::<Value>(row).unwrap()["seq"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(seqs, [30, 31, 32, 33]);
+    assert!(server
+        .handle_pane_ledger(pane, 0, false, Some(LedgerCursor { offset: 1, end: 9 }))
+        .is_err());
+    let mut repeated = Vec::new();
+    assert!(write_ledger_pages(pane, true, &mut repeated, |_| Ok(
+        json!({"pane_id":pane,"records":[1],"next":{"offset":2,"end":5}})
+    ))
+    .is_err());
+}
+
+#[test]
 fn ledger_remote_verification_rejects_broken_or_incomplete_pages() {
     let dir = tempfile::tempdir().unwrap();
     let mut heads = HashMap::new();
@@ -3979,11 +4080,12 @@ fn lease_failed_writes_preserve_generation_state_and_ledger() {
     assert!(release().is_err());
     verify();
     server.ledger.lock().unwrap().dir = ledger_dir;
-    server.ledger.lock().unwrap().fail_lease_sync = true;
+    server.ledger.lock().unwrap().fail_sync_kind = Some("lease.revoked");
     assert!(take("bob", true).unwrap_err().contains("sync failure"));
+    server.ledger.lock().unwrap().fail_sync_kind = Some("lease.released");
     assert!(release().unwrap_err().contains("sync failure"));
     verify();
-    server.ledger.lock().unwrap().fail_lease_sync = false;
+    server.ledger.lock().unwrap().fail_sync_kind = None;
     // A workspace failure follows the successful ledger sync. Neither
     // half of a force-take may survive in the ledger on its own.
     let blocker = server.persist_path.with_extension("json.tmp");
@@ -3995,6 +4097,144 @@ fn lease_failed_writes_preserve_generation_state_and_ledger() {
     release().unwrap();
     assert!(server.lease_info(pane).unwrap().holder.is_none());
     assert_eq!(ledger_verify(&ledger).unwrap().records, 2);
+}
+
+#[test]
+fn released_lease_generation_is_not_reused_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        DaemonServer::with_config(
+            dir.path().into(),
+            dir.path().join("data"),
+            Config::default(),
+        )
+        .unwrap()
+    };
+    let take = |server: &DaemonServer| {
+        server
+            .handle_take_lease("pane-1", "alice", false, None, None)
+            .unwrap()["generation"]
+            .as_u64()
+            .unwrap()
+    };
+    let old = {
+        let server = open();
+        let generation = take(&server);
+        server
+            .handle_release_lease("pane-1", "alice", "done", Some(generation), None)
+            .unwrap();
+        assert!(server.lease_infos().is_empty());
+        generation
+    };
+    let server = open();
+    let fresh = take(&server);
+    assert!(fresh > old);
+    let stale = AgentLease {
+        holder: Some("alice".into()),
+        generation: Some(old),
+    };
+    assert!(server.begin_agent_control("pane-1", &stale).is_err());
+    assert!(server
+        .write_input("pane-1", "late", Some("alice"), Some(old))
+        .unwrap_err()
+        .contains("stale lease"));
+    assert!(server
+        .handle_release_lease("pane-1", "alice", "late", Some(old), None)
+        .is_err());
+    assert_eq!(server.lease_info("pane-1").unwrap().generation, Some(fresh));
+}
+
+#[test]
+fn lease_idle_expiry_retains_ownership_until_both_writes_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        dir.path().into(),
+        dir.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    let pane = "pane-1";
+    server
+        .handle_take_lease(pane, "mcp:review", false, None, None)
+        .unwrap();
+    server
+        .lock_leases()
+        .unwrap()
+        .get_mut(pane)
+        .unwrap()
+        .since_ms = 1;
+    let path = ledger_path(&server.ledger.lock().unwrap().dir, pane);
+    let before = fs::read(&server.persist_path).unwrap();
+    let check_failed = || {
+        server.expire_idle_agent_leases();
+        assert_eq!(server.lock_leases().unwrap()[pane].holder, "mcp:review");
+        assert_eq!(fs::read(&server.persist_path).unwrap(), before);
+        assert_eq!(ledger_verify(&path).unwrap().records, 1);
+    };
+    server.ledger.lock().unwrap().fail_sync_kind = Some("lease.revoked");
+    check_failed();
+    server.ledger.lock().unwrap().fail_sync_kind = None;
+    let blocker = server.persist_path.with_extension("json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    check_failed();
+    fs::remove_dir(blocker).unwrap();
+    server.expire_idle_agent_leases();
+    server.expire_idle_agent_leases();
+    let persisted: PersistedWorkspace =
+        serde_json::from_slice(&fs::read(&server.persist_path).unwrap()).unwrap();
+    assert!(persisted.leases.is_empty());
+    assert!(server.lock_leases().unwrap().is_empty());
+    assert_eq!(ledger_verify(&path).unwrap().records, 2);
+    assert_eq!(read_ledger_tail(&path, 1)[0]["type"], "lease.revoked");
+}
+
+#[test]
+fn shell_input_pins_leases_through_direct_mirrored_and_broadcast_enqueue() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        dir.path().into(),
+        dir.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    let pane = "pane-1";
+    server
+        .handle_take_lease(pane, "alice", false, None, None)
+        .unwrap();
+    let live = server.lock_terminals().unwrap().liveness.clone();
+    // Pause between authorization and dispatch at the liveness check.
+    // A takeover cannot alter the checked lease during this window.
+    for (target, mirror) in [(Some(pane), false), (Some(pane), true), (None, true)] {
+        thread::scope(|scope| {
+            let barrier = live.lock().unwrap();
+            let writer = scope.spawn(|| {
+                server.send_shell_input(target, "x", target.map(|_| "alice"), None, mirror)
+            });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let pinned = loop {
+                if server.terminals.try_lock().is_err() && server.leases.try_lock().is_err() {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                thread::yield_now();
+            };
+            drop(barrier);
+            let result = writer.join().unwrap();
+            assert!(pinned, "target={target:?}, mirror={mirror}");
+            if mirror {
+                assert!(result.unwrap().is_empty());
+            } else {
+                assert!(result.is_err());
+            }
+        });
+    }
+    assert_eq!(
+        server.lease_info(pane).unwrap().writes,
+        0,
+        "failed writes do not count"
+    );
 }
 
 #[test]
@@ -4129,6 +4369,26 @@ fn lease_survives_daemon_restart_via_workspace_json() {
 
 #[test]
 fn serve_maps_frontend_commands_and_guards_assets() {
+    for cursor in [None, Some(0), Some(120)] {
+        assert_eq!(
+            frontend_command(
+                "agent_history",
+                &json!({"paneId":"p1","beforeSeq":cursor}),
+                "phone"
+            )
+            .unwrap(),
+            FrontendCall::Request(DaemonRequest::AgentHistory {
+                pane_id: "p1".into(),
+                before_seq: cursor
+            })
+        );
+    }
+    assert!(frontend_command(
+        "agent_history",
+        &json!({"paneId":"p1","beforeSeq":-1}),
+        "phone"
+    )
+    .is_err());
     let agent_args = json!({"paneId":"p1","holder":"forged","generation":7});
     assert_eq!(
         frontend_command("interrupt_agent", &agent_args, "phone").unwrap(),
@@ -4725,6 +4985,7 @@ fn review_p2_pure_guards() {
         agent_specs: HashMap::new(),
         pane_shells: HashMap::new(),
         leases: HashMap::new(),
+        lease_generation: 0,
         projects: HashMap::new(),
         was_corrupt: true,
         persisted_cwd: None,

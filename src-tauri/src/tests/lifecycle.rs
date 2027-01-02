@@ -338,6 +338,7 @@ fn catchup_delivers_every_ended_pane_above_queue_limit() {
         agent_specs: HashMap::new(),
         pane_shells: HashMap::new(),
         leases: HashMap::new(),
+        lease_generation: 0,
         projects: HashMap::new(),
     };
     fs::write(
@@ -1363,7 +1364,69 @@ fn bootstrap_keeps_queues_and_pages_history_when_agents_fill_the_frame() {
     for n in 2..=12 {
         let events = &snapshot.agent_events[&format!("pane-{n}")];
         assert_eq!(events.last().unwrap()["seq"], 10);
+        assert_eq!(
+            snapshot.agent_history_before[&format!("pane-{n}")],
+            events[0]["seq"].as_u64().unwrap()
+        );
     }
+}
+
+#[test]
+fn bootstrap_advertises_empty_replays_and_history_is_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::with_config(
+        dir.path().into(),
+        dir.path().join("data"),
+        Config::default(),
+    )
+    .unwrap();
+    let pane = server
+        .lock_registry()
+        .unwrap()
+        .create_pane_with_kind(None, PaneKind::Agent);
+    let event = json!({"kind":"user_message","seq":1,"text":"x".repeat(AGENT_REPLAY_MAX_BYTES as usize + 1)});
+    fs::write(
+        agent_log_path(&server.agents_dir, &pane.id),
+        format!("{event}\n"),
+    )
+    .unwrap();
+    let snapshot = server.snapshot().unwrap();
+    assert_eq!(snapshot.agent_history_before[&pane.id], 0);
+    assert!(!snapshot.agent_events.contains_key(&pane.id));
+    let request = DaemonRequest::AgentHistory {
+        pane_id: pane.id.clone(),
+        before_seq: None,
+    };
+    assert_eq!(request_scope(&request), ClientScope::Read);
+    assert_eq!(server.handle(request).unwrap()["events"][0]["seq"], 1);
+
+    #[cfg(any(unix, windows))]
+    {
+        // Reopening after a large final event must not reuse its sequence.
+        let mut log = AgentEventLog {
+            log: AgentLogWriter::open(&server.agents_dir, &pane.id),
+            next_seq: agent_log_last_seq(&server.agents_dir, &pane.id),
+            pending_escape: String::new(),
+        };
+        assert_eq!(log.next_seq, 1);
+        log.emit(&server.router, &pane.id, json!({"kind":"turn_complete"}));
+        let snapshot = server.snapshot().unwrap();
+        assert_eq!(snapshot.agent_history_before[&pane.id], 2);
+        let older = agent_history_page(&server.agents_dir, &pane.id, Some(2)).unwrap();
+        assert_eq!(older["events"][0]["seq"], 1);
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn agent_sequence_seed_skips_unsequenced_and_torn_trailing_records() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        agent_log_path(dir.path(), "pane-1"),
+        "{\"kind\":\"message_complete\",\"seq\":17}\n{\"kind\":\"turn_complete\"}\n{",
+    )
+    .unwrap();
+    assert_eq!(agent_log_last_seq(dir.path(), "pane-1"), 17);
 }
 
 #[test]
@@ -1963,6 +2026,7 @@ fn cwd_mismatch_refused_on_connect_or_spawn() {
         agent_specs: HashMap::new(),
         pane_shells: HashMap::new(),
         leases: HashMap::new(),
+        lease_generation: 0,
         projects: HashMap::new(),
     };
     fs::write(
@@ -2015,6 +2079,7 @@ fn cwd_mismatch_refused_on_connect_existing() {
         agent_specs: HashMap::new(),
         pane_shells: HashMap::new(),
         leases: HashMap::new(),
+        lease_generation: 0,
         projects: HashMap::new(),
     };
     fs::write(
@@ -2060,6 +2125,7 @@ fn daemon_side_refuses_cwd_mismatch() {
         agent_specs: HashMap::new(),
         pane_shells: HashMap::new(),
         leases: HashMap::new(),
+        lease_generation: 0,
         projects: HashMap::new(),
     };
     fs::write(
@@ -2117,6 +2183,7 @@ fn daemon_side_accepts_equivalent_cwd_spellings() {
         agent_specs: HashMap::new(),
         pane_shells: HashMap::new(),
         leases: HashMap::new(),
+        lease_generation: 0,
         projects: HashMap::new(),
     };
     fs::write(
@@ -2498,6 +2565,7 @@ fn check_persisted_cwd_matching_cwd_ok() {
         agent_specs: HashMap::new(),
         pane_shells: HashMap::new(),
         leases: HashMap::new(),
+        lease_generation: 0,
         projects: HashMap::new(),
     };
     fs::write(
@@ -2530,6 +2598,7 @@ fn check_persisted_cwd_mismatch_refused() {
         agent_specs: HashMap::new(),
         pane_shells: HashMap::new(),
         leases: HashMap::new(),
+        lease_generation: 0,
         projects: HashMap::new(),
     };
     fs::write(
@@ -2572,6 +2641,7 @@ fn check_persisted_cwd_accepts_equivalent_spellings() {
         agent_specs: HashMap::new(),
         pane_shells: HashMap::new(),
         leases: HashMap::new(),
+        lease_generation: 0,
         projects: HashMap::new(),
     };
     fs::write(

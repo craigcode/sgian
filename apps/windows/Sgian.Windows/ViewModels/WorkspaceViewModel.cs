@@ -477,6 +477,20 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
+    public async Task<EarlierAgentMessages?> EarlierMessagesAsync(PaneViewModel pane, ulong before)
+    {
+        var client = _client;
+        if (client is null || !pane.IsAgent || !Panes.Contains(pane)) return null;
+        var page = await RunRequestAsync(async () =>
+        {
+            var response = await client.RequestAsync<AgentHistoryPage>(AgentHistoryPage.Request(pane.Id, before));
+            return response.Read(before);
+        });
+        // RunRequestAsync checks workspace generation. A closed pane or a
+        // reconnect can also invalidate a page within the same generation.
+        return _client == client && Panes.Contains(pane) ? page : null;
+    }
+
     public AgentChatState ChatFor(string paneId)
     {
         if (!_chats.TryGetValue(paneId, out var chat))
@@ -770,21 +784,22 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
         var attempt = 0;
         while (!token.IsCancellationRequested && _generation == generation)
         {
+            var subscribed = client;
             try
             {
-                await client.SubscribeAsync(
+                await subscribed.SubscribeAsync(
                     onEvent: item =>
                     {
-                        _dispatcher.TryEnqueue(() => { if (_generation == generation) Apply(item); });
+                        _dispatcher.TryEnqueue(() => { if (_generation == generation && ReferenceEquals(_client, subscribed)) Apply(item); });
                         return Task.CompletedTask;
                     },
                     onReady: async () =>
                     {
-                        var snapshot = await BootstrapAsync(client, token);
+                        var snapshot = await BootstrapAsync(subscribed, token);
                         _dispatcher.TryEnqueue(() =>
                         {
-                            if (_generation != generation) return;
-                            Holder = client.IdentityHolder ?? LeaseState.DefaultHolder();
+                            if (_generation != generation || !ReferenceEquals(_client, subscribed)) return;
+                            Holder = subscribed.IdentityHolder ?? LeaseState.DefaultHolder();
                             Apply(snapshot, resetTerminals: true);
                             Status = "Connected";
                             attempt = 0;
@@ -808,28 +823,36 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
                 });
             }
 
-            var delay = TimeSpan.FromMilliseconds(Math.Min(750 * (1 << Math.Min(attempt++, 4)), 10000));
-            try
+            if (_generation != generation || token.IsCancellationRequested) return;
+            if (ReferenceEquals(_client, client)) _client = null;
+            await client.DisposeAsync();
+            // A failed discovery must retry discovery, never SubscribeAsync on
+            // a disposed client with an endpoint from a previous helper.
+            while (!token.IsCancellationRequested && _generation == generation)
             {
-                await Task.Delay(delay, token);
-                await client.DisposeAsync();
-                client = activeMachine is not null
-                    ? await DaemonClient.ConnectMachineAsync(activeMachine, cancellationToken: token)
-                    : await DaemonClient.ConnectAsync(WorkspacePath, cancellationToken: token);
-                if (_generation != generation)
+                var delay = TimeSpan.FromMilliseconds(Math.Min(750 * (1 << Math.Min(attempt++, 4)), 10000));
+                try
                 {
-                    await client.DisposeAsync();
+                    await Task.Delay(delay, token);
+                    var refreshed = activeMachine is not null
+                        ? await DaemonClient.ConnectMachineAsync(activeMachine, cancellationToken: token)
+                        : await DaemonClient.ConnectAsync(WorkspacePath, cancellationToken: token);
+                    if (_generation != generation || token.IsCancellationRequested)
+                    {
+                        await refreshed.DisposeAsync();
+                        return;
+                    }
+                    _client = client = refreshed;
+                    break;
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
                     return;
                 }
-                _client = client;
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                return;
-            }
-            catch
-            {
-                continue;
+                catch (Exception error)
+                {
+                    if (_generation == generation) ErrorMessage = error.Message;
+                }
             }
         }
     }
@@ -894,6 +917,7 @@ public sealed class WorkspaceViewModel : ObservableObject, IAsyncDisposable
             ApplyLease(item, snapshot.Leases.TryGetValue(pane.Id, out var lease) ? lease : null);
             if (pane.Kind == "agent")
             {
+                item.AgentHistoryBefore = snapshot.AgentHistoryBefore.TryGetValue(pane.Id, out var cursor) ? cursor : null;
                 var chat = ChatFor(pane.Id);
                 if (snapshot.AgentEvents.TryGetValue(pane.Id, out var events)) chat.Replay(events);
                 if (item.State == "ended") chat.MarkPaneEnded();

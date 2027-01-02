@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import Testing
 
 @testable import SgianMac
@@ -454,20 +455,40 @@ func daemonRoundTrip() async throws {
     #expect(LeaseText.noticeText(for: "pane keyboard is held by bob (pane-2)") == "Read-only: keyboard held by bob. ⇧⌘T to take it.")
 }
 
-@Test func credentialStoreRoundTripsPerWorkspace() {
+@Test func workspaceCredentialsOnlyFallbackForMissingKeychainItems() throws {
+    let locator = WorkspaceLocator(workspaceURL: URL(fileURLWithPath: "/tmp/test-vault-errors"))
+    let missing = try DaemonIPCClient.clientToken(for: locator, environment: [:], workspaceCredential: { _ in
+        try CredentialStore.decodedToken(status: errSecItemNotFound, data: nil)
+    })
+    #expect(missing == nil)
+    let failures: [(OSStatus, Data?)] = [
+        (errSecInteractionNotAllowed, nil), (errSecAuthFailed, nil), (errSecNotAvailable, nil),
+        (errSecSuccess, nil), (errSecSuccess, Data()), (errSecSuccess, Data([0xff])),
+        (errSecSuccess, Data("invalid\ntoken".utf8))
+    ]
+    for (status, value) in failures {
+        #expect(throws: DaemonClientError.self) {
+            _ = try DaemonIPCClient.clientToken(for: locator, environment: [:], workspaceCredential: { _ in
+                try CredentialStore.decodedToken(status: status, data: value)
+            })
+        }
+    }
+}
+
+@Test func credentialStoreRoundTripsPerWorkspace() throws {
     let workspace = URL(fileURLWithPath: "/tmp/sgian-credential-test-\(UUID().uuidString)")
     defer { CredentialStore.save(nil, for: workspace) }
-    #expect(CredentialStore.load(for: workspace) == nil)
+    #expect(try CredentialStore.load(for: workspace) == nil)
     guard CredentialStore.save("sgc_test_token", for: workspace) else {
         // A headless test runner without a login Keychain cannot store items;
         // that is the runner's limitation, not a regression.
         return
     }
-    #expect(CredentialStore.load(for: workspace) == "sgc_test_token")
+    #expect(try CredentialStore.load(for: workspace) == "sgc_test_token")
     #expect(CredentialStore.save("sgc_second", for: workspace))
-    #expect(CredentialStore.load(for: workspace) == "sgc_second", "save replaces")
+    #expect(try CredentialStore.load(for: workspace) == "sgc_second", "save replaces")
     #expect(CredentialStore.save("   ", for: workspace))
-    #expect(CredentialStore.load(for: workspace) == nil, "blank removes")
+    #expect(try CredentialStore.load(for: workspace) == nil, "blank removes")
 }
 
 @Test func projectNotesDecodeAndRenderForTheBoard() throws {
@@ -539,13 +560,29 @@ func daemonRoundTrip() async throws {
     #expect(defaultLocator.workspaceKey == "machine:devbox")
     let expectedID = "2ad0a95e4a5188b00c65084e9a5b5e2a65314a320179ea32260a3a8371654484"
     #expect(machines[0].destinationID == expectedID)
-    #expect(defaultLocator.socketURL.path == root.appendingPathComponent("runtime/m-\(expectedID.prefix(24))/daemon.sock").path)
+    #expect(defaultLocator.socketURL.path.utf8.count < 104)
+    // The final NUL also occupies one byte of Darwin's 104-byte sun_path.
+    func socket(_ account: String) -> URL {
+        let app = URL(fileURLWithPath: "/Users/\(account)/Library/Application Support/Sgian")
+        return WorkspaceLocator(machine: machines[0], appSupportURL: app).socketURL
+    }
+    let fits = socket("abcdefghijklmno")
+    #expect(fits.path.utf8.count == 103)
+    #expect(fits.path.hasSuffix("/runtime/m-\(expectedID.prefix(24))/daemon.sock"))
+    let shortened = socket("abcdefghijklmnop")
+    #expect(shortened.path.utf8.count < 104)
+    #expect(shortened.deletingLastPathComponent().lastPathComponent == "sgian-d31b994ee9d74cddc252c667")
+    #expect(shortened != socket("abcdefghijklmnoé"))
     #expect(defaultLocator.tokenURL.path == root.appendingPathComponent("machines/\(expectedID).token").path)
     let moved = SavedMachine(name: "devbox", host: "other", port: 2222, workspace: "/srv/repo")
     let movedLocator = WorkspaceLocator(machine: moved, appSupportURL: root)
     #expect(movedLocator.socketURL != defaultLocator.socketURL)
     #expect(movedLocator.tokenURL != defaultLocator.tokenURL)
     #expect(moved.credentialAccount != machines[0].credentialAccount)
+    #expect(moved.id != machines[0].id)
+    #expect(WorkspaceModel.canApplyMachineProbe(machines[0], saved: machines, active: machines[1]))
+    #expect(!WorkspaceModel.canApplyMachineProbe(machines[0], saved: [moved], active: nil))
+    #expect(!WorkspaceModel.canApplyMachineProbe(machines[0], saved: machines, active: machines[0]))
     let customLocator = WorkspaceLocator(machine: machines[1], appSupportURL: root)
     #expect(customLocator.tokenURL.path == "/custom/winbox.token")
 }
@@ -555,17 +592,17 @@ func daemonRoundTrip() async throws {
     let active = WorkspaceLocator(machine: SavedMachine(name: "a", host: "first", workspace: "/one"), appSupportURL: root)
     let other = WorkspaceLocator(machine: SavedMachine(name: "b", host: "second", workspace: "/two"), appSupportURL: root)
     let environment = ["SGIAN_CLIENT_TOKEN": "selected"]
-    let selected = try DaemonIPCClient.clientToken(for: active, environment: environment) { _, _ in nil }
+    let selected = try DaemonIPCClient.clientToken(for: active, environment: environment, machineCredential: { _, _ in nil })
     #expect(selected == "selected")
-    let summary = try DaemonIPCClient.clientToken(for: other, backgroundProbe: true, environment: environment) { machine, _ in
+    let summary = try DaemonIPCClient.clientToken(for: other, backgroundProbe: true, environment: environment, machineCredential: { machine, _ in
         machine.name == "b" ? "other" : nil
-    }
+    })
     #expect(summary == "other")
     let fileEnv = ["SGIAN_CLIENT_TOKEN_FILE": root.appendingPathComponent(UUID().uuidString).path]
-    let skipped = try DaemonIPCClient.clientToken(for: other, backgroundProbe: true, environment: fileEnv) { _, _ in nil }
+    let skipped = try DaemonIPCClient.clientToken(for: other, backgroundProbe: true, environment: fileEnv, machineCredential: { _, _ in nil })
     #expect(skipped == nil)
     #expect(throws: DaemonClientError.self) {
-        _ = try DaemonIPCClient.clientToken(for: active, environment: fileEnv) { _, _ in "fallback" }
+        _ = try DaemonIPCClient.clientToken(for: active, environment: fileEnv, machineCredential: { _, _ in "fallback" })
     }
 }
 

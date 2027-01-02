@@ -515,6 +515,53 @@ export function createAppController({
     });
   }
 
+  // Earlier pages are read-only. Never fold old approvals, exit events or
+  // sequence numbers into the live chat. Retain just one historical page.
+  async function loadEarlierMessages(paneId) {
+    const chat = state.chats.get(paneId);
+    const history = chat?.history;
+    if (!history || history.loading || history.page?.hasMore === false) return;
+    const before = history.page?.before ?? history.before;
+    history.loading = true;
+    history.error = false;
+    notify();
+    try {
+      const args = before ? { paneId, beforeSeq: before } : { paneId };
+      const result = await invokeWithTimeout("agent_history", args);
+      if (state.chats.get(paneId)?.history !== history) return;
+      const events = result?.events;
+      if (!Array.isArray(events)) throw new Error("Invalid history");
+      let last = 0;
+      for (const event of events) {
+        const seq = event?.seq;
+        if (!Number.isSafeInteger(seq) || seq <= last || (before && seq >= before)) {
+          throw new Error("Invalid history cursor");
+        }
+        last = seq;
+      }
+      if (result.has_more && !events.length) throw new Error("Empty continuation");
+      const page = replayAgentEvents(createAgentChat(), events);
+      history.page = {
+        before: events[0]?.seq,
+        hasMore: result.has_more === true,
+        messages: page.messages,
+      };
+    } catch {
+      history.error = true;
+    } finally {
+      history.loading = false;
+      if (state.chats.get(paneId)?.history === history) notify();
+    }
+  }
+
+  function showLiveChat(paneId) {
+    const chat = state.chats.get(paneId);
+    if (!chat?.history) return;
+    // Invalidate a still-pending request, including for a reused pane ID.
+    chat.history = { before: chat.history.before };
+    notify();
+  }
+
   /** Take one waiting prompt off a pane's queue. */
   function removeQueuedPrompt(paneId, id) {
     if (!paneId || !id || !paneIsAgent(paneId)) return;
@@ -730,8 +777,12 @@ export function createAppController({
       if (state.panes.get(paneId)?.kind !== "agent") continue;
       if (!state.chats.has(paneId)) {
         const events = snapshotAgentEvents[paneId];
-        if (!Array.isArray(events) || events.length === 0) continue;
-        replayAgentEvents(getOrCreateChat(paneId), events);
+        const before = snapshot.agent_history_before?.[paneId];
+        const clipped = Number.isSafeInteger(before) && before >= 0;
+        if (!clipped && (!Array.isArray(events) || events.length === 0)) continue;
+        const chat = getOrCreateChat(paneId);
+        replayAgentEvents(chat, events);
+        if (clipped) chat.history = { before };
       }
       if (snapshot.pane_states?.[paneId] === "ended") {
         const chat = state.chats.get(paneId);
@@ -2227,6 +2278,8 @@ export function createAppController({
     setDragging,
     sendAgentMessage,
     removeQueuedPrompt,
+    loadEarlierMessages,
+    showLiveChat,
     interruptAgent,
     sendAgentApproval,
     registerChatView,

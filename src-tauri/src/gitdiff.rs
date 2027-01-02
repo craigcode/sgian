@@ -18,13 +18,14 @@
 //! leaves them out. They are added with intent-to-add to a scratch copy of
 //! the index, so the user's own index is never written.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::git::{commit_id, current_branch, git_dir, toplevel, Git};
+use crate::git::{commit_id, current_branch, Git};
 use crate::worktree::BASE_CONFIG_KEY;
 
 /// The patch text returned in one response is cut at this size.
@@ -216,8 +217,8 @@ pub(crate) struct ScratchIndex {
 }
 
 impl ScratchIndex {
-    pub(crate) fn copy_of(dir: &Path, purpose: &str) -> Result<Self, String> {
-        let git_dir = git_dir(dir)?;
+    pub(crate) fn copy_of(git: &Git, purpose: &str) -> Result<Self, String> {
+        let git_dir = git.git_dir()?;
         let path = git_dir.join(format!(
             "sgian-{purpose}-index-{}-{}",
             std::process::id(),
@@ -295,16 +296,20 @@ pub(crate) fn parse_name_status(text: &str) -> Vec<DiffFile> {
             deletions: None,
             binary: false,
         });
+        // One extra entry distinguishes an exactly full list from a cut one.
+        if files.len() > DIFF_MAX_FILES {
+            break;
+        }
     }
     files
 }
 
 /// Parse `git diff --numstat -z` into `(path, additions, deletions)`; the
 /// counts are `None` for a binary file. A rename is `a\td\t\0old\0new\0`.
-pub(crate) fn parse_numstat(text: &str) -> Vec<(String, Option<u64>, Option<u64>)> {
-    let mut rows = Vec::new();
+pub(crate) fn parse_numstat(text: &str) -> impl Iterator<Item = (&str, Option<u64>, Option<u64>)> {
     let mut fields = text.split('\0');
-    while let Some(field) = fields.next() {
+    std::iter::from_fn(move || loop {
+        let field = fields.next()?;
         if field.is_empty() {
             continue;
         }
@@ -315,17 +320,32 @@ pub(crate) fn parse_numstat(text: &str) -> Vec<(String, Option<u64>, Option<u64>
         };
         let path = if path.is_empty() {
             // Rename: the old and new paths follow as their own fields.
-            let _old = fields.next();
-            match fields.next() {
-                Some(new) => new.to_string(),
-                None => break,
-            }
+            let _old = fields.next()?;
+            fields.next()?
         } else {
-            path.to_string()
+            path
         };
-        rows.push((path, added.parse().ok(), deleted.parse().ok()));
+        return Some((path, added.parse().ok(), deleted.parse().ok()));
+    })
+}
+
+/// Index only the displayed files, but count every line in the full diff.
+pub(crate) fn summarize(names: &str, stats: &str) -> (Vec<DiffFile>, bool, u64, u64) {
+    let mut files = parse_name_status(names);
+    let truncated = files.len() > DIFF_MAX_FILES;
+    files.truncate(DIFF_MAX_FILES);
+    let mut displayed: HashMap<_, _> = files.iter_mut().map(|f| (f.path.clone(), f)).collect();
+    let (mut additions, mut deletions) = (0u64, 0u64);
+    for (path, added, deleted) in parse_numstat(stats) {
+        additions = additions.saturating_add(added.unwrap_or(0));
+        deletions = deletions.saturating_add(deleted.unwrap_or(0));
+        if let Some(file) = displayed.get_mut(path) {
+            file.additions = added;
+            file.deletions = deleted;
+            file.binary = added.is_none() && deleted.is_none();
+        }
     }
-    rows
+    (files, truncated, additions, deletions)
 }
 
 /// Cut text at a byte limit without splitting a character.
@@ -347,26 +367,20 @@ pub(crate) fn run(
     plan: &DiffPlan,
     options: &DiffOptions,
 ) -> Result<DiffResult, String> {
-    let root = toplevel(dir)?;
+    let deadline = Some(std::time::Instant::now() + crate::daemon_client::CLIENT_READ_TIMEOUT);
+    let root = Git::at(dir).deadline(deadline).toplevel()?;
     let path = options.path.map(validate_diff_path).transpose()?;
 
     // A diff ending at the working tree needs untracked files visible.
-    let scratch = if plan.to == DiffEnd::WorkingTree {
-        let scratch = ScratchIndex::copy_of(&root, "diff")?;
-        Git::at(&root)
-            .env("GIT_INDEX_FILE", scratch.path())
-            .run(["add", "--intent-to-add", "--", "."])
+    let mut git = Git::at(&root).deadline(deadline);
+    let _scratch = if plan.to == DiffEnd::WorkingTree {
+        let scratch = ScratchIndex::copy_of(&git, "diff")?;
+        git = git.env("GIT_INDEX_FILE", scratch.path());
+        git.run(["add", "--intent-to-add", "--", "."])
             .map_err(|error| format!("could not list untracked files: {error}"))?;
         Some(scratch)
     } else {
         None
-    };
-    let git = || {
-        let git = Git::at(&root);
-        match scratch.as_ref() {
-            Some(scratch) => git.env("GIT_INDEX_FILE", scratch.path()),
-            None => git,
-        }
     };
 
     let mut range: Vec<String> = Vec::new();
@@ -390,34 +404,23 @@ pub(crate) fn run(
         args
     };
 
-    let mut files = parse_name_status(&git().run(build(&["--name-status", "-z"]))?);
-    let counts = parse_numstat(&git().run(build(&["--numstat", "-z"]))?);
-    let mut additions = 0;
-    let mut deletions = 0;
-    for file in &mut files {
-        if let Some((_, added, deleted)) = counts.iter().find(|(path, _, _)| path == &file.path) {
-            file.additions = *added;
-            file.deletions = *deleted;
-            file.binary = added.is_none() && deleted.is_none();
-            additions += added.unwrap_or(0);
-            deletions += deleted.unwrap_or(0);
-        }
-    }
-    let mut truncated = files.len() > DIFF_MAX_FILES;
-    files.truncate(DIFF_MAX_FILES);
+    let (files, mut truncated, additions, deletions) = summarize(
+        &git.run(build(&["--name-status", "-z"]))?,
+        &git.run(build(&["--numstat", "-z"]))?,
+    );
 
     let mut patch = if options.stat_only {
         String::new()
     } else {
         let (prefix, clipped) =
-            git().run_prefix(build(&["--patch", "--no-ext-diff"]), PATCH_MAX_BYTES)?;
+            git.run_prefix(build(&["--patch", "--no-ext-diff"]), PATCH_MAX_BYTES)?;
         truncated |= clipped;
         prefix
     };
     truncated |= truncate_at_char(&mut patch, PATCH_MAX_BYTES);
 
     Ok(DiffResult {
-        branch: current_branch(&root),
+        branch: git.current_branch(),
         root: root.to_string_lossy().to_string(),
         scope: plan.scope.clone(),
         base: plan.base.clone(),

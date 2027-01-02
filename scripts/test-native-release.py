@@ -54,6 +54,8 @@ class SigningTests(unittest.TestCase):
 
     def test_release_workflow_protects_certificate_and_verifies_plugin_first(self):
         workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/native-release.yml').read_text()
+        self.assertIn('microsoft.artifactsigning.client/1.0.151/microsoft.artifactsigning.client.1.0.151.nupkg', workflow)
+        self.assertLess(workflow.index("dotnet-version: '10.0.x'"), workflow.index('python scripts/prepare-trusted-signing.py'))
         apple = workflow.split('Import Developer ID certificate', 1)[1]
         self.assertLess(apple.index('umask 077'), apple.index('certificate.p12'))
         self.assertLess(workflow.index('python scripts/prepare-trusted-signing.py'),

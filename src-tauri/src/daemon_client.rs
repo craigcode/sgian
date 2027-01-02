@@ -66,6 +66,16 @@ impl DaemonConnection {
             None => transport_connect(socket_path)
                 .map_err(|error| format!("failed to connect to daemon: {error}"))?,
         };
+        // Pin the actual connected peer before sending even the initial hello.
+        // Checking only when the helper starts would miss a reused cached port.
+        #[cfg(windows)]
+        if let TransportStream::LoopbackTcp(tcp) = &stream {
+            let runtime = socket_path
+                .parent()
+                .ok_or("missing tunnel runtime directory")?;
+            machines::windows_tunnel::verify_peer(runtime, tcp)
+                .map_err(|error| format!("unverified local tunnel peer: {error}"))?;
+        }
         // Best-effort: a transport that cannot set timeouts still works, it just
         // keeps the old blocking behavior.
         let _ = stream.set_read_timeout(read_timeout);
@@ -977,6 +987,7 @@ pub(crate) struct LoadedWorkspace {
     /// Held keyboard leases restored from workspace.json (empty for a fresh,
     /// corrupt, or pre-lease workspace).
     pub(crate) leases: HashMap<String, HeldLease>,
+    pub(crate) lease_generation: u64,
     pub(crate) projects: HashMap<String, Project>,
     pub(crate) was_corrupt: bool,
     /// The cwd recorded in the persisted workspace.json, if the file was parsed
@@ -1002,6 +1013,7 @@ pub(crate) fn load_workspace(persist_path: &Path, cwd: String) -> LoadedWorkspac
                 pane_shells: HashMap::new(),
                 pane_cwds: HashMap::new(),
                 leases: HashMap::new(),
+                lease_generation: 0,
                 projects: HashMap::new(),
                 was_corrupt: false,
                 persisted_cwd: None,
@@ -1024,6 +1036,7 @@ pub(crate) fn load_workspace(persist_path: &Path, cwd: String) -> LoadedWorkspac
             let pane_shells = persisted.pane_shells.clone();
             let pane_cwds = persisted.pane_cwds.clone();
             let leases = persisted.leases.clone();
+            let lease_generation = persisted.lease_generation;
             let projects = persisted.projects.clone();
             let persisted_cwd = Some(persisted.cwd.clone());
             let registry = PaneRegistry::from_persisted(persisted, cwd);
@@ -1039,6 +1052,7 @@ pub(crate) fn load_workspace(persist_path: &Path, cwd: String) -> LoadedWorkspac
                 pane_shells,
                 pane_cwds,
                 leases,
+                lease_generation,
                 projects,
                 was_corrupt: false,
                 persisted_cwd,
@@ -1060,6 +1074,7 @@ pub(crate) fn load_workspace(persist_path: &Path, cwd: String) -> LoadedWorkspac
                 pane_shells: HashMap::new(),
                 pane_cwds: HashMap::new(),
                 leases: HashMap::new(),
+                lease_generation: 0,
                 projects: HashMap::new(),
                 was_corrupt: true,
                 persisted_cwd: None,

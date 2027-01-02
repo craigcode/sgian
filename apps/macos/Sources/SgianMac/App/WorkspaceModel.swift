@@ -44,6 +44,7 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var holder: String = WorkspaceModel.defaultHolder()
     @Published private(set) var agentSpecs: [String: AgentPaneSpec] = [:]
     @Published private(set) var chats: [String: AgentChatState] = [:]
+    @Published private(set) var historyTargets: [String: AgentHistoryTarget] = [:]
     @Published private(set) var terminals: [String: TerminalSurface] = [:]
     @Published private(set) var status: ConnectionStatus = .disconnected
     @Published var errorMessage: String?
@@ -193,8 +194,8 @@ final class WorkspaceModel: ObservableObject {
         if savedMachines != loaded {
             savedMachines = loaded
         }
-        let validNames = Set(loaded.map(\.name))
-        machineSummaries = machineSummaries.filter { validNames.contains($0.key) }
+        let destinations = Set(loaded.map(\.destinationID))
+        machineSummaries = machineSummaries.filter { destinations.contains($0.key) }
     }
 
     func reconnect() {
@@ -249,6 +250,7 @@ final class WorkspaceModel: ObservableObject {
         permissionMode = "manual"
         terminals = [:]
         chats = [:]
+        historyTargets = [:]
         chatDrafts = [:]
         layout = nil
         zoomed = false
@@ -330,7 +332,7 @@ final class WorkspaceModel: ObservableObject {
                 _ = try? await readConfiguration()
             } catch {
                 guard currentGeneration == generation else { return }
-                machineSummaries[machine.name] = MachineSummary(connected: false)
+                machineSummaries[machine.destinationID] = MachineSummary(connected: false)
                 status = .failed(error.localizedDescription)
                 errorMessage = error.localizedDescription
             }
@@ -503,6 +505,19 @@ final class WorkspaceModel: ObservableObject {
                 self.terminals[paneID]?.feed("\u{1b}[2J\u{1b}[H")
             }
         }
+    }
+
+    func earlierMessages(for target: AgentHistoryTarget, before cursor: UInt64) async throws -> AgentTranscript {
+        try Task.checkCancellation()
+        guard let client, historyTargets[target.paneID] == target, generation == target.generation
+        else { throw CancellationError() }
+        let page = try await client.slowRequest(
+            target.request(before: cursor), as: AgentHistoryPage.self, timeout: 20
+        )
+        try Task.checkCancellation()
+        guard self.client === client, generation == target.generation, historyTargets[target.paneID] == target
+        else { throw CancellationError() }
+        return try page.transcript(before: cursor)
     }
 
     func sendAgentMessage(paneID: String, text: String) {
@@ -708,39 +723,44 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// Whether a credential is stored for the active workspace or saved machine.
-    var hasStoredCredential: Bool {
-        if let machine = activeMachine {
-            return (try? CredentialStore.loadMachine(machine, fallbackTokenURL: WorkspaceLocator(machine: machine).tokenURL)) != nil
+    var hasStoredCredential: Bool? {
+        do {
+            if let machine = activeMachine {
+                return try CredentialStore.loadMachine(machine, fallbackTokenURL: WorkspaceLocator(machine: machine).tokenURL) != nil
+            }
+            return try CredentialStore.load(for: workspaceURL) != nil
+        } catch {
+            return nil
         }
-        return CredentialStore.load(for: workspaceURL) != nil
     }
 
     /// Store (or, with nil, forget) this workspace or machine credential in the
     /// login Keychain and reconnect so the daemon binds the connection to it.
-    func setClientCredential(_ token: String?) {
+    func setClientCredential(_ token: String?) -> Bool {
         if let machine = activeMachine {
             guard WorkspaceLocator.loadSavedMachines().contains(where: { $0.destinationID == machine.destinationID }) else {
                 errorMessage = "The saved machine changed. Select its destination again."
-                return
+                return false
             }
             guard CredentialStore.saveMachine(token, for: machine) else {
                 errorMessage = "The credential could not be saved to the Keychain."
-                return
+                return false
             }
             holder = WorkspaceModel.defaultHolder()
             connect(toMachine: machine)
-            return
+            return true
         }
         guard CredentialStore.save(token, for: workspaceURL) else {
             errorMessage = "The credential could not be saved to the Keychain."
-            return
+            return false
         }
         holder = WorkspaceModel.defaultHolder()
         connect(to: workspaceURL)
+        return true
     }
 
     private func updateActiveMachineSummary() {
-        guard let machine = activeMachine else { return }
+        guard let machine = activeMachine, savedMachines.contains(machine) else { return }
         var needsInput = 0
         var working = 0
         for pane in panes where paneStates[pane.id] != .ended {
@@ -750,12 +770,20 @@ final class WorkspaceModel: ObservableObject {
             default: break
             }
         }
-        machineSummaries[machine.name] = MachineSummary(
+        machineSummaries[machine.destinationID] = MachineSummary(
             connected: status == .connected,
             paneCount: panes.count,
             needsInputCount: needsInput,
             workingCount: working
         )
+    }
+
+    /// A summary may arrive after an edit or switch. Match the complete
+    /// saved entry (including token file changes) and keep active status live.
+    nonisolated static func canApplyMachineProbe(
+        _ machine: SavedMachine, saved: [SavedMachine], active: SavedMachine?
+    ) -> Bool {
+        saved.contains(machine) && active?.destinationID != machine.destinationID
     }
 
     private func startMachinePolling() {
@@ -764,7 +792,7 @@ final class WorkspaceModel: ObservableObject {
             while !Task.isCancelled {
                 guard let self else { return }
                 self.reloadSavedMachines()
-                let inactive = self.savedMachines.filter { $0.name != self.activeMachine?.name }
+                let inactive = self.savedMachines.filter { $0.destinationID != self.activeMachine?.destinationID }
                 for machine in inactive {
                     if Task.isCancelled { return }
                     let locator = WorkspaceLocator(machine: machine)
@@ -774,11 +802,15 @@ final class WorkspaceModel: ObservableObject {
                         continue
                     }
                     let probeClient = DaemonIPCClient(locator: locator)
-                    if let snapshot = try? await probeClient.request(
+                    let snapshot = try? await probeClient.request(
                         ["command": .string("bootstrap_workspace")],
                         as: WorkspaceSnapshot.self,
                         backgroundProbe: true
-                    ) {
+                    )
+                    guard !Task.isCancelled, Self.canApplyMachineProbe(
+                        machine, saved: self.savedMachines, active: self.activeMachine
+                    ) else { continue }
+                    if let snapshot {
                         var needsInput = 0
                         var working = 0
                         for pane in snapshot.panes where snapshot.paneStates[pane.id] != .ended {
@@ -788,14 +820,14 @@ final class WorkspaceModel: ObservableObject {
                             default: break
                             }
                         }
-                        self.machineSummaries[machine.name] = MachineSummary(
+                        self.machineSummaries[machine.destinationID] = MachineSummary(
                             connected: true,
                             paneCount: snapshot.panes.count,
                             needsInputCount: needsInput,
                             workingCount: working
                         )
                     } else {
-                        self.machineSummaries[machine.name] = MachineSummary(connected: false)
+                        self.machineSummaries[machine.destinationID] = MachineSummary(connected: false)
                     }
                 }
                 try? await Task.sleep(for: .seconds(15))
@@ -937,6 +969,10 @@ final class WorkspaceModel: ObservableObject {
         layout = PaneLayout.reconcile(PaneLayout.parse(snapshot.layout), paneIDs: snapshot.panes.map(\.id))
 
         let liveIDs = Set(snapshot.panes.map(\.id))
+        historyTargets = snapshot.agentHistoryBefore.reduce(into: [:]) { targets, entry in
+            guard liveIDs.contains(entry.key) else { return }
+            targets[entry.key] = AgentHistoryTarget(generation: generation, paneID: entry.key, before: entry.value)
+        }
         terminals = terminals.filter { liveIDs.contains($0.key) }
         chats = chats.filter { liveIDs.contains($0.key) }
         if rebuildTerminals {
@@ -1283,6 +1319,7 @@ final class WorkspaceModel: ObservableObject {
         agentSpecs.removeValue(forKey: paneID)
         terminals.removeValue(forKey: paneID)
         chats.removeValue(forKey: paneID)
+        historyTargets.removeValue(forKey: paneID)
         chatDrafts.removeValue(forKey: paneID)
         layout = layout?.removing(paneID)
         if selectedPaneID == paneID { selectedPaneID = panes.first?.id }

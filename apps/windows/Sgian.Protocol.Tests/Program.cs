@@ -26,6 +26,7 @@ var tests = new (string Name, Action Body)[]
 {
     ("Named-pipe endpoint parsing", PipeEndpointParsing),
     ("Agent stream reduction and replay dedupe", AgentStreamReduction),
+    ("Earlier agent messages preserve live state and page exclusively", EarlierAgentHistory),
     ("Prompt persistence and correlated optimistic echoes", UserPromptReplay),
     ("Permission lifecycle", PermissionLifecycle),
     ("Workspace defaults", WorkspaceDefaults),
@@ -68,6 +69,45 @@ if (failures.Count > 0)
 
 Console.WriteLine($"Sgian.Protocol: {tests.Length} checks passed");
 return 0;
+
+static void EarlierAgentHistory()
+{
+    var snapshot = JsonSerializer.Deserialize<WorkspaceSnapshot>("""
+        {"agent_history_before":{"pane-1":40,"pane-2":0}}
+        """)!;
+    Equal(0, new WorkspaceSnapshot().AgentHistoryBefore.Count);
+    var before = snapshot.AgentHistoryBefore["pane-1"];
+    var request = AgentHistoryPage.Request("pane-1", before);
+    Equal("agent_history", request["command"]);
+    Equal("pane-1", request["pane_id"]);
+    Equal(40UL, request["before_seq"]);
+    Equal(false, AgentHistoryPage.Request("pane-2", snapshot.AgentHistoryBefore["pane-2"]).ContainsKey("before_seq"));
+
+    var live = new AgentChatState();
+    live.Apply(Json("""{"seq":40,"kind":"user_message","text":"current"}"""));
+    live.Apply(Json("""{"seq":41,"kind":"permission_request","request_id":"live","tool_name":"active"}"""));
+    var page = JsonSerializer.Deserialize<AgentHistoryPage>("""
+        {"events":[{"seq":36,"kind":"text_delta","text":"earlier"},
+                   {"seq":37,"kind":"text_delta","text":" response"},
+                   {"seq":38,"kind":"permission_request","request_id":"stale","tool_name":"old"}],
+         "has_more":true}
+        """)!;
+    var history = page.Read(before);
+    Equal("earlier response", history.Messages.Single().Text);
+    Equal(36UL, history.NextBefore);
+    Equal(36UL, AgentHistoryPage.Request("pane-1", history.NextBefore!.Value)["before_seq"]);
+    Equal("live", live.PendingPermission?.RequestId);
+    Equal(41UL, live.LastSequence);
+    Equal(true, live.Busy);
+    Equal("current", live.Messages.Single().Text);
+    live.Apply(Json("""{"seq":42,"kind":"turn_complete"}"""));
+    Equal(false, live.Busy);
+    Equal("earlier response", history.Messages.Single().Text);
+    Equal(null, (page with { HasMore = false }).Read(0).NextBefore);
+    Throws<DaemonProtocolException>(() => page.Read(38));
+    Throws<DaemonProtocolException>(() => (page with { Events = [] }).Read(before));
+    Throws<DaemonProtocolException>(() => (page with { Events = page.Events.Reverse().ToList() }).Read(before));
+}
 
 static void UserPromptReplay()
 {
@@ -526,6 +566,13 @@ static void WorkspaceDefaults()
 
 static void CredentialRecovery()
 {
+    Equal<string?>(null, CredentialEditor.FindVaultEntry<string>(() =>
+        throw new System.Runtime.InteropServices.COMException("missing", unchecked((int)0x80070490))));
+    Throws<DaemonProtocolException>(() => CredentialEditor.FindVaultEntry<string>(() => throw new UnauthorizedAccessException()));
+    Throws<DaemonProtocolException>(() => CredentialEditor.FindVaultEntry<string>(() => throw new IOException()));
+    foreach (var malformed in new[] { null, "", "  ", "line\nbreak", new string('x', 4097) })
+        Throws<DaemonProtocolException>(() => CredentialEditor.ValidatePassword(malformed));
+    Equal("reader", CredentialEditor.ValidatePassword(" reader "));
     var target = Guid.NewGuid();
     string? stored = "expired";
     Task Save(string? token) { stored = token; return Task.CompletedTask; }
@@ -624,15 +671,48 @@ static void SavedMachinesAndLoopbackTransport()
         try { Directory.Delete(tempDir, recursive: true); } catch { /* best effort */ }
     }
 
-    // 3. Live DaemonClient handshake, request, and subscription over tcp_loopback.
+    // 3. A port number alone never authorizes sending a credential.
+    RejectUnverifiedLoopbackAsync().GetAwaiter().GetResult();
     RunLoopbackRoundTripAsync().GetAwaiter().GetResult();
+}
+
+static async Task RejectUnverifiedLoopbackAsync()
+{
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    using var current = System.Diagnostics.Process.GetCurrentProcess();
+    foreach (var pin in new TunnelProcess?[] { null, new(current.Id, current.StartTime.ToFileTimeUtc() - 1) })
+    {
+        var endpoint = new NativeIpcEndpoint
+        {
+            Transport = "tcp_loopback",
+            Endpoint = listener.LocalEndpoint.ToString()!,
+            TunnelProcess = pin,
+        };
+        var connecting = DaemonClient.ConnectEndpointAsync(endpoint, "", "fixture", timeout.Token);
+        using var accepted = await listener.AcceptTcpClientAsync(timeout.Token);
+        Equal(0, await accepted.GetStream().ReadAsync(new byte[1], timeout.Token));
+        try
+        {
+            await using var client = await connecting;
+            throw new Exception("An unverified tunnel accepted a connection");
+        }
+        catch (DaemonProtocolException) { }
+    }
 }
 
 static async Task RunLoopbackRoundTripAsync()
 {
-    using var listener = new TcpListener(IPAddress.Loopback, 0);
-    listener.Start();
-    var boundPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+    // Positive verification uses the real Windows TCP ownership table. On
+    // other platforms still exercise both IPC handshakes over a Unix socket.
+    var windows = OperatingSystem.IsWindows();
+    using var current = System.Diagnostics.Process.GetCurrentProcess();
+    using var listener = new Socket(windows ? AddressFamily.InterNetwork : AddressFamily.Unix,
+        SocketType.Stream, windows ? ProtocolType.Tcp : ProtocolType.Unspecified);
+    listener.Bind(windows ? new IPEndPoint(IPAddress.Loopback, 0)
+        : new UnixDomainSocketEndPoint($"/tmp/sgian-test-{Guid.NewGuid():N}.sock"));
+    listener.Listen();
     using var stopCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 
     var serverTask = Task.Run(async () =>
@@ -640,8 +720,8 @@ static async Task RunLoopbackRoundTripAsync()
         // Serve two connections: (1) initial ping from ConnectEndpointAsync, (2) SubscribeAsync.
         for (var connIndex = 0; connIndex < 2; connIndex++)
         {
-            using var socket = await listener.AcceptTcpClientAsync(stopCts.Token);
-            await using var stream = socket.GetStream();
+            using var socket = await listener.AcceptAsync(stopCts.Token);
+            await using var stream = new NetworkStream(socket, ownsSocket: false);
             using var reader = new StreamReader(stream, new UTF8Encoding(false), false, 4096, leaveOpen: true);
             await using var writer = new StreamWriter(stream, new UTF8Encoding(false), 4096, leaveOpen: true)
             {
@@ -678,8 +758,9 @@ static async Task RunLoopbackRoundTripAsync()
 
     var endpoint = new NativeIpcEndpoint
     {
-        Transport = "tcp_loopback",
-        Endpoint = $"127.0.0.1:{boundPort}",
+        Transport = windows ? "tcp_loopback" : "unix_socket",
+        Endpoint = listener.LocalEndPoint!.ToString()!,
+        TunnelProcess = windows ? new TunnelProcess(current.Id, current.StartTime.ToFileTimeUtc()) : null,
         TokenPath = "",
         Workspace = @"C:\Users\op\repo",
         WorkspaceKey = "machine:winbox",
@@ -715,6 +796,8 @@ static async Task RunLoopbackRoundTripAsync()
     }
     Equal("win-remote", createdPaneTitle);
     await serverTask;
+    await client.DisposeAsync();
+    Throws<ObjectDisposedException>(() => client.SubscribeAsync(_ => Task.CompletedTask).GetAwaiter().GetResult());
 }
 
 static JsonElement Json(string json)

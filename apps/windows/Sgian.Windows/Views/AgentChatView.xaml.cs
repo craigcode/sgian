@@ -12,6 +12,9 @@ public sealed partial class AgentChatView : UserControl
     private WorkspaceViewModel? _workspace;
     private PaneViewModel? _pane;
     private IReadOnlyList<QueuedPrompt> _shownQueue = Array.Empty<QueuedPrompt>();
+    private EarlierAgentMessages? _history;
+    private ulong? _historyStart;
+    private bool _loadingHistory;
 
     public AgentChatView()
     {
@@ -29,8 +32,30 @@ public sealed partial class AgentChatView : UserControl
     {
         if (_workspace is null || _pane is null) return;
         var chat = _workspace.ChatFor(_pane.Id);
+        if (_historyStart != _pane.AgentHistoryBefore)
+        {
+            _historyStart = _pane.AgentHistoryBefore;
+            _history = null;
+        }
+        HistoryBar.Visibility = _historyStart.HasValue ? Visibility.Visible : Visibility.Collapsed;
+        EarlierButton.IsEnabled = !_loadingHistory && (_history is null || _history.NextBefore.HasValue);
+        LiveButton.Visibility = _history is null ? Visibility.Collapsed : Visibility.Visible;
+        LiveButton.IsEnabled = !_loadingHistory;
+        ComposerBar.Visibility = _history is null ? Visibility.Visible : Visibility.Collapsed;
+        if (_history is { } page)
+        {
+            // Keep the page and scroll position stable as live events arrive.
+            var heading = _loadingHistory ? "Loading earlier messages…"
+                : page.Messages.Count == 0 ? "No messages on this page"
+                : page.NextBefore.HasValue ? "Earlier messages" : "Start of saved history";
+            SessionStatus.Text = $"{heading} · Read-only · Live agent · {BuildStatus(chat)}";
+            PermissionCard.Visibility = Visibility.Collapsed;
+            PermissionModeNotice.Visibility = Visibility.Collapsed;
+            QueueScroller.Visibility = Visibility.Collapsed;
+            return;
+        }
         Messages.ItemsSource = chat.Messages.ToList();
-        SessionStatus.Text = BuildStatus(chat);
+        SessionStatus.Text = _loadingHistory ? "Loading earlier messages…" : BuildStatus(chat);
         PermissionModeNotice.Text = $"Permission mode: {_workspace.PermissionMode}. Tools may run without asking.";
         PermissionModeNotice.Visibility = _workspace.PermissionMode == "manual" ? Visibility.Collapsed : Visibility.Visible;
         PermissionCard.Visibility = chat.PendingPermission is null ? Visibility.Collapsed : Visibility.Visible;
@@ -53,13 +78,45 @@ public sealed partial class AgentChatView : UserControl
         }
     }
 
+    private async void Earlier_Click(object sender, RoutedEventArgs e)
+    {
+        if (_workspace is null || _pane is null || _loadingHistory) return;
+        var cursor = _history is null ? _historyStart : _history.NextBefore;
+        if (cursor is not { } before) return;
+        var start = _historyStart;
+        var generation = _workspace.Generation;
+        _loadingHistory = true;
+        Refresh();
+        var page = await _workspace.EarlierMessagesAsync(_pane, before);
+        _loadingHistory = false;
+        if (_workspace.Generation != generation || !_workspace.Panes.Contains(_pane)) return;
+        if (page is not null && _pane.AgentHistoryBefore == start)
+        {
+            _history = page;
+            Messages.ItemsSource = page.Messages;
+            if (Messages.Items.Count > 0) Messages.ScrollIntoView(Messages.Items[0]);
+        }
+        Refresh();
+        if (IsLoaded)
+        {
+            (EarlierButton.IsEnabled ? EarlierButton : LiveButton).Focus(FocusState.Programmatic);
+        }
+    }
+
+    private void Live_Click(object sender, RoutedEventArgs e)
+    {
+        _history = null;
+        Refresh();
+        Composer.Focus(FocusState.Programmatic);
+    }
+
     /// <summary>Rebuild the queue rows when the queue changed (not on every keystroke).</summary>
     private void RefreshQueue(IReadOnlyList<QueuedPrompt> queue)
     {
+        QueueScroller.Visibility = queue.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
         if (queue.SequenceEqual(_shownQueue)) return;
         _shownQueue = queue.ToList();
         QueuePanel.Children.Clear();
-        QueueScroller.Visibility = queue.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
         for (var index = 0; index < queue.Count; index++)
         {
             var prompt = queue[index];

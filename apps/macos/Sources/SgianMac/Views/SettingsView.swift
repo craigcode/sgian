@@ -119,26 +119,30 @@ struct SettingsView: View {
                         Text("The credential comes from SGIAN_CLIENT_TOKEN in this app’s environment and overrides the Keychain.")
                             .font(.caption).foregroundStyle(.secondary)
                     } else {
+                        let stored = model.hasStoredCredential
                         SecureField("Client credential (sgc_…, from `sgian ctl identity issue`)", text: $credential)
                         HStack {
                             Button("Use Credential") {
-                                model.setClientCredential(credential)
+                                let saved = model.setClientCredential(credential)
                                 credential = ""
-                                message = "Credential stored in the login Keychain; reconnecting."
+                                message = saved ? "Credential stored in the login Keychain. Reconnecting."
+                                    : (model.errorMessage ?? "The credential could not be saved.")
                             }
                             .disabled(credential.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            if model.hasStoredCredential {
+                            if stored != false {
                                 Button("Forget Keychain Credential") {
-                                    model.setClientCredential(nil)
-                                    message = "Keychain credential removed; reconnecting."
+                                    message = model.setClientCredential(nil) ? "Keychain credential removed. Reconnecting."
+                                        : (model.errorMessage ?? "The credential could not be removed.")
                                 }
                             }
                         }
-                        Text(model.hasStoredCredential
-                             ? "A client credential is configured for this target; the daemon attributes your input and leases to it."
-                             : (model.activeMachine != nil
-                                ? "Remote targets require a scoped client credential (`sgian ctl identity issue`)."
-                                : "Without a credential this Mac connects with the workspace token as \(WorkspaceModel.defaultHolder())."))
+                        Text(stored.map { configured in
+                            configured
+                                ? "A client credential is configured for this target. The daemon attributes your input and leases to it."
+                                : (model.activeMachine != nil
+                                    ? "Remote targets require a scoped client credential (`sgian ctl identity issue`)."
+                                    : "Without a credential this Mac connects with the workspace token as \(WorkspaceModel.defaultHolder()).")
+                        } ?? "The saved credential could not be read. Check access to the login Keychain or the configured token file.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }

@@ -42,9 +42,9 @@ struct SidebarView: View {
                         ForEach(model.savedMachines) { machine in
                             MachineRow(
                                 machine: machine,
-                                isActive: model.activeMachine?.name == machine.name,
-                                summary: model.machineSummaries[machine.name],
-                                activeStatus: model.activeMachine?.name == machine.name ? model.status : nil,
+                                isActive: model.activeMachine?.destinationID == machine.destinationID,
+                                summary: model.machineSummaries[machine.destinationID],
+                                activeStatus: model.activeMachine?.destinationID == machine.destinationID ? model.status : nil,
                                 action: { model.connect(toMachine: machine) }
                             )
                         }

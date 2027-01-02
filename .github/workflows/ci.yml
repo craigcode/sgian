@@ -317,7 +317,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: Windows transport and launcher unit tests
         working-directory: src-tauri
-        run: cargo test --locked --lib -- windows_pipe_tests agent_command_argv_ ssm_windows_capture_helper_is_native
+        run: cargo test --locked --lib -- windows_pipe_tests agent_command_argv_ ssm_windows_capture_helper_is_native worktree::windows_
       - name: Windows saved tunnel identity and cleanup
         working-directory: src-tauri
         run: cargo test --locked --lib machines::windows_tunnel::tests

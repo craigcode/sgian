@@ -43,10 +43,24 @@ fn remote_urls_name_their_github_repository() {
 }
 
 #[test]
+fn expired_git_budget_reaches_staging_and_message_file_lookup() {
+    let test = TestRepo::new();
+    let git = Git::at(&test.repo).deadline(Some(Instant::now()));
+    let expired = crate::git::GIT_TIMED_OUT;
+    assert_eq!(
+        git.output(["diff", "--cached", "--quiet"]).unwrap_err(),
+        expired
+    );
+    assert_eq!(ship::message_file(&git, "unused").unwrap_err(), expired);
+    assert_eq!(git.commit_id("HEAD").unwrap_err(), expired);
+}
+
+#[test]
 fn temporary_commit_and_pr_files_are_private_and_distinct() {
     let test = TestRepo::new();
-    let first = ship::message_file(&test.repo, "first").unwrap();
-    let second = ship::message_file(&test.repo, "second").unwrap();
+    let git = Git::at(&test.repo);
+    let first = ship::message_file(&git, "first").unwrap();
+    let second = ship::message_file(&git, "second").unwrap();
     assert_ne!(first.path(), second.path());
     let path = first.path().to_owned();
     assert_eq!(fs::read_to_string(&path).unwrap(), "first");
@@ -269,7 +283,11 @@ fn commit_takes_every_change_or_only_the_staged_ones() {
     assert_eq!(committed.commit, commit_id(wt, "HEAD").unwrap());
     let body = Git::at(wt).run(["log", "-1", "--format=%B"]).unwrap();
     assert_eq!(body.trim_end(), "Change the readme\n\nAnd add a file.");
-    assert!(!git::git_dir(wt).unwrap().join("SGIAN_COMMIT_MSG").exists());
+    assert!(!Git::at(wt)
+        .git_dir()
+        .unwrap()
+        .join("SGIAN_COMMIT_MSG")
+        .exists());
 
     let error = ship::commit(wt, "again", true).unwrap_err();
     assert!(error.contains("nothing to commit"), "{error}");

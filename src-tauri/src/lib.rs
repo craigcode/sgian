@@ -526,6 +526,10 @@ pub struct WorkspaceSnapshot {
     /// history without the raw JSONL log. Additive like `agent_states`.
     #[serde(default)]
     pub agent_events: HashMap<String, Vec<Value>>,
+    /// Exclusive cursor for each clipped replay. Zero requests the newest
+    /// page when even the most recent event could not fit.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub agent_history_before: HashMap<String, u64>,
     /// Provider/model identity for agent panes. This is a separate map rather
     /// than fields on Pane so older clients continue to deserialize Pane
     /// objects byte-for-byte.
@@ -563,6 +567,16 @@ impl WorkspaceSnapshot {
         // Keep every queue entry and its removal id. Only the snapshot's
         // preview is shortened. The live prompt is never modified.
         let mut histories = std::mem::take(&mut self.agent_events);
+        // Reserve the worst-case cursor sizes before dividing the budget.
+        let clipped = std::mem::take(&mut self.agent_history_before);
+        for id in histories.keys().chain(clipped.keys()) {
+            self.agent_history_before.insert(id.clone(), u64::MAX);
+        }
+        for (id, cursor) in &clipped {
+            if !histories.contains_key(id) {
+                self.agent_history_before.insert(id.clone(), *cursor);
+            }
+        }
         if encoded_size(&self.agent_queues)? > LIMIT / 4 || encoded_size(&self)? > LIMIT {
             for prompt in self.agent_queues.values_mut().flatten() {
                 if prompt.text.len() > 512 {
@@ -594,6 +608,15 @@ impl WorkspaceSnapshot {
                 }
                 bytes += next;
                 start -= 1;
+            }
+            if start > 0 || clipped.contains_key(&pane.id) {
+                let before = events
+                    .get(start)
+                    .and_then(|e| e["seq"].as_u64())
+                    .unwrap_or_default();
+                self.agent_history_before.insert(pane.id.clone(), before);
+            } else {
+                self.agent_history_before.remove(&pane.id);
             }
             if start != events.len() {
                 remaining -= bytes;
@@ -725,6 +748,10 @@ struct PersistedWorkspace {
     /// restart does not silently forget who was in control. Additive.
     #[serde(default)]
     leases: HashMap<String, HeldLease>,
+    /// Keep the high-water mark even after the final release. Legacy files
+    /// did not retain released generations, so migrate above old counters.
+    #[serde(default = "now_millis")]
+    lease_generation: u64,
     /// Named pane groups; additive.
     #[serde(default)]
     projects: HashMap<String, Project>,
@@ -2593,6 +2620,7 @@ impl PaneRegistry {
             pane_states: HashMap::new(),
             agent_states: HashMap::new(),
             agent_events: HashMap::new(),
+            agent_history_before: HashMap::new(),
             agent_specs: HashMap::new(),
             leases: HashMap::new(),
             projects: HashMap::new(),
@@ -2958,6 +2986,7 @@ mod ledger;
 use ledger::*;
 mod acp;
 mod checkpoint;
+mod child_pipe;
 mod codex_app_server;
 mod git;
 mod gitdiff;
@@ -3109,9 +3138,9 @@ struct DaemonServer {
     /// Registration and revocation take the router's subscriber lock last.
     clients: Mutex<ClientsFile>,
     clients_path: PathBuf,
-    /// The next lease generation (see `HeldLease::generation`); seeded above
-    /// every persisted lease so numbers never repeat across restarts.
-    next_lease_generation: AtomicU64,
+    /// Highest committed generation, also persisted on release and close.
+    /// Only commit_lease advances it under the persistence and lease guards.
+    lease_generation: AtomicU64,
 }
 
 struct ActiveAgentControl<'a> {
@@ -3137,6 +3166,15 @@ struct PendingWorkspace<'a> {
     snapshot: PersistedWorkspace,
     leases: MutexGuard<'a, HashMap<String, HeldLease>>,
     _persist: MutexGuard<'a, ()>,
+}
+
+impl PendingWorkspace<'_> {
+    fn next_lease_generation(&self) -> Result<u64, String> {
+        self.snapshot
+            .lease_generation
+            .checked_add(1)
+            .ok_or_else(|| "lease generation exhausted".to_string())
+    }
 }
 
 /// Removes a pane's in-flight spawn marker and wakes any ensure/restart
@@ -3338,16 +3376,13 @@ impl DaemonServer {
         let policy_is_auto = config.restore_policy_effective() == "auto_respawn";
         let should_spawn_on_bootstrap = !restored_from_disk || policy_is_auto;
 
+        let lease_generation = leases.values().fold(loaded.lease_generation, |high, held| {
+            high.max(held.generation)
+        });
         let leases: HashMap<String, HeldLease> = leases
             .into_iter()
             .filter(|(pane_id, _)| live_pane_ids.contains(pane_id))
             .collect();
-        let next_lease_generation = leases
-            .values()
-            .map(|held| held.generation)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
         // Shared with the router so `pane.ended` can name the holder at exit.
         let leases = Arc::new(Mutex::new(leases));
         router.set_leases(Arc::clone(&leases));
@@ -3362,7 +3397,7 @@ impl DaemonServer {
             // A hand-edited lease for a pane that no longer exists must not be
             // resurrected (same filter as the agent marks above).
             leases,
-            next_lease_generation: AtomicU64::new(next_lease_generation),
+            lease_generation: AtomicU64::new(lease_generation),
             workspace_key: ws_key,
             cwd: cwd_for_notes,
             notes_watch: Mutex::new(notes_watch),
@@ -3756,19 +3791,13 @@ impl DaemonServer {
             }
             return Ok(result);
         }
-        if page.is_some() {
-            return Err("ledger paging requires verify".into());
-        }
-        let capped_limit = if limit == 0 {
-            0
+        // Preserve the legacy one-frame response for small unpaged calls.
+        let budget = if page.is_some() {
+            LEDGER_PAGE_BYTES
         } else {
-            limit.min(PROJECT_LEDGER_MAX_LIMIT)
+            LEDGER_FRAME_BUDGET
         };
-        let records = read_ledger_tail(&path, capped_limit);
-        Ok(json!({
-            "pane_id": pane_id,
-            "records": records,
-        }))
+        list_ledger_page(&path, pane_id, page.unwrap_or_default(), limit, budget)
     }
 
     fn handle_session_event(
@@ -4562,6 +4591,11 @@ impl DaemonServer {
                 "every open pane is in worktree '{name}', and one pane must stay open; open a pane elsewhere first"
             ));
         }
+        // The removed worktree might itself be the caller's checkout.
+        // Pin its checkpoint refs now and clean them up through the main
+        // checkout only after git confirms that removal succeeded.
+        let main = worktree::main_checkout(&repo)?;
+        let checkpoints = checkpoint::list_in(&main, &path)?;
         // A pane left running in a deleted directory can do nothing useful,
         // and on Windows its open handle would block the removal. Each one's
         // ledger keeps why it went.
@@ -4573,10 +4607,15 @@ impl DaemonServer {
             );
             self.close_pane_now(pane_id)?;
         }
-        // The checkpoints go with the worktree: their refs would otherwise
-        // keep its snapshots alive in the repository for good.
-        let checkpoints_cleared = checkpoint::clear(&path).unwrap_or(0);
         let removed = worktree::remove(&root, &repo, name, force, delete_branch)?;
+        let checkpoints_cleared = checkpoint::clear_refs(&main, &path, &checkpoints)
+            .inspect_err(|_| {
+                tracing::warn!(
+                    event = "checkpoint_cleanup_failed",
+                    "worktree removed but checkpoint cleanup was incomplete"
+                )
+            })
+            .ok();
         tracing::info!(
             workspace_key = %self.workspace_key,
             event = "worktree_remove",
@@ -4587,7 +4626,7 @@ impl DaemonServer {
             "worktree removed"
         );
         let ledger = self.ledger_git(
-            &repo,
+            &main,
             None,
             "worktree.removed",
             json!({
@@ -5024,10 +5063,11 @@ impl DaemonServer {
             }
             let delivered_bytes = match pane_kinds.get(pane_id).copied() {
                 Some(PaneKind::Shell) => {
-                    let wrote = self.lock_terminals().is_ok_and(|terminals| {
-                        terminals.is_live(pane_id)
-                            && terminals.write_to_pane(pane_id, &shell_input).is_ok()
-                    });
+                    // Recheck immediately before enqueue. A notes prompt
+                    // must never be mirrored to unrelated panes.
+                    let wrote = self
+                        .send_shell_input(Some(pane_id), &shell_input, None, None, false)
+                        .is_ok();
                     wrote.then_some(shell_input.len())
                 }
                 Some(PaneKind::Agent) => {
@@ -5959,8 +5999,7 @@ impl DaemonServer {
             DaemonRequest::Broadcast { input } => {
                 // A broadcast has no holder, so every held pane is skipped
                 // rather than the whole broadcast refused.
-                let skip = self.panes_held_by_others(None)?;
-                let written = self.lock_terminals()?.write_to_live_except(&input, &skip);
+                let written = self.send_shell_input(None, &input, None, None, true)?;
                 Ok(json!({ "panes": written }))
             }
             DaemonRequest::SetSyncInput { enabled } => {
@@ -6661,11 +6700,6 @@ impl DaemonServer {
         Ok(json!(entries))
     }
 
-    /// Write input to a pane, mirroring it to all live panes when synchronize-input is on.
-    /// `holder` attributes the write to a keyboard-lease holder (None = the
-    /// legacy unattributed path). The lease gate runs BEFORE the terminal lock
-    /// and the lease map is a leaf lock, so lock order stays
-    /// registry → terminals with leases only ever taken alone.
     fn write_input(
         &self,
         pane_id: &str,
@@ -6674,25 +6708,45 @@ impl DaemonServer {
         generation: Option<u64>,
     ) -> Result<(), String> {
         self.ensure_pane_exists(pane_id)?;
-        if self.sync_input.load(Ordering::SeqCst) {
-            // Mirrored input skips panes held by someone else rather than
-            // refusing the whole write; the target pane itself is still gated.
-            self.check_lease_write(pane_id, holder, generation)?;
-            let skip = self.panes_held_by_others(holder)?;
-            let written = self.lock_terminals()?.write_to_live_except(data, &skip);
-            for written_pane in &written {
-                self.note_lease_write(written_pane, data.len());
-            }
-            Ok(())
-        } else {
-            self.check_lease_write(pane_id, holder, generation)?;
-            self.lock_terminals()?.write_to_pane(pane_id, data)?;
-            self.note_lease_write(pane_id, data.len());
-            if is_interrupt_key(data) {
-                self.router.note_interrupt_key(pane_id);
-            }
-            Ok(())
+        let mirror = self.sync_input.load(Ordering::SeqCst);
+        self.send_shell_input(Some(pane_id), data, holder, generation, mirror)?;
+        if !mirror && is_interrupt_key(data) {
+            self.router.note_interrupt_key(pane_id);
         }
+        Ok(())
+    }
+
+    /// Lock terminals before leases, as in prepare_workspace. The queue
+    /// uses try_send, so the lease guard spans authorization, enqueue and
+    /// accounting without waiting for the PTY to consume input. A broadcast
+    /// has no target or holder. Mirror sends also gate the named target.
+    fn send_shell_input(
+        &self,
+        target: Option<&str>,
+        data: &str,
+        holder: Option<&str>,
+        generation: Option<u64>,
+        mirror: bool,
+    ) -> Result<Vec<String>, String> {
+        self.expire_idle_agent_leases();
+        let policy = self.lease_policy();
+        let terminals = self.lock_terminals()?;
+        let mut leases = self.lock_leases()?;
+        if let Some(pane_id) = target {
+            Self::check_lease_write(policy, &mut leases, pane_id, holder, generation)?;
+            if !mirror {
+                terminals.write_to_pane(pane_id, data)?;
+                self.note_lease_write(&mut leases, pane_id, data.len());
+                return Ok(Vec::new());
+            }
+        }
+        let written = terminals.write_to_live_if(data, |pane_id| {
+            can_write(policy, leases.get(pane_id), holder).is_ok()
+        });
+        for pane_id in &written {
+            self.note_lease_write(&mut leases, pane_id, data.len());
+        }
+        Ok(written)
     }
 
     // ----- Keyboard lease handlers (docs/design/keyboard-lease-and-ledger.md) -----
@@ -6729,8 +6783,8 @@ impl DaemonServer {
     /// left untouched for `mcp_lease_idle_secs`: an agent that forgot to
     /// release, or whose session ended, must not hold a pane for good. The
     /// clock restarts on each write and each prompt sent to the pane. Each
-    /// lapse is a `lease.revoked` record by `daemon`. Runs on a timer and
-    /// before every lease read, so nobody sees a lease that has lapsed.
+    /// lapse is a `lease.revoked` record by `daemon`. On a failed commit,
+    /// keep the current holder and retry on the next read or timer tick.
     pub(crate) fn expire_idle_agent_leases(&self) {
         let Some(idle) = self
             .config
@@ -6742,65 +6796,85 @@ impl DaemonServer {
         };
         let now = now_millis();
         let idle_ms = idle.as_millis().min(u64::MAX as u128) as u64;
-        let lapsed: Vec<(String, HeldLease)> = {
-            let Ok(mut leases) = self.lock_leases() else {
+        let expired = |held: &HeldLease| {
+            held.holder.starts_with(mcp::MCP_HOLDER_PREFIX)
+                && now.saturating_sub(held.last_input_ms.unwrap_or(0).max(held.since_ms)) >= idle_ms
+        };
+        // Avoid snapshotting the whole workspace on every input. Drop the
+        // read guard before acquiring the outer persistence lock.
+        let candidates: Vec<_> = {
+            let Ok(leases) = self.lock_leases() else {
                 return;
             };
-            let Ok(active) = self.active_agent_controls.lock() else {
-                return;
-            };
-            let panes: Vec<String> = leases
+            leases
                 .iter()
-                .filter(|(pane_id, held)| {
-                    !active.contains_key(*pane_id)
-                        && held.holder.starts_with(mcp::MCP_HOLDER_PREFIX)
-                        && now.saturating_sub(held.last_input_ms.unwrap_or(0).max(held.since_ms))
-                            >= idle_ms
-                })
-                .map(|(pane_id, _)| pane_id.clone())
-                .collect();
-            panes
-                .into_iter()
-                .filter_map(|pane_id| leases.remove(&pane_id).map(|held| (pane_id, held)))
+                .filter(|(_, held)| expired(held))
+                .map(|(pane, held)| (pane.clone(), held.generation))
                 .collect()
         };
-        if lapsed.is_empty() {
-            return;
-        }
-        let minutes = idle.as_secs().div_ceil(60);
-        for (pane_id, held) in &lapsed {
-            let why = format!("no input for {minutes} min");
-            let _ = self.ledger_record(
-                pane_id,
-                "lease.revoked",
-                json!({
-                    "holder": held.holder,
+        for (pane_id, generation) in candidates {
+            let result = (|| -> Result<(), String> {
+                let mut pending = self.prepare_workspace()?;
+                let Some(held) = pending
+                    .leases
+                    .get(&pane_id)
+                    .filter(|held| held.generation == generation && expired(held))
+                else {
+                    return Ok(());
+                };
+                if self
+                    .active_agent_controls
+                    .lock()
+                    .map_err(|_| "agent control lock poisoned")?
+                    .contains_key(&pane_id)
+                {
+                    return Ok(());
+                }
+                let holder = held.holder.clone();
+                let why = format!("no input for {} min", idle.as_secs().div_ceil(60));
+                let payload = json!({
+                    "holder": holder,
                     "by": "daemon",
                     "why": why,
                     "held_ms": now.saturating_sub(held.since_ms),
                     "writes": held.writes,
                     "bytes_typed": held.bytes_typed,
                     "refused_writes": held.refused_writes,
-                }),
-            );
-            tracing::info!(
-                workspace_key = %self.workspace_key,
-                pane_id = %pane_id,
-                event = "lease_lapsed",
-                holder = %held.holder,
-                "idle agent keyboard lease taken back"
-            );
-            self.router.broadcast(&DaemonEvent::LeaseState {
-                pane_id: pane_id.clone(),
-                transition: LeaseTransition::Revoked,
-                generation: None,
-                holder: None,
-                since_ms: None,
-                note: Some(why),
-                why: None,
-            });
+                });
+                self.commit_lease(
+                    &mut pending,
+                    &pane_id,
+                    None,
+                    vec![("lease.revoked", payload)],
+                )?;
+                drop(pending.leases);
+                tracing::info!(
+                    workspace_key = %self.workspace_key,
+                    pane_id = %pane_id,
+                    event = "lease_lapsed",
+                    holder = %holder,
+                    "idle agent keyboard lease taken back"
+                );
+                self.router.broadcast(&DaemonEvent::LeaseState {
+                    pane_id: pane_id.clone(),
+                    transition: LeaseTransition::Revoked,
+                    generation: None,
+                    holder: None,
+                    since_ms: None,
+                    note: Some(why),
+                    why: None,
+                });
+                Ok(())
+            })();
+            if let Err(error) = result {
+                tracing::warn!(
+                    event = "lease_expiry_failed",
+                    pane_id = %pane_id,
+                    error = %error,
+                    "idle lease retained, will retry"
+                );
+            }
         }
-        let _ = self.persist();
     }
 
     /// Restart a held pane's idle clock without counting a write: a prompt
@@ -6845,29 +6919,6 @@ impl DaemonServer {
         }
     }
 
-    /// Panes whose keyboard is held by someone other than `holder`.
-    fn panes_held_by_others(&self, holder: Option<&str>) -> Result<HashSet<String>, String> {
-        let leases = self.lock_leases()?;
-        Ok(leases
-            .iter()
-            .filter(|(_, held)| holder != Some(held.holder.as_str()))
-            .map(|(pane_id, _)| pane_id.clone())
-            .collect())
-    }
-
-    /// Gate one write against the pane's lease. A refusal bumps the holder's
-    /// `refused_writes` counter so the eventual release record shows how often
-    /// someone else tried to type while the pane was held.
-    fn check_lease_write(
-        &self,
-        pane_id: &str,
-        holder: Option<&str>,
-        generation: Option<u64>,
-    ) -> Result<(), String> {
-        self.authorize_lease_write(pane_id, holder, generation)
-            .map(drop)
-    }
-
     fn begin_agent_control(
         &self,
         pane_id: &str,
@@ -6877,7 +6928,25 @@ impl DaemonServer {
         // Register under the same lock used to check ownership. The guard
         // allows concurrent controls (including interrupt) without holding
         // the global leases lock while spawning or talking to providers.
-        let _leases = self.authorize_lease_write(pane_id, holder.as_deref(), lease.generation)?;
+        self.expire_idle_agent_leases();
+        let policy = self.lease_policy();
+        let mut leases = self.lock_leases()?;
+        Self::check_lease_write(
+            policy,
+            &mut leases,
+            pane_id,
+            holder.as_deref(),
+            lease.generation,
+        )?;
+        self.pin_lease(pane_id, &leases)
+    }
+
+    /// Register under the same lease guard that validated the operation.
+    fn pin_lease(
+        &self,
+        pane_id: &str,
+        _leases: &MutexGuard<'_, HashMap<String, HeldLease>>,
+    ) -> Result<ActiveAgentControl<'_>, String> {
         let mut active = self
             .active_agent_controls
             .lock()
@@ -6889,19 +6958,19 @@ impl DaemonServer {
         })
     }
 
-    fn authorize_lease_write(
-        &self,
+    /// Callers keep the checked lease locked until the write is queued
+    /// or an agent control has been registered under the same guard.
+    fn check_lease_write(
+        policy: LeasePolicy,
+        leases: &mut HashMap<String, HeldLease>,
         pane_id: &str,
         holder: Option<&str>,
         generation: Option<u64>,
-    ) -> Result<MutexGuard<'_, HashMap<String, HeldLease>>, String> {
-        self.expire_idle_agent_leases();
-        let policy = self.lease_policy();
-        let mut leases = self.lock_leases()?;
+    ) -> Result<(), String> {
         let verdict = can_write(policy, leases.get(pane_id), holder)
             .and_then(|_| check_generation(leases.get(pane_id), generation));
         match verdict {
-            Ok(()) => Ok(leases),
+            Ok(()) => Ok(()),
             Err(refusal) => {
                 if let Some(held) = leases.get_mut(pane_id) {
                     held.refused_writes = held.refused_writes.saturating_add(1);
@@ -6914,14 +6983,17 @@ impl DaemonServer {
     /// Count an accepted write against the pane's lease (no-op when unheld).
     /// Counters reach workspace.json on the lazy-persist cadence, never per
     /// keystroke.
-    fn note_lease_write(&self, pane_id: &str, bytes: usize) {
-        if let Ok(mut leases) = self.lock_leases() {
-            if let Some(held) = leases.get_mut(pane_id) {
-                held.writes = held.writes.saturating_add(1);
-                held.bytes_typed = held.bytes_typed.saturating_add(bytes as u64);
-                held.last_input_ms = Some(now_millis());
-                self.dirty.store(true, Ordering::SeqCst);
-            }
+    fn note_lease_write(
+        &self,
+        leases: &mut HashMap<String, HeldLease>,
+        pane_id: &str,
+        bytes: usize,
+    ) {
+        if let Some(held) = leases.get_mut(pane_id) {
+            held.writes = held.writes.saturating_add(1);
+            held.bytes_typed = held.bytes_typed.saturating_add(bytes as u64);
+            held.last_input_ms = Some(now_millis());
+            self.mark_dirty();
         }
     }
 
@@ -6946,6 +7018,8 @@ impl DaemonServer {
             return Err(format!("pane not found: {pane_id}"));
         }
         if let Some(lease) = &next {
+            pending.snapshot.lease_generation =
+                pending.snapshot.lease_generation.max(lease.generation);
             pending
                 .snapshot
                 .leases
@@ -6958,6 +7032,8 @@ impl DaemonServer {
             .map_err(|_| "ledger lock poisoned")?
             .commit_lease(pane_id, records, || self.save_workspace(&pending.snapshot))?;
         if let Some(lease) = next {
+            self.lease_generation
+                .store(pending.snapshot.lease_generation, Ordering::SeqCst);
             pending.leases.insert(pane_id.into(), lease);
         } else {
             pending.leases.remove(pane_id);
@@ -7016,7 +7092,7 @@ impl DaemonServer {
                 "previous_holder": previous.map(|prior| &prior.holder),
             }),
         ));
-        let generation = self.next_lease_generation.fetch_add(1, Ordering::SeqCst);
+        let generation = pending.next_lease_generation()?;
         let mut held = HeldLease::new(&holder, now, generation);
         held.why = why.clone();
         let info = LeaseInfo::from_lease(pane_id, policy, Some(&held), now);
@@ -7359,12 +7435,21 @@ impl DaemonServer {
             if pane.kind != PaneKind::Agent {
                 continue;
             }
-            let events = read_agent_log_tail(
+            let (events, clipped) = read_agent_replay(
                 &self.agents_dir,
                 &pane.id,
                 AGENT_REPLAY_MAX_BYTES,
                 AGENT_REPLAY_MAX_EVENTS,
             );
+            if clipped {
+                let before = events
+                    .first()
+                    .and_then(|e| e["seq"].as_u64())
+                    .unwrap_or_default();
+                snapshot
+                    .agent_history_before
+                    .insert(pane.id.clone(), before);
+            }
             if !events.is_empty() {
                 snapshot.agent_events.insert(pane.id.clone(), events);
             }
@@ -8953,6 +9038,7 @@ impl DaemonServer {
                 .map(|(pane_id, cwd)| (pane_id.clone(), cwd.to_string_lossy().to_string()))
                 .collect(),
             leases: HashMap::new(),
+            lease_generation: self.lease_generation.load(Ordering::SeqCst),
             projects: self
                 .lock_projects()?
                 .iter()
@@ -9397,6 +9483,23 @@ async fn bootstrap_workspace(app: AppHandle) -> Result<WorkspaceSnapshot, String
     })
     .await
     .map_err(|error| format!("bootstrap task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn agent_history(
+    app: AppHandle,
+    pane_id: String,
+    before_seq: Option<u64>,
+) -> Result<Value, String> {
+    let client = app.state::<AppState>().client()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        client.request(DaemonRequest::AgentHistory {
+            pane_id,
+            before_seq,
+        })
+    })
+    .await
+    .map_err(|error| format!("history task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -10216,6 +10319,7 @@ pub fn run() {
             agent_approval,
             interrupt_agent,
             remove_queued_agent_message,
+            agent_history,
             client_holder,
             take_lease,
             release_lease,

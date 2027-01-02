@@ -38,7 +38,12 @@ internal static class WorkspaceSettingsDialog
             var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             var use = new Button { Content = "Use credential", IsEnabled = false };
             credential.PasswordChanged += (_, _) => use.IsEnabled = !string.IsNullOrWhiteSpace(credential.Password);
-            var stored = model.HasStoredCredential;
+            var stored = true;
+            try { stored = model.HasStoredCredential; }
+            catch (Exception)
+            {
+                panel.Children.Add(new TextBlock { Text = "The saved credential could not be read. Check access to the Windows vault.", TextWrapping = TextWrapping.Wrap });
+            }
             var forget = new Button { Content = "Forget vault credential" };
             async Task ApplyCredentialAsync(bool remove)
             {

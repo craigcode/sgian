@@ -9,13 +9,10 @@
 //! may itself have been started from inside a hook or a worktree, and a
 //! leaked `GIT_INDEX_FILE` would make a checkpoint write to the wrong index.
 
+use crate::child_pipe::{nonblocking, read_available, PipeHandle};
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::{self, Read};
-#[cfg(unix)]
-use std::os::fd::AsFd as PipeHandle;
-#[cfg(windows)]
-use std::os::windows::io::AsRawHandle as PipeHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -46,7 +43,7 @@ pub(crate) struct GitOutput {
 pub(crate) struct Git<'a> {
     dir: &'a Path,
     envs: Vec<(&'a str, std::ffi::OsString)>,
-    deadline: Option<Instant>,
+    deadline: Instant,
 }
 
 impl<'a> Git<'a> {
@@ -54,15 +51,17 @@ impl<'a> Git<'a> {
         Self {
             dir,
             envs: Vec::new(),
-            deadline: None,
+            deadline: Instant::now() + crate::daemon_client::CLIENT_READ_TIMEOUT,
         }
     }
 
     /// Kill git and fail the call if it is still running at `deadline`.
-    /// Used where a caller is waiting on the result (a message about to be
-    /// sent, a hook the agent is blocked on); `None` leaves the call unbounded.
+    /// A shorter operation budget or a longer interactive timeout may
+    /// override the default. A missing override keeps the default in force.
     pub(crate) fn deadline(mut self, deadline: Option<Instant>) -> Self {
-        self.deadline = deadline;
+        if let Some(at) = deadline {
+            self.deadline = at;
+        }
         self
     }
 
@@ -107,7 +106,20 @@ impl<'a> Git<'a> {
             command.env(key, value);
         }
         hide_console_window(&mut command);
-        output_before(&mut command, self.deadline, "git", limit)
+        output_before(&mut command, Some(self.deadline), "git", limit)
+    }
+
+    /// Retain no path names. A single byte of status is enough evidence to
+    /// refuse removal, but still drain both pipes and check git's exit code.
+    pub(crate) fn dirty(&self) -> Result<bool, String> {
+        let output = self.output_with_limit(
+            ["status", "--porcelain", "--untracked-files=normal"],
+            Capture::Prefix(0),
+        )?;
+        if !output.ok {
+            return Err(git_failure(&output));
+        }
+        Ok(output.truncated)
     }
 
     /// A display-only prefix. Structured output must use run, which refuses
@@ -174,11 +186,7 @@ struct Pipe<R> {
 
 impl<R: Read + PipeHandle> Pipe<R> {
     fn new(reader: R, limit: Capture) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
-            fcntl_setfl(&reader, fcntl_getfl(&reader)? | OFlags::NONBLOCK)?;
-        }
+        nonblocking(&reader)?;
         Ok(Self {
             reader,
             limit,
@@ -195,37 +203,7 @@ impl<R: Read + PipeHandle> Pipe<R> {
             return Ok(false);
         }
         let mut buf = [0u8; 16384];
-        #[cfg(windows)]
-        let buf = {
-            use windows_sys::Win32::{Foundation::ERROR_BROKEN_PIPE, System::Pipes::PeekNamedPipe};
-            let mut available = 0;
-            // SAFETY: the pipe is owned by this single reader, and the only
-            // output pointer is to a live u32. Never block waiting for bytes.
-            if unsafe {
-                PeekNamedPipe(
-                    self.reader.as_raw_handle(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null_mut(),
-                    &mut available,
-                    std::ptr::null_mut(),
-                )
-            } == 0
-            {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
-                    self.eof = true;
-                    return Ok(false);
-                }
-                return Err(error);
-            }
-            if available == 0 {
-                return Ok(false);
-            }
-            let count = (available as usize).min(buf.len());
-            &mut buf[..count]
-        };
-        let n = match self.reader.read(&mut buf[..]) {
+        let n = match read_available(&mut self.reader, &mut buf) {
             Ok(0) => {
                 self.eof = true;
                 return Ok(false);
@@ -271,6 +249,11 @@ pub(crate) fn output_before(
     program: &str,
     limit: Capture,
 ) -> Result<GitOutput, String> {
+    // A previous step may have used the entire budget. Do not even launch
+    // a mutating command when it can no longer finish in time.
+    if deadline.is_some_and(|at| Instant::now() >= at) {
+        return Err(format!("{program} did not finish in time"));
+    }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     let mut child = {
@@ -420,10 +403,7 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
 
 /// The top of the working tree `dir` is in.
 pub(crate) fn toplevel(dir: &Path) -> Result<PathBuf, String> {
-    let top = Git::at(dir)
-        .run(["rev-parse", "--show-toplevel"])
-        .map_err(|error| format!("{} is not in a git working tree: {error}", dir.display()))?;
-    plain_canonical(Path::new(&top))
+    Git::at(dir).toplevel()
 }
 
 /// The repository's shared `.git` directory: the same for the main checkout
@@ -433,34 +413,57 @@ pub(crate) fn common_dir(dir: &Path) -> Result<PathBuf, String> {
     plain_canonical(Path::new(&common))
 }
 
-/// This working tree's own git directory (`.git`, or `.git/worktrees/<n>`).
-pub(crate) fn git_dir(dir: &Path) -> Result<PathBuf, String> {
-    let git_dir = Git::at(dir).run(["rev-parse", "--path-format=absolute", "--git-dir"])?;
-    plain_canonical(Path::new(&git_dir))
-}
-
 /// Resolve a ref or revision to a full commit id.
 pub(crate) fn commit_id(dir: &Path, revision: &str) -> Result<String, String> {
-    if revision.starts_with('-') {
-        return Err(format!("'{revision}' is not a revision"));
+    Git::at(dir).commit_id(revision)
+}
+
+/// The checked-out branch's short name; `None` on a detached HEAD.
+pub(crate) fn current_branch(dir: &Path) -> Option<String> {
+    Git::at(dir).current_branch()
+}
+
+impl Git<'_> {
+    pub(crate) fn toplevel(&self) -> Result<PathBuf, String> {
+        let top = self
+            .run(["rev-parse", "--show-toplevel"])
+            .map_err(|error| {
+                format!(
+                    "{} is not in a git working tree: {error}",
+                    self.dir.display()
+                )
+            })?;
+        plain_canonical(Path::new(&top))
     }
-    Git::at(dir)
-        .run([
+
+    /// This working tree's own git directory (`.git`, or `.git/worktrees/<n>`).
+    pub(crate) fn git_dir(&self) -> Result<PathBuf, String> {
+        let git_dir = self.run(["rev-parse", "--path-format=absolute", "--git-dir"])?;
+        plain_canonical(Path::new(&git_dir))
+    }
+
+    pub(crate) fn commit_id(&self, revision: &str) -> Result<String, String> {
+        if revision.starts_with('-') {
+            return Err(format!("'{revision}' is not a revision"));
+        }
+        let result = self.output([
             "rev-parse",
             "--verify",
             "--quiet",
             "--end-of-options",
             &format!("{revision}^{{commit}}"),
-        ])
-        .map_err(|_| format!("'{revision}' does not name a commit"))
-}
+        ])?;
+        if !result.ok {
+            return Err(format!("'{revision}' does not name a commit"));
+        }
+        Ok(result.stdout.trim().to_string())
+    }
 
-/// The checked-out branch's short name; `None` on a detached HEAD.
-pub(crate) fn current_branch(dir: &Path) -> Option<String> {
-    Git::at(dir)
-        .run(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .ok()
-        .filter(|branch| !branch.is_empty())
+    pub(crate) fn current_branch(&self) -> Option<String> {
+        self.run(["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .ok()
+            .filter(|branch| !branch.is_empty())
+    }
 }
 
 /// Lowercase hex SHA-256, for directory and ref names derived from paths.

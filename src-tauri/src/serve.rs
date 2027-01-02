@@ -667,6 +667,7 @@ pub(crate) fn run_daemon_with_config_and_warnings(
                     let _guard = tracing::dispatcher::set_default(&server.log_dispatch);
                     server.expire_idle_agent_leases();
                     server.expire_credentials();
+                    server.retry_grant_receipts();
                     next_round = Instant::now() + Duration::from_secs(5);
                 }
                 drop(server);
@@ -1084,7 +1085,8 @@ pub(crate) fn run_daemon_with_config_and_warnings(
     }
     drop(tcp_listener);
     drop(listener);
-    // One final retry if a revocation failed shortly before shutdown.
+    // One final retry if storage failed shortly before shutdown.
+    server.retry_grant_receipts();
     server.expire_credentials();
     // Final persist is UNCONDITIONAL (L16): gating on take_dirty raced an
     // in-flight handler's mark_dirty, silently dropping its state on shutdown.

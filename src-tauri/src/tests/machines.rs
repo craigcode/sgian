@@ -388,6 +388,12 @@ fn loopback_tcp_listener_requires_client_token_and_serves_framed_ipc() {
     assert!(port > 0);
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
 
+    #[cfg(windows)]
+    crate::machines::windows_tunnel::record_test_listener(
+        daemon.socket_path.parent().unwrap(),
+        port,
+    );
+
     // Refuses dialing non-loopback addresses on the client transport helper.
     let non_loopback: std::net::SocketAddr = "192.0.2.1:9999".parse().unwrap();
     assert!(transport_connect_loopback(non_loopback).is_err());
@@ -1205,6 +1211,20 @@ fn destination_identity_is_shared_with_native_clients() {
         id,
         "2ad0a95e4a5188b00c65084e9a5b5e2a65314a320179ea32260a3a8371654484"
     );
+    #[cfg(target_os = "macos")]
+    {
+        let socket = |account: &str| {
+            let app = format!("/Users/{account}/Library/Application Support/Sgian");
+            machine_runtime_dir_in(Path::new(&app), &entry).join(SOCKET_FILE)
+        };
+        let fits = socket("abcdefghijklmno");
+        assert_eq!(fits.as_os_str().len(), 103);
+        assert!(fits.ends_with(format!("runtime/m-{}/daemon.sock", &id[..24])));
+        let shortened = socket("abcdefghijklmnop");
+        assert!(shortened.as_os_str().len() < 104);
+        assert!(shortened.ends_with("sgian-d31b994ee9d74cddc252c667/daemon.sock"));
+        assert_ne!(shortened, socket("abcdefghijklmnoé"));
+    }
     for changed in [
         MachineEntry {
             name: "devbox2".into(),
